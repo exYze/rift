@@ -1294,6 +1294,7 @@ mod tests {
                     images: vec![],
                 },
             ],
+            plan: vec![],
         };
         std::fs::write(&session, serde_json::to_string(&saved).unwrap()).unwrap();
 
@@ -2004,7 +2005,7 @@ impl App {
             match msg.role {
                 Role::System => {}
                 Role::User => {
-                    if !msg.content.starts_with("[system]") {
+                    if !rift_core::compact::is_context_note(msg) {
                         self.transcript.push_block(Kind::User, seed_user_preview(&msg.content));
                     }
                 }
@@ -3717,6 +3718,11 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
         // before the first turn.
         let (used, limit) = agent.context_usage();
         let _ = ev_tx.send(AgentEvent::Context { used, limit });
+        // A restored session re-shows its checklist up front.
+        let plan = agent.ctx().plan_snapshot();
+        if !plan.is_empty() {
+            let _ = ev_tx.send(AgentEvent::Plan(plan));
+        }
         while let Some(msg) = prompt_rx.recv().await {
             match msg {
                 UiMsg::Prompt(prompt, images, cancel) => {
@@ -3727,7 +3733,8 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                         let _ = ev_tx.send(AgentEvent::Warning(format!("error: {e:#}")));
                         let _ = ev_tx.send(AgentEvent::Done(TurnStats::default()));
                     }
-                    if let Err(e) = cx.store.save(&agent.cfg.model, &cwd_str, &agent.messages) {
+                    let plan = agent.ctx().plan_snapshot();
+                    if let Err(e) = cx.store.save(&agent.cfg.model, &cwd_str, &agent.messages, &plan) {
                         let _ = ev_tx.send(AgentEvent::Warning(format!("session save failed: {e:#}")));
                     }
                     // Compact during idle time (user is reading the reply),

@@ -182,18 +182,26 @@ fn session_list() -> Vec<Value> {
     let mut out = Vec::new();
     for path in paths.into_iter().take(200) {
         let Ok(saved) = SessionStore::load(&path) else { continue };
-        let is_user = |m: &&rift_ollama::Message| {
+        // Compaction summaries read as user messages but are not things the
+        // user typed — they must not become titles or bump the turn count.
+        let counts_as_user = |m: &&rift_ollama::Message| {
             matches!(m.role, rift_ollama::Role::User)
-                && !m.content.starts_with("[system]")
+                && !rift_core::compact::is_context_note(m)
                 && !m.content.trim().is_empty()
         };
-        let title = saved
-            .messages
-            .iter()
-            .find(is_user)
+        let titled = saved.messages.iter().find(counts_as_user).or_else(|| {
+            // Fallback to the old note-only rule: a session whose user text is
+            // all summaries still gets the title it had before.
+            saved.messages.iter().find(|m| {
+                matches!(m.role, rift_ollama::Role::User)
+                    && !m.content.starts_with("[system]")
+                    && !m.content.trim().is_empty()
+            })
+        });
+        let title = titled
             .map(|m| m.content.lines().next().unwrap_or("").chars().take(100).collect::<String>())
             .unwrap_or_else(|| "(empty session)".into());
-        let turns = saved.messages.iter().filter(is_user).count();
+        let turns = saved.messages.iter().filter(counts_as_user).count();
         out.push(json!({
             "path": path.display().to_string(),
             "title": title,
@@ -322,6 +330,8 @@ pub async fn run_serve(
     // Captured before the agent moves: the ready event carries num_ctx and
     // an initial gauge so resumed sessions show their fill level up front.
     let (initial_used, num_ctx) = agent.context_usage();
+    // A resumed session's checklist, captured before the agent moves.
+    let initial_plan = agent.ctx().plan_snapshot();
     // Startup approval mode (config + --approve), so the consumer's toggle
     // opens in the right state instead of guessing.
     let initial_approve = agent.ctx().approval_enabled();
@@ -336,7 +346,8 @@ pub async fn run_serve(
                         let _ = turn_ev.send(AgentEvent::Warning(format!("error: {e:#}")));
                         let _ = turn_ev.send(AgentEvent::Done(TurnStats::default()));
                     }
-                    if let Err(e) = store.save(&agent.cfg.model, &cwd_save, &agent.messages) {
+                    let plan = agent.ctx().plan_snapshot();
+                    if let Err(e) = store.save(&agent.cfg.model, &cwd_save, &agent.messages, &plan) {
                         let _ = turn_ev.send(AgentEvent::Warning(format!("session save failed: {e:#}")));
                     }
                     // Compact while the consumer renders the reply, not mid-turn.
@@ -445,6 +456,11 @@ pub async fn run_serve(
         "commands": COMMANDS,
     }));
     emit(json!({"event": "context", "used": initial_used, "limit": num_ctx}));
+    if !initial_plan.is_empty() {
+        // A resumed session re-shows its checklist (the same event the plan
+        // tool sends mid-turn; consumers that don't know it ignore the line).
+        emit(event_json(&AgentEvent::Plan(initial_plan)));
+    }
     if !resumed.is_empty() {
         // Replay user/assistant exchanges so a resumed session renders its
         // prior conversation (tool/system traffic stays out — the consumer
@@ -452,7 +468,7 @@ pub async fn run_serve(
         let msgs: Vec<Value> = resumed
             .iter()
             .filter_map(|m| match m.role {
-                rift_ollama::Role::User if !m.content.starts_with("[system]") => {
+                rift_ollama::Role::User if !rift_core::compact::is_context_note(m) => {
                     Some(json!({"role": "user", "text": m.content}))
                 }
                 rift_ollama::Role::Assistant if !m.content.is_empty() && m.tool_calls.is_empty() => {

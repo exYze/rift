@@ -452,8 +452,12 @@ async fn cmd_model(
 
 fn cmd_clear(agent: &mut Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
     agent.messages.truncate(1); // keep the system prompt
+    // The plan belonged to the conversation being thrown away — clearing it
+    // also removes `.rift/task.md` via the save below.
+    agent.ctx().clear_plan();
+    let _ = fx.send(UiEffect::Plan(vec![]));
     let cwd = cx.cwd.display().to_string();
-    cx.store.save(&agent.cfg.model, &cwd, &agent.messages)?;
+    cx.store.save(&agent.cfg.model, &cwd, &agent.messages, &[])?;
     let _ = fx.send(UiEffect::Clear);
     Ok("conversation cleared".into())
 }
@@ -644,7 +648,7 @@ fn cmd_save(arg: &str, agent: &Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiEff
         bail!("usage: /save <name>");
     }
     let cwd = cx.cwd.display().to_string();
-    let path = cx.store.save_as(arg, &agent.cfg.model, &cwd, &agent.messages)?;
+    let path = cx.store.save_as(arg, &agent.cfg.model, &cwd, &agent.messages, &agent.ctx().plan_snapshot())?;
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or(arg).to_string();
     let _ = fx.send(UiEffect::Out(
         Kind::Info,
@@ -701,12 +705,15 @@ async fn cmd_compact(
         Kind::Info,
         format!("pruned {touched} old output(s): ~{before} → ~{after_prune} tok\nsummarizing earlier history…"),
     ));
+    let plan = agent.ctx().plan_snapshot();
     let rebuilt = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("cancelled"),
-        r = compact::summarize_history(&**agent.client(), &agent.cfg.model, agent.cfg.num_ctx, &agent.messages) => r?,
+        r = compact::summarize_history(&**agent.client(), &agent.cfg.model, agent.cfg.num_ctx, &agent.messages, &plan) => r?,
     };
     agent.messages = rebuilt;
+    // The rebuild invalidated the rewind checkpoints' message indices.
+    agent.clear_turn_marks();
     let after = compact::estimate_prompt_tokens(&agent.messages, overhead, cal);
     let _ = fx.send(UiEffect::Out(
         Kind::Info,
@@ -813,6 +820,8 @@ fn cmd_sessions(
         messages.push(Message::user(brief));
     }
     agent.messages = messages.clone();
+    agent.ctx().set_plan(saved.plan.clone());
+    let _ = fx.send(UiEffect::Plan(saved.plan));
     cx.store = SessionStore::at(path.clone());
     let count = messages.len();
     let _ = fx.send(UiEffect::Seed(messages));
@@ -1276,7 +1285,8 @@ fn cmd_rewind(arg: &str, agent: &mut Agent, cx: &mut CmdCx, fx: &UnboundedSender
     };
     let restored = agent.rewind(n)?;
     let cwd = cx.cwd.display().to_string();
-    cx.store.save(&agent.cfg.model, &cwd, &agent.messages)?;
+    let plan = agent.ctx().plan_snapshot();
+    cx.store.save(&agent.cfg.model, &cwd, &agent.messages, &plan)?;
     let _ = fx.send(UiEffect::Seed(agent.messages.clone()));
     let mut msg = format!("⏪ rewound {n} turn(s)");
     if restored.is_empty() {
@@ -1324,7 +1334,8 @@ fn cmd_remember(arg: &str, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result
 fn cmd_fork(agent: &Agent, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
     let fork_store = SessionStore::create()?;
     let cwd_str = cx.cwd.display().to_string();
-    fork_store.save(&agent.cfg.model, &cwd_str, &agent.messages)?;
+    let plan = agent.ctx().plan_snapshot();
+    fork_store.save(&agent.cfg.model, &cwd_str, &agent.messages, &plan)?;
     let exe = std::env::current_exe().context("cannot locate the rift binary")?;
     let session = fork_store.path().to_path_buf();
     spawn_fork_window(&exe, &cx.model_addr, &cx.host, &session, &cx.cwd)?;
@@ -1663,7 +1674,7 @@ async fn cmd_copy(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> R
             let mut out = String::new();
             for m in &agent.messages {
                 match m.role {
-                    Role::User if !m.content.starts_with("[system]") => {
+                    Role::User if !compact::is_context_note(m) => {
                         out.push_str(&format!("USER: {}\n\n", m.content));
                     }
                     Role::Assistant if !m.content.is_empty() => {
@@ -1889,7 +1900,7 @@ fn cmd_export(agent: &Agent, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Resu
         match m.role {
             Role::System => {}
             Role::User => {
-                if !m.content.starts_with("[system]") {
+                if !compact::is_context_note(m) {
                     out.push_str(&format!("\n## User\n\n{}\n", m.content));
                 }
             }
@@ -1962,7 +1973,10 @@ fn html_escape(s: &str) -> String {
 /// system prompt and hidden `[system]` context notes stay out — but
 /// nothing is capped: this is an export, not a preview.
 fn render_share_html(model: &str, messages: &[Message]) -> String {
-    let turns = messages.iter().filter(|m| m.role == Role::User && !m.content.starts_with("[system]")).count();
+    let turns = messages
+        .iter()
+        .filter(|m| m.role == Role::User && !compact::is_context_note(m))
+        .count();
     let mut out = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -1977,7 +1991,7 @@ fn render_share_html(model: &str, messages: &[Message]) -> String {
         match m.role {
             Role::System => {}
             Role::User => {
-                if !m.content.starts_with("[system]") {
+                if !compact::is_context_note(m) {
                     out.push_str(&format!("<div class=\"user\">{}</div>\n", html_escape(&m.content)));
                 }
             }
@@ -2090,6 +2104,20 @@ mod share_tests {
         assert!(!html.contains("system prompt — never rendered"));
         assert!(!html.contains("hidden resume brief"));
         assert!(html.contains("1 user turn(s)"));
+    }
+
+    #[test]
+    fn share_ignores_compaction_summaries() {
+        let messages = vec![
+            Message::user("the real ask"),
+            Message::user("[Earlier conversation was compacted. Summary:]\ncollapsed stuff"),
+            Message::user("follow-up"),
+        ];
+        let html = render_share_html("m", &messages);
+        assert!(html.contains("the real ask"));
+        assert!(html.contains("follow-up"));
+        assert!(!html.contains("collapsed stuff"), "summaries are not user speech");
+        assert!(html.contains("2 user turn(s)"));
     }
 
     #[test]

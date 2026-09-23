@@ -687,10 +687,14 @@ async fn main() -> Result<()> {
             // Lenient on purpose: /restart resumes a session that may not
             // have saved a turn yet (files are reserved empty at startup),
             // and a corrupt autosave must not brick startup.
-            let (store, mut messages, notice) = SessionStore::resume(path);
+            let (store, saved, notice) = SessionStore::resume(path);
             if let Some(n) = notice {
                 eprintln!("{n}");
             }
+            // The saved checklist comes back before any UI exists, so the
+            // plan pane and the first compaction both see it.
+            agent.ctx().set_plan(saved.plan);
+            let mut messages = saved.messages;
             if messages.first().is_some_and(|m| m.role == rift_ollama::Role::System) {
                 // Keep the freshly composed system prompt (cwd may have changed).
                 messages[0] = agent.messages[0].clone();
@@ -1181,7 +1185,8 @@ async fn run_headless(
     let cancel = CancellationToken::new();
     let stats = agent.run_turn(&prompt, &tx, &cancel).await?;
     let cwd = std::env::current_dir()?.display().to_string();
-    store.save(&agent.cfg.model, &cwd, &agent.messages)?;
+    let plan = agent.ctx().plan_snapshot();
+    store.save(&agent.cfg.model, &cwd, &agent.messages, &plan)?;
     let still_running = agent.ctx().bg().running_count();
     if still_running > 0 {
         eprintln!(

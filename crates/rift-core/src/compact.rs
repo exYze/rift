@@ -10,9 +10,17 @@
 //!    thinking from everything except the last two user turns
 //! 3. stage 2 — LLM summarization: collapse pruned history into a structured
 //!    summary, keep the current turn verbatim
+//!
+//! Summarization is lossy by nature, so stage 2 never lets it own everything:
+//! the user's original request is pinned verbatim as a hidden "task anchor"
+//! message (created once, reused by every later compaction) and the plan
+//! checklist plus an exact file digest ride along in the summary message
+//! itself — see `rebuild_after_summary`.
 
 use anyhow::Result;
 use rift_provider::{ChatOptions, ChatRequest, Message, Provider, Role, StreamDelta};
+
+use crate::tools::PlanItem;
 
 /// Tokens reserved for the model's output within num_ctx.
 pub const OUTPUT_RESERVE: u64 = 4096;
@@ -93,6 +101,217 @@ pub fn prune_old_turns(messages: &mut [Message]) -> usize {
     touched
 }
 
+// === Context pinned across compactions ================================
+//
+// A summary is lossy and each later compaction would otherwise summarize the
+// previous summary — the user's original request fades out after a few
+// rounds. The rebuild after every summarization therefore keeps three
+// things the LLM cannot erode:
+//   1. the task anchor — the user's first message, verbatim, captured once
+//      and reused byte-for-byte by every later compaction;
+//   2. the plan checklist as it stands (from the plan tool);
+//   3. the exact list of paths the agent itself read/changed (from its own
+//      tool calls — no summarizer guesswork).
+
+/// Prefix of the visible message that replaces summarized history. Kept
+/// visible on purpose (the model should know its history was condensed);
+/// also matched to spot an earlier summary inside a transcript.
+pub const SUMMARY_PREFIX: &str = "[Earlier conversation was compacted";
+
+/// Prefix of the hidden task anchor. `[system]` makes every frontend hide it
+/// from the transcript.
+pub const TASK_ANCHOR_PREFIX: &str = "[system] original task —";
+
+/// Appended to the anchor when the original request was too long to pin whole.
+const ANCHOR_NOTE: &str =
+    "\n\n[request truncated here — the full text is in this session's file under .rift/sessions/]";
+/// Cap for the pinned original request (chars). Anything longer is a pasted
+/// document; the full text stays on disk and the summary still covers it.
+const ANCHOR_MAX_CHARS: usize = 6000;
+/// At most this many paths are listed per section of the compaction digest.
+const DIGEST_MAX_LISTED: usize = 20;
+
+/// Hidden context notes (`[system] …` — resume briefs, the task anchor) and
+/// compaction summary messages are user-role messages the user did not
+/// actually write. Both must be skipped when looking for the user's own
+/// words, and user-facing turn counts ignore them too.
+pub fn is_context_note(m: &Message) -> bool {
+    m.role == Role::User
+        && (m.content.starts_with("[system]") || m.content.starts_with(SUMMARY_PREFIX))
+}
+
+fn is_task_anchor(m: &Message) -> bool {
+    m.role == Role::User && m.content.starts_with(TASK_ANCHOR_PREFIX)
+}
+
+/// First real user message — the original request, before any compaction.
+fn first_real_user_text(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .find(|m| m.role == Role::User && !is_context_note(m) && !m.content.trim().is_empty())
+        .map(|m| m.content.clone())
+}
+
+/// The user's original request, best-effort: the pinned anchor's body if a
+/// compaction already captured one, else the first real user message.
+pub fn original_task(messages: &[Message]) -> Option<String> {
+    if let Some(anchor) = messages.iter().find(|m| is_task_anchor(m)) {
+        return anchor.content.split_once("\n\n").map(|(_, body)| body.to_string());
+    }
+    first_real_user_text(messages)
+}
+
+/// The anchor covering `head`: reuse the pinned one if a previous compaction
+/// left it, otherwise pin the first real user message now.
+fn task_anchor(head: &[Message]) -> Option<Message> {
+    if let Some(existing) = head.iter().find(|m| is_task_anchor(m)) {
+        return Some(existing.clone());
+    }
+    let text = first_real_user_text(head)?;
+    let body = if text.chars().count() > ANCHOR_MAX_CHARS {
+        let mut clipped: String = text.chars().take(ANCHOR_MAX_CHARS).collect();
+        clipped.push_str(ANCHOR_NOTE);
+        clipped
+    } else {
+        text
+    };
+    Some(Message::user(format!("{TASK_ANCHOR_PREFIX}\n\n{body}")))
+}
+
+/// Deterministic harvest of prior exploration from the conversation's own
+/// tool calls (no LLM call): files read/outlined, files written/edited, and
+/// how much other search/shell traffic ran.
+pub struct Exploration {
+    pub read: Vec<String>,
+    pub changed: Vec<String>,
+    pub searches: usize,
+    pub commands: usize,
+}
+
+impl Exploration {
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty() && self.changed.is_empty() && self.searches == 0 && self.commands == 0
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, path: &str) {
+    if !list.iter().any(|p| p == path) {
+        list.push(path.to_string());
+    }
+}
+
+/// Join at most `max` paths, collapsing the rest into "(+N more)".
+pub fn file_list(items: &[String], max: usize) -> String {
+    let shown = items[..items.len().min(max)].join(", ");
+    match items.len().saturating_sub(max) {
+        0 => shown,
+        more => format!("{shown} (+{more} more)"),
+    }
+}
+
+pub fn exploration(messages: &[Message]) -> Exploration {
+    let mut exp = Exploration { read: vec![], changed: vec![], searches: 0, commands: 0 };
+    for m in messages.iter().filter(|m| m.role == Role::Assistant) {
+        for tc in &m.tool_calls {
+            let path = tc.function.arguments.get("path").and_then(|v| v.as_str());
+            match tc.function.name.as_str() {
+                "read" | "outline" => {
+                    if let Some(p) = path {
+                        push_unique(&mut exp.read, p);
+                    }
+                }
+                "write" | "edit" => {
+                    if let Some(p) = path {
+                        push_unique(&mut exp.changed, p);
+                    }
+                }
+                "ls" | "grep" | "glob" | "repo_map" => exp.searches += 1,
+                "bash" => exp.commands += 1,
+                _ => {}
+            }
+        }
+    }
+    exp
+}
+
+/// Index of the current turn's first message: the last user message the user
+/// themselves wrote — the prompt being answered right now (everything from
+/// there on stays verbatim). A mid-turn `[system]` nudge or an earlier
+/// summary does not move the boundary; counting one as the prompt would push
+/// the real request into the summarized part mid-turn.
+fn current_turn_start(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .rposition(|m| m.role == Role::User && !is_context_note(m))
+        .unwrap_or(messages.len().saturating_sub(1))
+}
+
+/// The visible message that replaces summarized history: the model's summary
+/// plus the deterministic riders (plan, exact file list) and recovery hints.
+fn compaction_message(head: &[Message], summary: &str, plan: &[PlanItem]) -> Message {
+    let mut text = format!("{SUMMARY_PREFIX}. Summary:]\n{summary}");
+    if !plan.is_empty() {
+        text.push_str("\n\n## Current plan\n");
+        for (i, item) in plan.iter().enumerate() {
+            text.push_str(&format!(
+                "- {} {}. {}\n",
+                if item.done { "[x]" } else { "[ ]" },
+                i + 1,
+                item.text
+            ));
+        }
+    }
+    let exp = exploration(head);
+    if !exp.is_empty() {
+        text.push_str("\n## Files in play (exact paths from your own tool calls)\n");
+        if !exp.read.is_empty() {
+            text.push_str(&format!("- read or outlined: {}\n", file_list(&exp.read, DIGEST_MAX_LISTED)));
+        }
+        if !exp.changed.is_empty() {
+            text.push_str(&format!(
+                "- created or edited: {}\n",
+                file_list(&exp.changed, DIGEST_MAX_LISTED)
+            ));
+        }
+        if exp.searches + exp.commands > 0 {
+            text.push_str(&format!(
+                "- {} directory/search lookups, {} shell commands\n",
+                exp.searches, exp.commands
+            ));
+        }
+    }
+    if head.iter().any(|m| m.role == Role::Tool && m.content.contains(ELIDE_NOTE)) {
+        text.push_str(
+            "\nOlder tool outputs were elided — re-read a file only when you need its exact contents.\n",
+        );
+    }
+    text.push_str(
+        "\nThe summary above is lossy: for exact requirements or wording, re-read the files or \
+         `.rift/task.md` (the task objective and plan, rewritten every turn); full transcripts \
+         live in `.rift/sessions/`.",
+    );
+    Message::user(text)
+}
+
+/// Reassemble the history after a summarization:
+/// `[system, task anchor?, summary message, <current turn verbatim>]`.
+/// The anchor is reused from an earlier compaction whenever one exists —
+/// never re-derived from an already-summarized transcript.
+pub fn rebuild_after_summary(messages: &[Message], summary: &str, plan: &[PlanItem]) -> Vec<Message> {
+    let turn = current_turn_start(messages);
+    let head = &messages[..turn];
+    let mut rebuilt = Vec::with_capacity(messages.len() - turn + 3);
+    if let Some(sys) = messages.first().filter(|m| m.role == Role::System) {
+        rebuilt.push(sys.clone());
+    }
+    if let Some(anchor) = task_anchor(head) {
+        rebuilt.push(anchor);
+    }
+    rebuilt.push(compaction_message(head, summary, plan));
+    rebuilt.extend(messages[turn..].iter().cloned());
+    rebuilt
+}
+
 /// Render history (minus the system prompt and the current turn) as plain
 /// text for the summarizer, with per-message caps AND a total cap. The total
 /// cap matters: compaction fires precisely when history is over budget, and
@@ -150,39 +369,54 @@ fn transcript_for_summary(messages: &[Message], max_chars: usize) -> String {
     out
 }
 
+/// Transcript for the summarizer. When an earlier compaction summary is
+/// present it is hoisted to the front as the base to update, so a later
+/// compaction refines one running summary instead of summarizing a summary.
+fn summarizer_transcript(head: &[Message], max_chars: usize) -> String {
+    let transcript = transcript_for_summary(head, max_chars);
+    match head.iter().find(|m| m.role == Role::User && m.content.starts_with(SUMMARY_PREFIX)) {
+        None => transcript,
+        Some(prior) => format!(
+            "PRIOR SUMMARY (update this — fold in what happened since; never drop what it preserves):\n\
+             {}\n\nFULL TRANSCRIPT (the prior summary also appears inside it; use the transcript \
+             for the details since):\n{transcript}",
+            prior.content
+        ),
+    }
+}
+
+/// The summarizer's system prompt. The fixed section list keeps every
+/// generation shape-compatible with the prior summary it updates.
+const SUMMARIZER_SYSTEM: &str =
+    "You compress coding-agent conversations into a running summary for the agent that will \
+     continue the work. If the transcript opens with a PRIOR SUMMARY, start from it: fold in \
+     what happened since, correct anything it got wrong, and never drop what it preserves.\n\
+     Output exactly these sections:\n\
+     ## Goal\n## Constraints\n## Progress (files changed, commands run, results)\n\
+     ## Key Decisions\n## Next Steps / Critical Context\n\
+     Copy file paths, symbol names, commands and numbers exactly as written. Keep the user's \
+     constraints in their own words. List failed attempts and dead ends under Progress so they \
+     are not retried. No preamble.";
+
 /// Stage 2: LLM summarization. Collapses everything between the system prompt
-/// and the current turn into one structured summary message. Returns the new
-/// message list: [system, summary, <current turn ...>].
+/// and the current turn into one summary message; the rebuild pins the task
+/// anchor and adds the plan/file digests (see [`rebuild_after_summary`]).
 pub async fn summarize_history(
     client: &dyn Provider,
     model: &str,
     num_ctx: u64,
     messages: &[Message],
+    plan: &[PlanItem],
 ) -> Result<Vec<Message>> {
-    let current_turn_start = {
-        // current turn = from the LAST user message onward
-        messages
-            .iter()
-            .rposition(|m| m.role == Role::User)
-            .unwrap_or(messages.len().saturating_sub(1))
-    };
-    let head = &messages[..current_turn_start];
-    let tail = &messages[current_turn_start..];
+    let head = &messages[..current_turn_start(messages)];
 
     // ~4 chars/token estimate with margin: keep the request itself inside
     // the summarizer's own num_ctx.
     let max_chars = (usable_budget(num_ctx) as usize).saturating_mul(3);
-    let transcript = transcript_for_summary(head, max_chars);
+    let transcript = summarizer_transcript(head, max_chars);
     let req = ChatRequest {
         model: model.to_string(),
-        messages: vec![
-            Message::system(
-                "You compress coding-agent conversations. Summarize the transcript into exactly these sections:\n\
-                 ## Goal\n## Constraints\n## Progress (files changed, commands run, results)\n## Key Decisions\n## Next Steps / Critical Context\n\
-                 Be specific about file paths and findings. No preamble.",
-            ),
-            Message::user(transcript),
-        ],
+        messages: vec![Message::system(SUMMARIZER_SYSTEM), Message::user(transcript)],
         tools: vec![],
         stream: false,
         think: Some(false),
@@ -192,22 +426,36 @@ pub async fn summarize_history(
     };
     let mut noop = |_: StreamDelta| {};
     let outcome = client.chat_stream(&req, &mut noop).await?;
-    let summary = outcome.message.content;
-
-    let mut rebuilt = Vec::with_capacity(tail.len() + 2);
-    if let Some(sys) = messages.first().filter(|m| m.role == Role::System) {
-        rebuilt.push(sys.clone());
-    }
-    rebuilt.push(Message::user(format!(
-        "[Earlier conversation was compacted. Summary:]\n{summary}"
-    )));
-    rebuilt.extend(tail.iter().cloned());
-    Ok(rebuilt)
+    Ok(rebuild_after_summary(messages, &outcome.message.content, plan))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rift_provider::{ToolCall, ToolCallFunction};
+
+    fn assistant(text: &str) -> Message {
+        let mut m = Message::user(text);
+        m.role = Role::Assistant;
+        m
+    }
+
+    fn assistant_calls(calls: &[(&str, &str)]) -> Message {
+        let mut m = Message::user("");
+        m.role = Role::Assistant;
+        m.tool_calls = calls
+            .iter()
+            .map(|(name, path)| {
+                let mut arguments = serde_json::Map::new();
+                arguments.insert("path".into(), serde_json::Value::String((*path).into()));
+                ToolCall {
+                    id: None,
+                    function: ToolCallFunction { index: None, name: (*name).into(), arguments },
+                }
+            })
+            .collect();
+        m
+    }
 
     fn msgs() -> Vec<Message> {
         vec![
@@ -258,5 +506,172 @@ mod tests {
         assert!(capped.contains("message number 0"));
         assert!(capped.contains("message number 49"));
         assert!(capped.contains("omitted for length"));
+    }
+
+    #[test]
+    fn is_context_note_flags_notes_and_summaries() {
+        assert!(is_context_note(&Message::user("[system] session resumed — stuff")));
+        assert!(is_context_note(&Message::user(format!("{SUMMARY_PREFIX}. Summary:]\nold"))));
+        assert!(!is_context_note(&Message::user("hello")));
+        assert!(!is_context_note(&Message::system("sys")));
+        assert!(!is_context_note(&assistant("...")));
+    }
+
+    #[test]
+    fn original_task_prefers_the_pinned_anchor() {
+        let anchor = Message::user(format!("{TASK_ANCHOR_PREFIX}\n\nship the widget"));
+        let messages = vec![
+            Message::system("sys"),
+            anchor,
+            Message::user(format!("{SUMMARY_PREFIX}. Summary:]\ncompressed")),
+            Message::user("latest question"),
+        ];
+        assert_eq!(original_task(&messages).unwrap(), "ship the widget");
+
+        // No anchor yet: the first real user message is the task, hidden
+        // notes and empty messages are skipped.
+        let fresh = vec![
+            Message::system("sys"),
+            Message::user("[system] session resumed — old note"),
+            Message::user("   "),
+            Message::user("build the thing"),
+        ];
+        assert_eq!(original_task(&fresh).unwrap(), "build the thing");
+        assert!(original_task(&[Message::system("s"), Message::user(" ")]).is_none());
+    }
+
+    #[test]
+    fn compaction_pins_the_original_request_verbatim() {
+        let mut messages = vec![
+            Message::system("sys"),
+            Message::user("[system] session resumed — earlier work happened"),
+            Message::user("Original goal: ship the widget"),
+            assistant("working on it"),
+            Message::tool_result("read", "widget source"),
+            Message::user("some interjection"),
+        ];
+        let first = rebuild_after_summary(&messages, "SUMMARY ONE", &[]);
+        // [system, anchor, summary, current turn]
+        assert_eq!(first.len(), 4);
+        assert!(first[1].content.starts_with(TASK_ANCHOR_PREFIX));
+        assert!(first[1].content.contains("Original goal: ship the widget"));
+        assert!(!first[1].content.contains("session resumed"));
+        assert!(first[2].content.starts_with(SUMMARY_PREFIX));
+
+        // Round two: the anchor is carried over byte-for-byte, never
+        // re-derived from the already-summarized transcript.
+        messages = first.clone();
+        messages.push(assistant("more work"));
+        messages.push(Message::user("next question"));
+        let second = rebuild_after_summary(&messages, "SUMMARY TWO", &[]);
+        assert_eq!(second[1].content, first[1].content, "anchor must not be re-derived");
+        assert!(second[2].content.contains("SUMMARY TWO"));
+        assert!(!second[2].content.contains("SUMMARY ONE"));
+    }
+
+    #[test]
+    fn mid_turn_notes_do_not_move_the_current_turn_boundary() {
+        // A mid-turn nudge ("you haven't edited anything yet") is a user-role
+        // message, but the prompt being answered is still the real one — it
+        // must survive the compaction verbatim, not slide into the summary.
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("renovate the README"),
+            assistant("done"),
+            Message::user("now polish the changelog"),
+            Message::user("[system] mid-turn nudge"),
+        ];
+        let rebuilt = rebuild_after_summary(&messages, "S", &[]);
+        assert!(rebuilt.iter().any(|m| m.content == "now polish the changelog"));
+        assert_eq!(rebuilt.last().unwrap().content, "[system] mid-turn nudge");
+        // The anchor still pins the true first request.
+        assert!(rebuilt[1].content.starts_with(TASK_ANCHOR_PREFIX));
+        assert!(rebuilt[1].content.contains("renovate the README"));
+
+        // Notes only in the tail: the prior summary must not become the
+        // "current turn" on a re-compaction either.
+        let recap = vec![
+            Message::system("sys"),
+            Message::user("original ask"),
+            Message::user(format!("{SUMMARY_PREFIX}. Summary:]\ncompressed")),
+            Message::user("still the ask"),
+        ];
+        let rebuilt = rebuild_after_summary(&recap, "S2", &[]);
+        assert!(rebuilt.iter().any(|m| m.content == "still the ask"));
+        assert_eq!(rebuilt.last().unwrap().content, "still the ask");
+    }
+
+    #[test]
+    fn compaction_message_carries_plan_and_exact_file_digest() {
+        let mut head = vec![
+            Message::system("sys"),
+            Message::user("do the thing"),
+            assistant_calls(&[("read", "src/main.rs"), ("edit", "src/lib.rs"), ("read", "src/main.rs")]),
+            Message::tool_result("read", "code"),
+            Message::tool_result(
+                "read",
+                format!("head\n{ELIDE_NOTE}5000 bytes to save context; re-run the tool if you need this again]"),
+            ),
+            Message::user("current"),
+        ];
+        let plan = vec![
+            PlanItem { text: "step one".into(), done: true },
+            PlanItem { text: "step two".into(), done: false },
+        ];
+        let rebuilt = rebuild_after_summary(&head, "S", &plan);
+        let msg = &rebuilt[2].content;
+        assert!(msg.contains("## Current plan"));
+        assert!(msg.contains("- [x] 1. step one"));
+        assert!(msg.contains("- [ ] 2. step two"));
+        assert!(msg.contains("## Files in play"));
+        // Duplicate read collapses; exact paths, not summary guesses.
+        assert!(msg.contains("- read or outlined: src/main.rs"));
+        assert!(msg.contains("- created or edited: src/lib.rs"));
+        assert!(msg.contains("Older tool outputs were elided"));
+        assert!(msg.contains(".rift/task.md"));
+
+        // No plan → no plan section.
+        head.retain(|m| !m.content.contains(ELIDE_NOTE));
+        let without = rebuild_after_summary(&head, "S", &[]);
+        assert!(!without[2].content.contains("## Current plan"));
+        assert!(!without[2].content.contains("Older tool outputs"));
+    }
+
+    #[test]
+    fn anchor_clips_giant_objectives_and_notes_the_file() {
+        let huge = format!("{} end-of-paste", "x".repeat(ANCHOR_MAX_CHARS + 5000));
+        let messages = vec![Message::system("sys"), Message::user(huge), Message::user("now do it")];
+        let rebuilt = rebuild_after_summary(&messages, "S", &[]);
+        let anchor = &rebuilt[1].content;
+        assert!(anchor.contains("truncated"));
+        assert!(anchor.contains(".rift/sessions/"));
+        assert!(!anchor.contains("end-of-paste"));
+        assert!(
+            anchor.chars().count()
+                <= TASK_ANCHOR_PREFIX.chars().count() + 2 + ANCHOR_MAX_CHARS + ANCHOR_NOTE.chars().count()
+        );
+
+        // Short objectives are pinned whole, no note.
+        let small = vec![Message::system("sys"), Message::user("do X"), Message::user("now do it")];
+        let rebuilt = rebuild_after_summary(&small, "S", &[]);
+        assert!(rebuilt[1].content.contains("do X"));
+        assert!(!rebuilt[1].content.contains("truncated"));
+    }
+
+    #[test]
+    fn summarizer_transcript_hoists_a_prior_summary() {
+        let head = vec![
+            Message::user("first ask"),
+            Message::user(format!("{SUMMARY_PREFIX}. Summary:]\n## Goal\nold goal")),
+            Message::user("second ask"),
+        ];
+        let t = summarizer_transcript(&head, usize::MAX);
+        assert!(t.starts_with("PRIOR SUMMARY"));
+        assert!(t.contains("old goal"));
+        assert!(t.contains("second ask"));
+
+        let fresh = summarizer_transcript(&[Message::user("only ask")], usize::MAX);
+        assert!(!fresh.contains("PRIOR SUMMARY"));
+        assert!(fresh.contains("only ask"));
     }
 }

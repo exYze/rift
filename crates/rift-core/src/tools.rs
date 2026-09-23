@@ -235,7 +235,7 @@ fn myers_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(u8, &'a str)> {
 }
 
 /// One step of the model's self-declared task checklist (the `plan` tool).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanItem {
     pub text: String,
     pub done: bool,
@@ -896,6 +896,14 @@ impl ToolCtx {
     pub fn clear_plan(&self) {
         if let Ok(mut p) = self.plan.lock() {
             p.clear();
+        }
+    }
+
+    /// Restore a plan saved with a session (resume paths) so the pane and the
+    /// next compaction's plan section show the checklist the model left behind.
+    pub fn set_plan(&self, items: Vec<PlanItem>) {
+        if let Ok(mut p) = self.plan.lock() {
+            *p = items;
         }
     }
 
