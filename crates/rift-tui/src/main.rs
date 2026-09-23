@@ -182,7 +182,7 @@ struct Cli {
     /// Max agent-loop iterations per turn [default: 40, or `max_iterations` in config]
     #[arg(long)]
     max_iterations: Option<usize>,
-    /// Resume the most recent session
+    /// Resume the most recent session in this project
     #[arg(long = "continue", short = 'c')]
     cont: bool,
     /// Resume a specific session file
@@ -676,7 +676,7 @@ async fn main() -> Result<()> {
     } else if cli.cont {
         let latest = SessionStore::latest()?;
         if latest.is_none() {
-            eprintln!("no previous session found; starting fresh");
+            eprintln!("no previous session in this project; starting fresh");
         }
         latest
     } else {

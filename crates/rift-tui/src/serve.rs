@@ -172,10 +172,11 @@ async fn discover_models(host: &str, providers: &HashMap<String, ProviderConfig>
     out
 }
 
-/// Metadata for the past-chats picker: every saved session, newest first,
-/// each labelled by its first real user message so the consumer can show a
-/// human title. Best-effort — unreadable or corrupt files are skipped, never
-/// fatal (browsing history must not depend on every autosave being clean).
+/// Metadata for the past-chats picker: every session saved in this project
+/// (`<cwd>/.rift/sessions/`), newest first, each labelled by its first real
+/// user message so the consumer can show a human title. Best-effort —
+/// unreadable or corrupt files are skipped, never fatal (browsing history
+/// must not depend on every autosave being clean).
 fn session_list() -> Vec<Value> {
     let paths = SessionStore::list().unwrap_or_default();
     let mut out = Vec::new();

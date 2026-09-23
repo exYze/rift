@@ -114,7 +114,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/paste", "", "attach a clipboard image to your next message (vision models) — Ctrl+V does this too"),
     ("/permissions", "[add|remove <allow|ask|deny> <rule>]", "show or edit permission rules — Bash(git push *), Edit(src/**), Read(~/.ssh/**)"),
     ("/plan", "[clear]", "show or clear the agent's task checklist"),
-    ("/sessions", "[n]", "list saved sessions, or resume the nth"),
+    ("/sessions", "[n]", "list this project's saved sessions, or resume the nth"),
     ("/save", "<name>", "name this session (keeps autosaving to it)"),
     ("/search", "[url|off]", "show or set the SearXNG endpoint powering web_search and /deep-research"),
     ("/share", "", "export the transcript as one self-contained HTML page (gist-ready)"),
