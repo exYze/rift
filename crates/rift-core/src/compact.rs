@@ -11,6 +11,10 @@
 //! 3. stage 2 — LLM summarization: collapse pruned history into a structured
 //!    summary, keep the current turn verbatim
 //!
+//! The trigger is [`compact_due`] — 96% of num_ctx, the same arithmetic the
+//! frontends' `ctx N%` gauge shows — checked at every iteration boundary, so
+//! an over-line request is never sent.
+//!
 //! Summarization is lossy by nature, so stage 2 never lets it own everything:
 //! the user's original request is pinned verbatim as a hidden "task anchor"
 //! message (created once, reused by every later compaction) and the plan
@@ -22,6 +26,9 @@ use rift_provider::{ChatOptions, ChatRequest, Message, Provider, Role, StreamDel
 
 use crate::tools::PlanItem;
 
+/// Auto-compaction fires when the prompt estimate reaches this percentage of
+/// num_ctx — the same line the frontends' `ctx N%` gauge displays.
+pub const COMPACT_AT_PCT: u64 = 96;
 /// Tokens reserved for the model's output within num_ctx.
 pub const OUTPUT_RESERVE: u64 = 4096;
 /// Safety margin for template overhead / estimator error.
@@ -31,8 +38,34 @@ const PRUNE_MIN_CHARS: usize = 800;
 /// User turns (counted from the end) whose tool outputs are never pruned.
 const PROTECTED_TURNS: usize = 2;
 
+/// Headroom left for the model's own output — not a trigger line any more
+/// (that is [`compact_due`]): this only caps the character budget of the
+/// summarizer's own request.
 pub fn usable_budget(num_ctx: u64) -> u64 {
     num_ctx.saturating_sub(OUTPUT_RESERVE + SAFETY_MARGIN)
+}
+
+/// Should compaction run at this fill level? Deliberately the same arithmetic
+/// as the frontends' gauge (`used * 100 / num_ctx` vs 96) so what the user
+/// sees and what triggers agree.
+pub fn compact_due(used: u64, num_ctx: u64) -> bool {
+    num_ctx > 0 && used.saturating_mul(100) >= COMPACT_AT_PCT.saturating_mul(num_ctx)
+}
+
+/// The fill percentage the frontends' `ctx N%` gauge displays — the same
+/// arithmetic [`compact_due`] compares against.
+pub fn usage_pct(used: u64, num_ctx: u64) -> u64 {
+    if num_ctx == 0 {
+        return 0;
+    }
+    used.saturating_mul(100) / num_ctx
+}
+
+/// The estimated-token count at which [`compact_due`] first trips — the exact
+/// line, not a rounded display (the smallest `used` with `used * 100 >=
+/// COMPACT_AT_PCT * num_ctx`).
+pub fn compact_at(num_ctx: u64) -> u64 {
+    num_ctx.saturating_mul(COMPACT_AT_PCT).div_ceil(100)
 }
 
 pub fn estimate_tokens(text: &str) -> u64 {
@@ -84,11 +117,7 @@ pub fn prune_old_turns(messages: &mut [Message]) -> usize {
     for m in &mut messages[..cutoff] {
         match m.role {
             Role::Tool if m.content.len() > PRUNE_MIN_CHARS => {
-                let head: String = m.content.chars().take(200).collect();
-                m.content = format!(
-                    "{head}\n{ELIDE_NOTE}{} bytes to save context; re-run the tool if you need this again]",
-                    m.content.len()
-                );
+                elide_output(m);
                 touched += 1;
             }
             Role::Assistant if m.thinking.is_some() => {
@@ -96,6 +125,58 @@ pub fn prune_old_turns(messages: &mut [Message]) -> usize {
                 touched += 1;
             }
             _ => {}
+        }
+    }
+    touched
+}
+
+/// Replace a bulky tool output with its head plus the recovery note.
+fn elide_output(m: &mut Message) {
+    let head: String = m.content.chars().take(200).collect();
+    m.content = format!(
+        "{head}\n{ELIDE_NOTE}{} bytes to save context; re-run the tool if you need this again]",
+        m.content.len()
+    );
+}
+
+/// Stage 0, run before every request: drop the reasoning of finished rounds.
+/// Only the round in flight keeps its CoT — its tool results are the newest
+/// messages and DeepSeek's tool loop expects that round's `reasoning_content`
+/// back with them. Everything older is dead weight: a thinking model emits
+/// thousands of tokens per round and, left in, all of it rides along on every
+/// request of the turn.
+pub fn prune_stale_thinking(messages: &mut [Message]) -> usize {
+    let keep = if messages.last().is_some_and(|m| m.role == Role::Tool) {
+        messages.iter().rposition(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+    } else {
+        None
+    };
+    let mut touched = 0;
+    for (i, m) in messages.iter_mut().enumerate() {
+        if m.role == Role::Assistant && m.thinking.is_some() && Some(i) != keep {
+            m.thinking = None;
+            touched += 1;
+        }
+    }
+    touched
+}
+
+/// Stage 3, the last lever: elide the current turn's own finished-round tool
+/// outputs. Every rebuild keeps the current turn verbatim, so when even a
+/// summary leaves the prompt over budget, the turn's earlier outputs are the
+/// only bulk left to give back. The round in flight (everything from the last
+/// assistant message on) keeps its data — that is what the model is working
+/// from right now.
+pub fn prune_current_turn_outputs(messages: &mut [Message]) -> usize {
+    let cutoff = messages
+        .iter()
+        .rposition(|m| m.role == Role::Assistant)
+        .unwrap_or(messages.len());
+    let mut touched = 0;
+    for m in &mut messages[..cutoff] {
+        if m.role == Role::Tool && m.content.len() > PRUNE_MIN_CHARS {
+            elide_output(m);
+            touched += 1;
         }
     }
     touched
@@ -144,11 +225,43 @@ fn is_task_anchor(m: &Message) -> bool {
     m.role == Role::User && m.content.starts_with(TASK_ANCHOR_PREFIX)
 }
 
+/// Bare "keep going" nudges carry no task information. A conversation whose
+/// first real message is one of these (the user typed "继续" into a fresh
+/// session) must not pin it as the original task — that anchor would ground
+/// every later compaction on nothing.
+fn is_continuation_only(text: &str) -> bool {
+    let t = text.trim().trim_end_matches(['。', '.', '，', ',', '!', '！', '~', '～', '…']);
+    let t = t.strip_prefix('请').unwrap_or(t).trim();
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "继续"
+            | "继续吧"
+            | "接着"
+            | "接着来"
+            | "接着做"
+            | "continue"
+            | "go on"
+            | "go ahead"
+            | "keep going"
+            | "proceed"
+            | "carry on"
+    )
+}
+
 /// First real user message — the original request, before any compaction.
+/// Continuation-only nudges are skipped when a later message carries an
+/// actual task; if every candidate is one, fall back to the first message
+/// (better a weak anchor than none).
 fn first_real_user_text(messages: &[Message]) -> Option<String> {
+    let real = |m: &&Message| m.role == Role::User && !is_context_note(m) && !m.content.trim().is_empty();
+    let first = messages.iter().find(real)?;
+    if !is_continuation_only(&first.content) {
+        return Some(first.content.clone());
+    }
     messages
         .iter()
-        .find(|m| m.role == Role::User && !is_context_note(m) && !m.content.trim().is_empty())
+        .find(|m| real(m) && !is_continuation_only(&m.content))
+        .or(Some(first))
         .map(|m| m.content.clone())
 }
 
@@ -162,7 +275,8 @@ pub fn original_task(messages: &[Message]) -> Option<String> {
 }
 
 /// The anchor covering `head`: reuse the pinned one if a previous compaction
-/// left it, otherwise pin the first real user message now.
+/// left it, otherwise pin the first real user message now (bare continuation
+/// nudges are skipped — see [`is_continuation_only`]).
 fn task_anchor(head: &[Message]) -> Option<Message> {
     if let Some(existing) = head.iter().find(|m| is_task_anchor(m)) {
         return Some(existing.clone());
@@ -480,6 +594,57 @@ mod tests {
     }
 
     #[test]
+    fn stale_thinking_is_pruned_except_the_in_flight_round() {
+        let round = |cot: &str| {
+            let mut a = assistant_calls(&[("read", "f")]);
+            a.thinking = Some(cot.into());
+            a
+        };
+        let mut m = vec![
+            Message::system("sys"),
+            Message::user("turn 1"),
+            round("old cot"),
+            Message::tool_result("read", "a"),
+            round("in-flight cot"),
+            Message::tool_result("read", "b"),
+        ];
+        assert_eq!(prune_stale_thinking(&mut m), 1);
+        assert!(m[2].thinking.is_none());
+        assert_eq!(m[4].thinking.as_deref(), Some("in-flight cot"));
+
+        // Between turns no request is pending on a round, so nothing is kept.
+        let mut done = vec![
+            Message::system("sys"),
+            Message::user("turn 1"),
+            {
+                let mut a = assistant("final answer");
+                a.thinking = Some("answer cot".into());
+                a
+            },
+        ];
+        assert_eq!(prune_stale_thinking(&mut done), 1);
+        assert!(done[2].thinking.is_none());
+    }
+
+    #[test]
+    fn current_turn_outputs_are_elided_behind_the_in_flight_round() {
+        let mut m = vec![
+            Message::system("sys"),
+            Message::user("turn 1"),
+            Message::tool_result("read", "x".repeat(5000)),
+            Message::tool_result("read", "y".repeat(400)),
+            assistant_calls(&[("read", "z")]),
+            Message::tool_result("read", "z".repeat(5000)),
+        ];
+        let touched = prune_current_turn_outputs(&mut m);
+        assert_eq!(touched, 1);
+        assert!(m[2].content.contains("elided"));
+        // Under the minimum size — and the in-flight round — stay intact.
+        assert!(!m[3].content.contains("elided"));
+        assert_eq!(m[5].content, "z".repeat(5000));
+    }
+
+    #[test]
     fn estimator_scales_with_calibration() {
         let m = vec![Message::user("a".repeat(4000))];
         let base = estimate_prompt_tokens(&m, 0, 1.0);
@@ -491,6 +656,35 @@ mod tests {
     #[test]
     fn budget_subtracts_reserves() {
         assert_eq!(usable_budget(32_768), 32_768 - OUTPUT_RESERVE - SAFETY_MARGIN);
+    }
+
+    #[test]
+    fn compact_due_matches_the_gauge_arithmetic() {
+        // 96% of 1000: 959 stays, 960 fires — the cut the `ctx N%` gauge
+        // shows as 96.
+        assert!(!compact_due(959, 1000));
+        assert!(compact_due(960, 1000));
+        assert!(compact_due(1500, 1000));
+        // A zero window can't be a fraction of anything — never fires.
+        assert!(!compact_due(0, 0));
+        assert!(!compact_due(1, 0));
+        // Real windows: 8k trips at 7865, 32k at 31458 (96% rounds up).
+        assert!(!compact_due(7864, 8192));
+        assert!(compact_due(7865, 8192));
+        assert!(!compact_due(31457, 32_768));
+        assert!(compact_due(31458, 32_768));
+        // Same cut as the displayed percentage, for every level.
+        for used in [0u64, 1, 959, 960, 5000] {
+            assert_eq!(compact_due(used, 1000), used.saturating_mul(100) / 1000 >= COMPACT_AT_PCT);
+        }
+        // compact_at IS that first trip point — one below it never fires.
+        assert_eq!(compact_at(1000), 960);
+        assert_eq!(compact_at(8192), 7865);
+        assert_eq!(compact_at(32_768), 31458);
+        for n in [1u64, 1000, 8192, 32_768, 131_072] {
+            assert!(!compact_due(compact_at(n) - 1, n));
+            assert!(compact_due(compact_at(n), n));
+        }
     }
 
     #[test]
@@ -538,6 +732,64 @@ mod tests {
         ];
         assert_eq!(original_task(&fresh).unwrap(), "build the thing");
         assert!(original_task(&[Message::system("s"), Message::user(" ")]).is_none());
+    }
+
+    #[test]
+    fn continuation_only_detection_is_conservative() {
+        for nudge in [
+            "继续",
+            "继续吧",
+            "继续。",
+            " 请继续 ",
+            "接着来",
+            "CONTiNUE",
+            "go ahead",
+            "carry on!",
+            "proceed...",
+        ] {
+            assert!(is_continuation_only(nudge), "{nudge:?} is a bare nudge");
+        }
+        for real in [
+            "继续 fix the bug",
+            "continue working on the parser",
+            "build the thing",
+            "修复登录问题",
+        ] {
+            assert!(!is_continuation_only(real), "{real:?} carries a task");
+        }
+    }
+
+    #[test]
+    fn original_task_skips_continuation_only_nudges() {
+        // A session opened with "继续" must not pin that as the task.
+        let nudged = vec![
+            Message::system("sys"),
+            Message::user("继续"),
+            assistant("working on it"),
+            Message::user("fix the login bug"),
+        ];
+        assert_eq!(original_task(&nudged).unwrap(), "fix the login bug");
+
+        let english = vec![
+            Message::system("sys"),
+            Message::user("Continue."),
+            Message::user("请继续吧"),
+            Message::user("repair the parser"),
+        ];
+        assert_eq!(original_task(&english).unwrap(), "repair the parser");
+
+        // A nudge with an actual task attached is not skipped.
+        let mixed = vec![Message::system("sys"), Message::user("继续 fix the bug")];
+        assert_eq!(original_task(&mixed).unwrap(), "继续 fix the bug");
+
+        // Every candidate is a nudge: fall back to the first real message —
+        // better a weak anchor than none.
+        let all_nudges = vec![
+            Message::system("sys"),
+            Message::user("继续"),
+            Message::user("go on"),
+        ];
+        assert_eq!(original_task(&all_nudges).unwrap(), "继续");
     }
 
     #[test]

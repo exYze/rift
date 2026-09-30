@@ -29,6 +29,9 @@ pub struct SavedSession {
     pub plan: Vec<PlanItem>,
 }
 
+/// A session file on disk. Cheap to clone (one path) — the TUI captures a
+/// copy in its pre-compaction save hook.
+#[derive(Clone)]
 pub struct SessionStore {
     path: PathBuf,
 }

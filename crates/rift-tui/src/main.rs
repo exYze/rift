@@ -1183,8 +1183,15 @@ async fn run_headless(
     agent.ctx().bg().set_notify(tx.clone());
 
     let cancel = CancellationToken::new();
-    let stats = agent.run_turn(&prompt, &tx, &cancel).await?;
     let cwd = std::env::current_dir()?.display().to_string();
+    // Record the full session before a mid-turn compaction rewrites it.
+    let hook_store = store.clone();
+    let hook_model = agent.cfg.model.clone();
+    let hook_cwd = cwd.clone();
+    agent.set_pre_compact_hook(Some(Arc::new(move |msgs, plan| {
+        let _ = hook_store.save(&hook_model, &hook_cwd, msgs, plan);
+    })));
+    let stats = agent.run_turn(&prompt, &tx, &cancel).await?;
     let plan = agent.ctx().plan_snapshot();
     store.save(&agent.cfg.model, &cwd, &agent.messages, &plan)?;
     let still_running = agent.ctx().bg().running_count();

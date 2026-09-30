@@ -184,7 +184,7 @@ pub async fn run_command(
         "/config" => cmd_config(rest, agent, cx, fx),
         "/model" => cmd_model(rest, agent, cx, fx).await,
         "/clear" => cmd_clear(agent, cx, fx),
-        "/compact" => cmd_compact(agent, fx, cancel).await,
+        "/compact" => cmd_compact(agent, cx, fx, cancel).await,
         "/copy" => cmd_copy(rest, agent, fx).await,
         "/tokens" => cmd_tokens(agent, fx),
         "/sessions" => cmd_sessions(rest, agent, cx, fx),
@@ -688,11 +688,22 @@ async fn cmd_worktrees(cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<Str
 
 async fn cmd_compact(
     agent: &mut Agent,
+    cx: &CmdCx,
     fx: &UnboundedSender<UiEffect>,
     cancel: &CancellationToken,
 ) -> Result<String> {
     if agent.messages.len() <= 2 {
         bail!("nothing to compact yet");
+    }
+    let plan = agent.ctx().plan_snapshot();
+    // Record the complete session before this rewrites it — best-effort: a
+    // save failure must not block the compaction the user asked for.
+    let cwd = cx.cwd.display().to_string();
+    if let Err(e) = cx.store.save(&agent.cfg.model, &cwd, &agent.messages, &plan) {
+        let _ = fx.send(UiEffect::Out(
+            Kind::Warn,
+            format!("pre-compaction save failed: {e:#}"),
+        ));
     }
     let overhead = compact::estimate_tokens(
         &serde_json::to_string(&agent.registry().tool_defs()).unwrap_or_default(),
@@ -705,7 +716,6 @@ async fn cmd_compact(
         Kind::Info,
         format!("pruned {touched} old output(s): ~{before} → ~{after_prune} tok\nsummarizing earlier history…"),
     ));
-    let plan = agent.ctx().plan_snapshot();
     let rebuilt = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("cancelled"),
@@ -728,24 +738,26 @@ fn cmd_tokens(agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
     );
     let cal = agent.calibration();
     let est = compact::estimate_prompt_tokens(&agent.messages, overhead, cal);
-    let budget = compact::usable_budget(agent.cfg.num_ctx);
+    let line = compact::compact_at(agent.cfg.num_ctx);
     let _ = fx.send(UiEffect::Out(
         Kind::Info,
         format!(
             "model:       {} @ {}\n\
-             num_ctx:     {} ({} usable after output reserve + safety margin)\n\
-             history:     {} messages, ~{est} tok estimated (tool schemas ~{overhead} tok)\n\
-             headroom:    ~{} tok\n\
+             num_ctx:     {} (auto-compacts at {}% ≈ {} tok)\n\
+             history:     {} messages, ~{est} tok estimated ({}% full, ~{overhead} tok of tool schemas)\n\
+             headroom:    ~{} tok to the auto-compact line\n\
              calibration: {cal:.2}× (actual/estimated, learned from prompt_eval_count)",
             agent.cfg.model,
             agent.client().base_url(),
             agent.cfg.num_ctx,
-            budget,
+            compact::COMPACT_AT_PCT,
+            line,
             agent.messages.len(),
-            budget.saturating_sub(est),
+            compact::usage_pct(est, agent.cfg.num_ctx),
+            line.saturating_sub(est),
         ),
     ));
-    Ok(format!("~{est}/{budget} tok"))
+    Ok(format!("~{est}/{line} tok"))
 }
 
 fn fmt_age(saved_at: u64) -> String {

@@ -15,10 +15,11 @@
 
 use std::io::stdout;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rift_core::{Agent, AgentEvent, AskRequest, PlanItem, SessionStore, Skill, TurnStats};
+use rift_core::{Agent, AgentEvent, AskRequest, PlanItem, SessionStore, Skill, TurnEnding, TurnStats};
 use rift_ollama::{ChatOptions, ChatRequest, Message, Role, StreamDelta};
 use tokio::sync::oneshot;
 
@@ -1398,6 +1399,68 @@ mod tests {
         assert!(!goal_met(""));
     }
 
+    fn pitem(text: &str, done: bool) -> PlanItem {
+        PlanItem { text: text.into(), done }
+    }
+
+    #[test]
+    fn auto_continue_fires_on_compaction_and_on_abnormal_unfinished_plan() {
+        let open = vec![pitem("step 1", true), pitem("step 2", false)];
+        // Trigger 1: mid-turn compaction — plan state is irrelevant.
+        assert!(auto_continue_due(true, true, TurnEnding::Answered, &[], 0, false));
+        assert!(auto_continue_due(true, true, TurnEnding::Answered, &open, 2, false));
+        // Trigger 2: abnormal ending + unfinished items.
+        for ending in [
+            TurnEnding::Wrapped,
+            TurnEnding::Stuck,
+            TurnEnding::MaxIterations,
+            TurnEnding::Error,
+            TurnEnding::Empty,
+            TurnEnding::Overflow,
+        ] {
+            assert!(ending.abnormal());
+            assert!(auto_continue_due(false, true, ending, &open, 0, false));
+            // No plan (or a done plan) gives trigger 2 nothing to finish.
+            assert!(!auto_continue_due(false, true, ending, &[], 0, false));
+            assert!(!auto_continue_due(
+                false,
+                true,
+                ending,
+                &[pitem("step 1", true)],
+                0,
+                false
+            ));
+        }
+        // A clean answer never continues on its own, plan or no plan.
+        assert!(!auto_continue_due(false, true, TurnEnding::Answered, &open, 0, false));
+        // Cancelled is the user's doing — never auto-continue after Esc.
+        assert!(!auto_continue_due(false, true, TurnEnding::Cancelled, &open, 0, false));
+        // Compaction continues regardless of the checklist: an all-done list
+        // is often stale and must not strand a turn disturbed mid-work.
+        assert!(auto_continue_due(
+            true,
+            true,
+            TurnEnding::Answered,
+            &[pitem("step 1", true)],
+            0,
+            false
+        ));
+    }
+
+    #[test]
+    fn auto_continue_respects_cap_typing_and_failed_turns() {
+        let open = vec![pitem("step 1", false)];
+        // Cap reached — 3 turns in a row is the limit.
+        assert!(auto_continue_due(true, true, TurnEnding::Answered, &[], 2, false));
+        assert!(!auto_continue_due(true, true, TurnEnding::Answered, &[], 3, false));
+        // The user is typing: their next instruction wins.
+        assert!(!auto_continue_due(true, true, TurnEnding::Answered, &[], 0, true));
+        // The turn never ran (synthesized Done on provider error before any
+        // iteration) — nothing happened, nothing to continue.
+        assert!(!auto_continue_due(true, false, TurnEnding::Error, &[], 0, false));
+        assert!(!auto_continue_due(false, false, TurnEnding::Stuck, &open, 0, false));
+    }
+
     #[test]
     fn scope_flag_parses_and_placements_differ() {
         assert_eq!(parse_scope_flag(" make coffee"), (false, "make coffee".into()));
@@ -1790,6 +1853,9 @@ struct App {
     /// Auto-submission queued by goal/loop logic; the main loop (which owns
     /// prompt_tx) picks it up when the agent is idle.
     pending_auto: Option<String>,
+    /// How many auto-continue turns have run since the user last submitted
+    /// anything — capped at AUTO_CONTINUE_MAX, reset by user input.
+    auto_continue_runs: u32,
     /// Assistant text accumulated over the current turn (goal-met check).
     turn_reply: String,
     /// Selected row in the slash-command palette popup.
@@ -1891,6 +1957,7 @@ impl App {
             goal: None,
             loop_state: None,
             pending_auto: None,
+            auto_continue_runs: 0,
             turn_reply: String::new(),
             palette_idx: 0,
             palette_off: false,
@@ -2283,18 +2350,26 @@ impl App {
                     "done — {} steps · {} prompt tok · {} out tok · {:.1} tok/s",
                     stats.iterations, stats.prompt_tokens, stats.output_tokens, stats.tokens_per_sec
                 );
-                self.after_turn(cancelled, stats.iterations > 0);
+                self.after_turn(
+                    cancelled,
+                    stats.iterations > 0,
+                    stats.failures.compact_prunes > 0 || stats.failures.compact_summaries > 0,
+                    stats.ending,
+                );
             }
         }
     }
 
-    /// Post-turn /goal and /loop bookkeeping. `ran` is false when the turn
-    /// errored out before a single model step (don't auto-continue into a
-    /// tight error loop).
-    fn after_turn(&mut self, cancelled: bool, ran: bool) {
+    /// Post-turn /goal, /loop and auto-continue bookkeeping. `ran` is false
+    /// when the turn errored out before a single model step (don't
+    /// auto-continue into a tight error loop). `compacted` is true when any
+    /// stage ran mid-turn (prune or summarize); `ending` comes from the
+    /// turn's stats; see [`auto_continue_due`] for the triggers.
+    fn after_turn(&mut self, cancelled: bool, ran: bool, compacted: bool, ending: TurnEnding) {
         if cancelled {
             // Esc is the escape hatch from auto-continuation — always honor it.
             self.pending_auto = None;
+            self.auto_continue_runs = 0;
             // Don't fire a surprise notification turn right after a cancel;
             // the completions already showed in the transcript.
             self.task_notes.clear();
@@ -2306,6 +2381,12 @@ impl App {
                 self.transcript.push_block(Kind::Info, "↻ loop stopped".into());
             }
             return;
+        }
+        if ending == TurnEnding::Empty {
+            self.transcript.push_block(
+                Kind::Warn,
+                "! the model's reply was empty — its output budget likely went into thinking; nothing to show".into(),
+            );
         }
         if let Some(mut goal) = self.goal.take() {
             if goal_met(&self.turn_reply) {
@@ -2340,6 +2421,35 @@ impl App {
         if !ran && self.loop_state.as_ref().is_some_and(|l| l.every.is_none()) {
             self.loop_state = None;
             self.transcript.push_block(Kind::Warn, "! loop stopped — the last run failed".into());
+        }
+        // Auto-continue the conversation when the turn left work unfinished —
+        // it compacted mid-flight, or ended abnormally with plan items still
+        // open. A goal/loop continuation queued above wins; this only fills
+        // an empty slot.
+        if self.pending_auto.is_none()
+            && auto_continue_due(
+                compacted,
+                ran,
+                ending,
+                &self.plan,
+                self.auto_continue_runs,
+                !self.input.trim().is_empty(),
+            )
+        {
+            self.auto_continue_runs += 1;
+            let why = if compacted {
+                "context compacted mid-turn".to_string()
+            } else {
+                format!("plan unfinished and the turn ended abnormally ({})", ending.as_str())
+            };
+            self.transcript.push_block(
+                Kind::Info,
+                format!(
+                    "◎ {why} — auto-continuing ({}/{AUTO_CONTINUE_MAX}) · Esc or a new instruction stops",
+                    self.auto_continue_runs
+                ),
+            );
+            self.pending_auto = Some(AUTO_CONTINUE_PROMPT.into());
         }
     }
 
@@ -3409,6 +3519,12 @@ fn is_paste_burst(gap: Duration, burst_run: u32, more_queued: bool) -> bool {
 const GOAL_MAX_RUNS: u32 = 25;
 /// /loop run cap — a week of half-hourly runs; /loop again re-arms.
 const LOOP_MAX_RUNS: u32 = 336;
+/// Consecutive auto-continue turns ("继续") after a mid-turn compaction or
+/// an abnormal ending with the plan unfinished — shared cap for both
+/// triggers; any user submission re-arms it.
+const AUTO_CONTINUE_MAX: u32 = 3;
+/// The continuation prompt itself — one place to change it.
+const AUTO_CONTINUE_PROMPT: &str = "继续";
 
 struct GoalState {
     condition: String,
@@ -3446,6 +3562,30 @@ fn goal_continuation(condition: &str) -> String {
 /// the goal is met?
 fn goal_met(reply: &str) -> bool {
     reply.lines().any(|l| l.trim_start().starts_with("GOAL MET"))
+}
+
+/// Should the turn auto-continue? Two independent triggers, one shared cap:
+/// - the turn compacted mid-flight (either stage — prune or summarize), so
+///   its work likely did not finish. The checklist is no gate here: an
+///   all-done list is often stale (it predates the turn's own plan edits),
+///   and it must not strand a turn that was just disturbed mid-work;
+/// - it ended abnormally (stuck, out of iterations, wrap-up, empty reply,
+///   provider error) while the plan checklist still had unfinished items.
+///
+/// Never when the user is typing (their next instruction wins), or when the
+/// turn never reached the model.
+fn auto_continue_due(
+    compacted: bool,
+    ran: bool,
+    ending: TurnEnding,
+    plan: &[PlanItem],
+    runs: u32,
+    user_typing: bool,
+) -> bool {
+    if !ran || user_typing || runs >= AUTO_CONTINUE_MAX {
+        return false;
+    }
+    compacted || (ending.abnormal() && plan.iter().any(|i| !i.done))
 }
 
 /// Run one /btw side question on a UI-side task (modeled on Claude Code's
@@ -3729,9 +3869,19 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                     if !images.is_empty() {
                         agent.attach_images(images);
                     }
+                    // Re-installed every turn (cheap) so /save and /model
+                    // changes are picked up: a compaction must first write
+                    // the full pre-compaction history to the current file.
+                    let hook_store = cx.store.clone();
+                    let hook_model = agent.cfg.model.clone();
+                    let hook_cwd = cwd_str.clone();
+                    agent.set_pre_compact_hook(Some(Arc::new(move |msgs, plan| {
+                        let _ = hook_store.save(&hook_model, &hook_cwd, msgs, plan);
+                    })));
                     if let Err(e) = agent.run_turn(&prompt, &ev_tx, &cancel).await {
                         let _ = ev_tx.send(AgentEvent::Warning(format!("error: {e:#}")));
-                        let _ = ev_tx.send(AgentEvent::Done(TurnStats::default()));
+                        let failed = TurnStats { ending: TurnEnding::Error, ..Default::default() };
+                        let _ = ev_tx.send(AgentEvent::Done(failed));
                     }
                     let plan = agent.ctx().plan_snapshot();
                     if let Err(e) = cx.store.save(&agent.cfg.model, &cwd_str, &agent.messages, &plan) {
@@ -4400,6 +4550,8 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                             app.history.push(raw.clone());
                             app.history_idx = None;
                             app.transcript.push_block(Kind::User, raw.clone());
+                            // The user is driving again — re-arm auto-continue.
+                            app.auto_continue_runs = 0;
                             app.busy = true;
                             app.turn_started = Some(Instant::now());
                             app.transcript.scroll_from_bottom = 0;
