@@ -21,6 +21,8 @@
 //! checklist plus an exact file digest ride along in the summary message
 //! itself — see `rebuild_after_summary`.
 
+use std::path::Path;
+
 use anyhow::Result;
 use rift_provider::{ChatOptions, ChatRequest, Message, Provider, Role, StreamDelta};
 
@@ -33,6 +35,11 @@ pub const COMPACT_AT_PCT: u64 = 96;
 pub const OUTPUT_RESERVE: u64 = 4096;
 /// Safety margin for template overhead / estimator error.
 pub const SAFETY_MARGIN: u64 = 1024;
+/// Consecutive summarization failures after which automatic compaction stops
+/// trying for the rest of the session. Pruning stages keep running, so the
+/// budget is still enforced; a manual `/compact` forces a retry, and a
+/// successful summary resets the count.
+pub const MAX_SUMMARY_FAILURES: u32 = 3;
 /// Don't bother eliding tool outputs smaller than this (chars).
 const PRUNE_MIN_CHARS: usize = 800;
 /// User turns (counted from the end) whose tool outputs are never pruned.
@@ -130,11 +137,25 @@ pub fn prune_old_turns(messages: &mut [Message]) -> usize {
     touched
 }
 
-/// Replace a bulky tool output with its head plus the recovery note.
+/// Chars kept from each end of an elided tool output. The tail matters:
+/// command and test outputs put the verdict there (errors, counts, exit
+/// status), while the head carries the context.
+const ELIDE_HEAD_CHARS: usize = 150;
+const ELIDE_TAIL_CHARS: usize = 50;
+
+/// Replace a bulky tool output with its head and tail plus the recovery note.
 fn elide_output(m: &mut Message) {
-    let head: String = m.content.chars().take(200).collect();
+    let total_chars = m.content.chars().count();
+    let head: String = m.content.chars().take(ELIDE_HEAD_CHARS).collect();
+    let tail: String = m
+        .content
+        .chars()
+        .skip(total_chars.saturating_sub(ELIDE_TAIL_CHARS))
+        .collect();
     m.content = format!(
-        "{head}\n{ELIDE_NOTE}{} bytes to save context; re-run the tool if you need this again]",
+        "{head}\n[... {} chars omitted ...]\n{tail}\n{ELIDE_NOTE}{} bytes to save context; \
+         re-run the tool if you need this again]",
+        total_chars.saturating_sub(ELIDE_HEAD_CHARS + ELIDE_TAIL_CHARS),
         m.content.len()
     );
 }
@@ -348,6 +369,111 @@ pub fn exploration(messages: &[Message]) -> Exploration {
     exp
 }
 
+// === Post-compaction re-attachment ====================================
+//
+// A summary erases the old tool results — including the file contents the
+// agent was working from. Without help the model re-reads the same files
+// (burning the context that was just freed) or keeps working from a lossy
+// paraphrase. After a successful summarization the compactor therefore
+// re-reads the files the agent itself touched, most recent first, and the
+// agent appends their current disk contents as one hidden note right behind
+// the summary. The trigger is still `compact_due`: the gate refuses the note
+// if it would push the prompt back over the line.
+
+/// At most this many files are re-attached after a compaction.
+const ATTACH_MAX_FILES: usize = 5;
+/// Per-file cap (chars) for a re-attached file's contents.
+const ATTACH_MAX_CHARS_PER_FILE: usize = 6000;
+/// Hard cap for the whole re-attached block (chars).
+const ATTACH_TOTAL_CHARS: usize = 20_000;
+
+/// Character budget for the re-attached block under `num_ctx`: roughly a
+/// tenth of the window (tokens ≈ chars/4), hard-capped. Room for a handful
+/// of source files without undoing the compaction that just ran.
+pub fn attachment_budget_chars(num_ctx: u64) -> usize {
+    (num_ctx / 10).saturating_mul(4).min(ATTACH_TOTAL_CHARS as u64) as usize
+}
+
+/// Files worth re-attaching after a compaction: everything the agent read,
+/// outlined, wrote or edited before the current turn — most recently touched
+/// first, edited files before merely-read ones. The current turn's files are
+/// excluded: its tool outputs are kept verbatim, so re-reading them would
+/// only duplicate what is already in the prompt.
+pub fn attachment_targets(messages: &[Message]) -> Vec<String> {
+    let cutoff = current_turn_start(messages);
+    let mut changed: Vec<String> = Vec::new();
+    let mut read: Vec<String> = Vec::new();
+    for m in messages[..cutoff].iter().rev() {
+        if m.role != Role::Assistant {
+            continue;
+        }
+        for tc in m.tool_calls.iter().rev() {
+            let Some(path) = tc.function.arguments.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            match tc.function.name.as_str() {
+                "write" | "edit" => push_unique(&mut changed, path),
+                "read" | "outline" => push_unique(&mut read, path),
+                _ => {}
+            }
+        }
+    }
+    read.retain(|p| !changed.contains(p));
+    changed.extend(read);
+    changed.truncate(ATTACH_MAX_FILES);
+    changed
+}
+
+/// Build the re-attachment note: the on-disk contents of `targets`, capped
+/// per file and in total. `None` when nothing is readable (deleted files,
+/// binary data, an empty list) — the caller then simply skips the step.
+pub fn post_compact_attachments(
+    cwd: &Path,
+    targets: &[String],
+    budget_chars: usize,
+) -> Option<Message> {
+    if targets.is_empty() || budget_chars == 0 {
+        return None;
+    }
+    let per_file = ATTACH_MAX_CHARS_PER_FILE.min(budget_chars / 2).max(1);
+    let mut out = String::from(
+        "[system] files in play — re-read from disk after the compaction, so this is what is on \
+         disk now (the summary above may be stale about them):\n",
+    );
+    let mut attached = 0;
+    for path in targets.iter().take(ATTACH_MAX_FILES) {
+        if out.len() >= budget_chars {
+            break;
+        }
+        let Ok(text) = read_capped(&cwd.join(path), per_file) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n### {path}\n{text}\n"));
+        attached += 1;
+    }
+    (attached > 0).then(|| Message::user(out))
+}
+
+/// Read a file's head without slurping a giant file: stop after `max_chars`
+/// (plus slack for a multi-byte tail), lossy on invalid UTF-8.
+fn read_capped(path: &Path, max_chars: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((max_chars as u64).saturating_mul(4).saturating_add(4))
+        .read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let truncated = text.chars().count() > max_chars;
+    let mut clipped: String = text.chars().take(max_chars).collect();
+    if truncated {
+        clipped.push_str("\n…[truncated — read the file for the rest]");
+    }
+    Ok(clipped)
+}
+
 /// Index of the current turn's first message: the last user message the user
 /// themselves wrote — the prompt being answered right now (everything from
 /// there on stays verbatim). A mid-turn `[system]` nudge or an earlier
@@ -540,6 +666,17 @@ pub async fn summarize_history(
     };
     let mut noop = |_: StreamDelta| {};
     let outcome = client.chat_stream(&req, &mut noop).await?;
+    // A compromised summary is worse than no summary: it would replace the
+    // real history with a truncated/empty digest and look like success.
+    if outcome.truncation_suspected {
+        anyhow::bail!("the summarizer's prompt overflowed num_ctx and was truncated");
+    }
+    if outcome.done_reason.as_deref() == Some("length") {
+        anyhow::bail!("the summary hit the output limit and was cut off");
+    }
+    if outcome.message.content.trim().is_empty() {
+        anyhow::bail!("the summarizer returned an empty summary");
+    }
     Ok(rebuild_after_summary(messages, &outcome.message.content, plan))
 }
 
@@ -581,6 +718,26 @@ mod tests {
             Message::user("turn 3"),
             Message::tool_result("read", "z".repeat(5000)),
         ]
+    }
+
+    #[test]
+    fn elision_keeps_the_head_and_the_tail() {
+        let mut m = Message::tool_result(
+            "bash",
+            format!("START {}\nfinal: 42 tests failed", "m".repeat(5000)),
+        );
+        elide_output(&mut m);
+        assert!(m.content.starts_with("START "), "head kept: {}", m.content);
+        assert!(m.content.contains("final: 42 tests failed"), "{}", m.content);
+        assert!(m.content.contains("chars omitted"));
+        assert!(m.content.contains(ELIDE_NOTE));
+        assert!(m.content.chars().count() < 500, "still bulky: {}", m.content.chars().count());
+
+        // Short outputs (stage 3 can hit just-over-threshold ones) still
+        // round-trip both ends without panicking.
+        let mut short = Message::tool_result("read", "abc");
+        elide_output(&mut short);
+        assert!(short.content.contains("abc"));
     }
 
     #[test]
@@ -890,6 +1047,64 @@ mod tests {
     }
 
     #[test]
+    fn attachment_targets_skip_the_current_turn_and_prefer_edits() {
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("old ask"),
+            assistant_calls(&[("read", "src/a.rs")]),
+            Message::tool_result("read", "code"),
+            assistant_calls(&[("read", "src/b.rs"), ("write", "src/c.rs")]),
+            Message::tool_result("read", "code"),
+            Message::user("now polish"),
+            assistant_calls(&[("read", "src/current.rs")]),
+            Message::tool_result("read", "code"),
+        ];
+        // Most recently touched first, edits before reads, and the current
+        // turn's own file excluded (its tool result is still verbatim).
+        assert_eq!(
+            attachment_targets(&messages),
+            vec!["src/c.rs", "src/b.rs", "src/a.rs"]
+        );
+    }
+
+    #[test]
+    fn attachment_budget_scales_with_the_window_and_is_capped() {
+        assert_eq!(attachment_budget_chars(0), 0);
+        assert_eq!(attachment_budget_chars(8192), 3276); // ~a tenth of the window
+        assert_eq!(attachment_budget_chars(100_000), 20_000); // hard cap
+        assert_eq!(attachment_budget_chars(1_000_000), 20_000);
+    }
+
+    #[test]
+    fn attachments_read_from_disk_with_caps_and_skip_unreadable() {
+        let dir = std::env::temp_dir().join(format!("rift-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("small.txt"), "hello from disk").unwrap();
+        std::fs::write(dir.join("big.txt"), "x".repeat(5000)).unwrap();
+
+        let targets = vec![
+            "small.txt".to_string(),
+            "missing.txt".to_string(),
+            "big.txt".to_string(),
+        ];
+        let msg = post_compact_attachments(&dir, &targets, 600).expect("attachments");
+        assert_eq!(msg.role, Role::User);
+        assert!(msg.content.starts_with("[system] files in play"));
+        assert!(msg.content.contains("### small.txt\nhello from disk"));
+        assert!(msg.content.contains("### big.txt"));
+        assert!(msg.content.contains("…[truncated — read the file for the rest]"));
+        // Unreadable files are skipped, not noted.
+        assert!(!msg.content.contains("missing.txt"));
+        // Per-file cap (600 / 2 = 300 chars) keeps big.txt's body short.
+        assert!(msg.content.chars().count() < 900);
+
+        assert!(post_compact_attachments(&dir, &[], 600).is_none());
+        assert!(post_compact_attachments(&dir, &["missing.txt".into()], 600).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn anchor_clips_giant_objectives_and_notes_the_file() {
         let huge = format!("{} end-of-paste", "x".repeat(ANCHOR_MAX_CHARS + 5000));
         let messages = vec![Message::system("sys"), Message::user(huge), Message::user("now do it")];
@@ -925,5 +1140,63 @@ mod tests {
         let fresh = summarizer_transcript(&[Message::user("only ask")], usize::MAX);
         assert!(!fresh.contains("PRIOR SUMMARY"));
         assert!(fresh.contains("only ask"));
+    }
+
+    struct StubSummaryProvider {
+        content: String,
+        done_reason: Option<String>,
+        truncation_suspected: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for StubSummaryProvider {
+        fn base_url(&self) -> &str {
+            "stub"
+        }
+        async fn tags(&self) -> Result<Vec<rift_provider::ModelEntry>> {
+            Ok(vec![])
+        }
+        async fn show(&self, _m: &str) -> Result<rift_provider::ModelCapabilities> {
+            Ok(rift_provider::ModelCapabilities::default())
+        }
+        async fn chat_stream(
+            &self,
+            _req: &ChatRequest,
+            on_delta: &mut (dyn FnMut(StreamDelta) + Send),
+        ) -> Result<rift_provider::ChatOutcome> {
+            on_delta(StreamDelta::Content(self.content.clone()));
+            let mut message = Message::user("");
+            message.role = Role::Assistant;
+            message.content = self.content.clone();
+            Ok(rift_provider::ChatOutcome {
+                message,
+                done_reason: self.done_reason.clone(),
+                stats: rift_provider::ChatStats::default(),
+                truncation_suspected: self.truncation_suspected,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_compromised_summary_is_rejected() {
+        let messages = msgs();
+        let run = |content: &str, done_reason: Option<&str>, truncation: bool| {
+            let p = StubSummaryProvider {
+                content: content.into(),
+                done_reason: done_reason.map(Into::into),
+                truncation_suspected: truncation,
+            };
+            let messages = messages.clone();
+            async move { summarize_history(&p, "m", 8192, &messages, &[]).await }
+        };
+        let err = run("S", None, true).await.unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
+        let err = run("S", Some("length"), false).await.unwrap_err();
+        assert!(err.to_string().contains("cut off"), "{err}");
+        let err = run("  \n", None, false).await.unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+        // A clean summary still goes through.
+        let ok = run("## Goal\nship it", Some("stop"), false).await.unwrap();
+        assert!(ok.iter().any(|m| m.content.contains("ship it")));
     }
 }

@@ -55,18 +55,99 @@ pub fn append_memory(cwd: &Path, fact: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The memory content for the system prompt (None = no memory yet).
+/// The memory content for the system prompt (None = no memory yet). Over the
+/// budget, whole entries are selected rather than a blind char cut: the
+/// header always stays, the newest entries win (memory grows by appending,
+/// and the latest learnings are the ones the current work is most likely to
+/// need), and a note points at the full file for the older ones.
 pub fn load_memory(cwd: &Path) -> Option<String> {
     let text = std::fs::read_to_string(memory_path(cwd)).ok()?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mut shown: String = trimmed.chars().take(MEMORY_PROMPT_CAP).collect();
-    if shown.len() < trimmed.len() {
-        shown.push_str("\n[memory truncated — read .rift/memory.md for the rest]");
+    if trimmed.chars().count() <= MEMORY_PROMPT_CAP {
+        return Some(trimmed.to_string());
     }
-    Some(shown)
+    Some(select_memory_entries(trimmed, MEMORY_PROMPT_CAP))
+}
+
+/// Approximate room reserved for the "entries omitted" pointer, so the
+/// selection never overshoots the prompt budget to fit the note.
+const MEMORY_NOTE_RESERVE: usize = 200;
+
+/// Split a memory file into (header lines, entries). An entry starts at a
+/// `- ` bullet and absorbs following lines up to the next bullet.
+fn split_memory_entries(text: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
+    let mut header: Vec<&str> = vec![];
+    let mut entries: Vec<Vec<&str>> = vec![];
+    let mut current: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        if line.trim_start().starts_with("- ") {
+            if let Some(mut group) = current.take() {
+                while group.last().is_some_and(|l| l.trim().is_empty()) {
+                    group.pop();
+                }
+                entries.push(group);
+            }
+            current = Some(vec![line]);
+        } else if let Some(group) = current.as_mut() {
+            group.push(line);
+        } else {
+            header.push(line);
+        }
+    }
+    if let Some(mut group) = current {
+        while group.last().is_some_and(|l| l.trim().is_empty()) {
+            group.pop();
+        }
+        entries.push(group);
+    }
+    (header, entries)
+}
+
+/// Budgeted view of an over-long memory file: header plus whole newest
+/// entries, with an explicit pointer at the full file.
+fn select_memory_entries(text: &str, cap: usize) -> String {
+    let (header, entries) = split_memory_entries(text);
+    if entries.is_empty() {
+        // Freeform markdown (no bullets): fall back to a hard char cut.
+        let mut shown: String = text.chars().take(cap).collect();
+        shown.push_str("\n[memory truncated — read .rift/memory.md for the rest]");
+        return shown;
+    }
+    let header_text = header.join("\n");
+    let header_text = header_text.trim_end();
+    let mut budget = cap.saturating_sub(header_text.chars().count() + MEMORY_NOTE_RESERVE);
+    let mut kept: Vec<String> = vec![];
+    for entry in entries.iter().rev() {
+        let text = entry.join("\n");
+        let len = text.chars().count() + 1;
+        if len > budget {
+            break;
+        }
+        budget -= len;
+        kept.push(text);
+    }
+    kept.reverse();
+    let mut out = String::new();
+    if !header_text.is_empty() {
+        out.push_str(header_text);
+        out.push('\n');
+    }
+    for entry in &kept {
+        out.push_str(entry);
+        out.push('\n');
+    }
+    if kept.len() < entries.len() {
+        out.push_str(&format!(
+            "\n[memory budget: {} of {} entries shown (newest) — the rest are in \
+             .rift/memory.md: read or grep that file when the task may touch an older note]",
+            kept.len(),
+            entries.len()
+        ));
+    }
+    out.trim_end().to_string()
 }
 
 #[cfg(test)]
@@ -91,6 +172,43 @@ mod tests {
         assert!(append_memory(&dir, "   ").is_err());
         let essay = (0..10).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
         assert!(append_memory(&dir, &essay).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn over_budget_memory_keeps_whole_newest_entries() {
+        let dir = std::env::temp_dir().join(format!("rift-memory-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".rift")).unwrap();
+
+        let mut body = String::from("# Project memory\n\nFacts saved across rift sessions.\n");
+        for i in 0..30 {
+            body.push_str(&format!("- fact-{i:02} {}\n", "x".repeat(280)));
+        }
+        // A multi-line entry: both of its lines must survive together.
+        body.push_str("- multi-line fact\n  second line of multi-line fact\n");
+        assert!(body.chars().count() > MEMORY_PROMPT_CAP);
+        std::fs::write(memory_path(&dir), &body).unwrap();
+
+        let loaded = load_memory(&dir).unwrap();
+        assert!(loaded.chars().count() <= MEMORY_PROMPT_CAP, "over budget: {}", loaded.chars().count());
+        // The newest entry is shown whole — a blind front-truncation would
+        // drop it entirely or cut it mid-line.
+        assert!(loaded.contains("multi-line fact"), "{loaded}");
+        assert!(loaded.contains("second line of multi-line fact"), "{loaded}");
+        assert!(loaded.contains("fact-29"));
+        assert!(!loaded.contains("fact-00"), "the oldest entries make way for the newest");
+        // The header and the pointer to the full file survive.
+        assert!(loaded.starts_with("# Project memory"));
+        assert!(loaded.contains("entries shown (newest)"));
+        assert!(loaded.contains(".rift/memory.md"));
+
+        // Freeform markdown without bullets falls back to a char cut.
+        std::fs::write(memory_path(&dir), "x".repeat(MEMORY_PROMPT_CAP + 500)).unwrap();
+        let loaded = load_memory(&dir).unwrap();
+        assert!(loaded.contains("memory truncated"));
+        assert!(loaded.chars().count() <= MEMORY_PROMPT_CAP + 80);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

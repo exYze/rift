@@ -26,6 +26,17 @@ const BASH_MAX_TIMEOUT_SECS: u64 = 300;
 /// Default cap for commands that look like dev servers/watchers — they never
 /// exit, so waiting the full default timeout just wastes the model's time.
 const SERVER_PROBE_SECS: u64 = 15;
+/// After the shell exits, wait at most this long for its output pipes to
+/// reach EOF. EOF is NOT the completion signal — the shell's exit is. A
+/// command like `cd … && nohup app >log 2>&1 &` inside a `;` chain leaves a
+/// subshell holding the write ends while the real work runs (a GUI app, a
+/// server); waiting for their EOF would hang the tool, and the turn, until
+/// that process dies — forever for a daemon.
+const BASH_DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// Capture cap for a pipe reader that outlives its tool call. Past this the
+/// reader keeps draining and discarding instead of closing the pipe: closing
+/// it would SIGPIPE a legitimately detached background process.
+const BASH_PIPE_CAP: usize = 1 << 20;
 
 /// Shell patterns refused regardless of configuration.
 const BASH_DENY_BUILTIN: &[&str] = &[
@@ -1055,6 +1066,7 @@ impl ToolRegistry {
                 Box::new(PlanTool),
                 Box::new(TaskTool),
                 Box::new(RememberTool),
+                Box::new(RecallTool),
                 Box::new(FetchTool),
                 Box::new(WebSearchTool),
             ],
@@ -1674,6 +1686,31 @@ fn shell_command(command: &str) -> tokio::process::Command {
     }
 }
 
+/// Drain one pipe into a shared, capped buffer until EOF. The buffer is
+/// shared rather than returned so the caller can report everything captured
+/// up to the moment the shell exited even when EOF never arrives (a detached
+/// descendant still holds the write end) — the reader task is then simply
+/// left to drain-and-discard on its own.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: Option<R>,
+    sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    let Some(pipe) = pipe.as_mut() else { return };
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut buf) = sink.lock() {
+                    let room = BASH_PIPE_CAP.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
+    }
+}
+
 struct BashTool;
 
 #[async_trait]
@@ -1734,25 +1771,15 @@ impl Tool for BashTool {
         let mut child = cmd.spawn().context("spawning shell")?;
         let pid = child.id();
 
-        // Read pipes concurrently so output survives a timeout kill.
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        let out_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(p) = stdout_pipe.as_mut() {
-                use tokio::io::AsyncReadExt;
-                let _ = p.read_to_end(&mut buf).await;
-            }
-            buf
-        });
-        let err_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(p) = stderr_pipe.as_mut() {
-                use tokio::io::AsyncReadExt;
-                let _ = p.read_to_end(&mut buf).await;
-            }
-            buf
-        });
+        // Read pipes concurrently so output survives a timeout kill. The
+        // buffers are shared rather than task return values: when the shell
+        // exits but a detached descendant keeps the pipes open (see
+        // BASH_DRAIN_GRACE), the readers are abandoned while draining and
+        // whatever they captured must still reach the report.
+        let out_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let err_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut out_task = tokio::spawn(read_capped(child.stdout.take(), out_buf.clone()));
+        let mut err_task = tokio::spawn(read_capped(child.stderr.take(), err_buf.clone()));
 
         let status = match tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await {
             Ok(s) => Some(s?),
@@ -1783,8 +1810,18 @@ impl Tool for BashTool {
                 None
             }
         };
-        let stdout_bytes = out_task.await.unwrap_or_default();
-        let stderr_bytes = err_task.await.unwrap_or_default();
+        // The shell's exit is the completion signal, not pipe EOF: give the
+        // pipes a short grace to drain (normally instant), then report what
+        // arrived. A detached process still holding them keeps the readers
+        // draining in the background without blocking the tool.
+        let drained = tokio::time::timeout(
+            BASH_DRAIN_GRACE,
+            async { let _ = tokio::join!(&mut out_task, &mut err_task); },
+        )
+        .await
+        .is_ok();
+        let stdout_bytes = out_buf.lock().map(|b| b.clone()).unwrap_or_default();
+        let stderr_bytes = err_buf.lock().map(|b| b.clone()).unwrap_or_default();
 
         let mut text = String::new();
         // Strip ANSI color/control sequences (npm, cargo, git…): they corrupt
@@ -1823,6 +1860,13 @@ impl Tool for BashTool {
                 ));
             }
             Some(_) => {}
+        }
+        if !drained {
+            text.push_str(
+                "\n[the shell exited, but a background process still holds this command's output \
+                 open — the text above is all that was captured before it detached; that process \
+                 keeps running. Use run_in_background=true for commands meant to outlive the call.]",
+            );
         }
         Ok(text)
     }
@@ -1873,8 +1917,14 @@ fn bash_background(command: &str, ctx: &ToolCtx) -> Result<String> {
             _ = cancel.cancelled() => None,
             s = child.wait() => s.ok(),
         };
-        let _ = out_task.await;
-        let _ = err_task.await;
+        // Same rule as the foreground path: the shell's exit ends the task.
+        // A detached descendant holding the pipes must not postpone the
+        // finish notification forever.
+        let _ = tokio::time::timeout(
+            BASH_DRAIN_GRACE,
+            async { let _ = tokio::join!(out_task, err_task); },
+        )
+        .await;
         reg.finish(id, status.and_then(|s| s.code()).or(Some(-1)));
     });
 
@@ -2149,6 +2199,77 @@ impl Tool for RememberTool {
         let fact = req_str(args, "fact")?;
         let path = crate::memory::append_memory(&ctx.cwd, fact)?;
         Ok(format!("Remembered (saved to {}). It loads into the system prompt next session.", path.display()))
+    }
+}
+
+// ---------------------------------------------------------------- recall
+
+/// Keyword search over this project's saved session transcripts — the way
+/// back to exact details a compaction summary (or an earlier session)
+/// dropped.
+struct RecallTool;
+
+#[async_trait]
+impl Tool for RecallTool {
+    fn name(&self) -> &str {
+        "recall"
+    }
+    fn description(&self) -> &str {
+        "Search the raw transcripts of this project's PAST sessions (and earlier parts of \
+         this one that compaction summarized away) for a keyword or phrase. Use it when you \
+         need exact details the current context no longer carries: a command that was run, \
+         an exact error, a file path, a decision and its reason, an earlier answer. \
+         Case-insensitive substring match."
+    }
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string", "description": "Keyword or phrase to search for"},
+                "limit": {"type": "integer", "description": "Max matches to return (1-10, default 5)"}
+            }
+        })
+    }
+    async fn execute(&self, args: &Map<String, Value>, ctx: &ToolCtx) -> Result<String> {
+        let query = req_str(args, "query")?;
+        let limit = opt_u64(args, "limit").unwrap_or(5).clamp(1, 10) as usize;
+        let r = crate::session::recall(&ctx.cwd, query, limit)?;
+        if r.hits.is_empty() {
+            return Ok(format!("no matches for \"{query}\" in {} scanned session(s)", r.scanned));
+        }
+        let mut out = format!(
+            "{} match(es) for \"{query}\" — scanned the {} newest of {} saved session(s):\n",
+            r.hits.len(),
+            r.scanned,
+            r.available
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let age = |saved_at: u64| {
+            let secs = now.saturating_sub(saved_at);
+            if secs < 90 {
+                format!("{secs}s")
+            } else if secs < 5_400 {
+                format!("{}m", secs / 60)
+            } else if secs < 172_800 {
+                format!("{}h", secs / 3_600)
+            } else {
+                format!("{}d", secs / 86_400)
+            }
+        };
+        for h in &r.hits {
+            out.push_str(&format!(
+                "\n— {} (saved {} ago) [{}]:\n  {}\n",
+                h.session,
+                age(h.saved_at),
+                h.role,
+                h.snippet
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -2766,6 +2887,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recall_tool_reports_hits_and_is_registered() {
+        let root = std::env::temp_dir().join(format!("rift-recall-tool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(".rift/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = crate::session::SavedSession {
+            model: "m".into(),
+            saved_at: 0,
+            cwd: root.to_str().unwrap().into(),
+            messages: vec![rift_provider::Message::user(
+                "we renamed the magic constant to MAX_ELIDE_CHARS",
+            )],
+            plan: vec![],
+        };
+        std::fs::write(dir.join("1.json"), serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+
+        assert!(ToolRegistry::standard().get("recall").is_some(), "recall must be registered");
+        let ctx = ToolCtx::new(&root);
+        let args: Map<String, Value> =
+            serde_json::from_value(serde_json::json!({"query": "max_elide_chars"})).unwrap();
+        let out = RecallTool.execute(&args, &ctx).await.unwrap();
+        assert!(out.contains("1 match(es) for \"max_elide_chars\""), "{out}");
+        assert!(out.contains("1.json"), "{out}");
+        assert!(out.contains("MAX_ELIDE_CHARS"), "{out}");
+
+        let args: Map<String, Value> =
+            serde_json::from_value(serde_json::json!({"query": "no-such-thing"})).unwrap();
+        let out = RecallTool.execute(&args, &ctx).await.unwrap();
+        assert!(out.contains("no matches"), "{out}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn web_search_parses_searxng_results() {
         // Unconfigured -> a clear, actionable error for the model.
         let bare = ToolCtx::new("/tmp");
@@ -2993,6 +3148,35 @@ mod tests {
         }
         // Input to a finished task errors cleanly.
         assert!(ctx.bg().send_input(1, "again").is_err());
+    }
+
+    /// The observed hang: `(a; b) & c` backgrounds the whole list as one
+    /// async subshell, whose inner command runs FOREGROUND — so the subshell
+    /// outlives the shell while holding the output pipes. The tool must
+    /// return with what it captured instead of blocking on a pipe EOF that
+    /// may never come (a GUI app or server never exits).
+    #[tokio::test]
+    async fn a_detached_process_holding_the_pipes_cannot_hang_the_bash_tool() {
+        let dir = std::env::temp_dir().join(format!("rift-bash-detach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolCtx::new(&dir);
+        let start = std::time::Instant::now();
+        let mut args = Map::new();
+        args.insert(
+            "command".into(),
+            Value::String("(echo early; sleep 30) & sleep 0.1; echo hi".into()),
+        );
+        let out = BashTool.execute(&args, &ctx).await.unwrap();
+        assert!(out.contains("early") && out.contains("hi"), "unexpected: {out}");
+        assert!(out.contains("background process"), "no detach note: {out}");
+        assert!(start.elapsed().as_secs() < 10, "waited for the detached child: {out}");
+
+        // Pipes that close normally still report plain output, no note.
+        let mut args = Map::new();
+        args.insert("command".into(), Value::String("echo plain".into()));
+        let out = BashTool.execute(&args, &ctx).await.unwrap();
+        assert_eq!(out.trim(), "plain");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

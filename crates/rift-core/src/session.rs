@@ -511,6 +511,132 @@ fn project_root_of(session_path: &Path) -> Option<&Path> {
     dir.parent()?.parent()
 }
 
+/// How many of the newest session files `recall` scans.
+const RECALL_SCAN_MAX: usize = 20;
+/// Chars of context kept around each recall match.
+const RECALL_WINDOW: usize = 160;
+
+/// One keyword hit inside a saved session's transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallHit {
+    /// Session file name (the id `/sessions` lists).
+    pub session: String,
+    /// Save time (unix seconds).
+    pub saved_at: u64,
+    /// Who said it — user / assistant / tool call: read / tool result.
+    pub role: String,
+    pub snippet: String,
+}
+
+/// Result of a recall search.
+pub struct Recall {
+    /// Session files actually searched (the newest [`RECALL_SCAN_MAX`]).
+    pub scanned: usize,
+    /// Session files present in total.
+    pub available: usize,
+    /// Hits, newest session first, at most `limit`.
+    pub hits: Vec<RecallHit>,
+}
+
+/// Keyword search across this project's saved session transcripts
+/// (`<cwd>/.rift/sessions`), newest sessions first. Compaction summaries are
+/// lossy and a resumed session starts from a brief — this is the way back to
+/// the exact wording, paths and commands those dropped.
+pub fn recall(cwd: &Path, query: &str, limit: usize) -> Result<Recall> {
+    let q = query.trim();
+    if q.is_empty() {
+        bail!("recall needs a non-empty query");
+    }
+    let re = regex::Regex::new(&format!("(?i){}", regex::escape(q)))
+        .context("bad recall query")?;
+    let dir = sessions_dir_for(cwd);
+    let mut files: Vec<(SystemTime, PathBuf)> = vec![];
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if !is_session_file(&entry) {
+                continue;
+            }
+            let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
+            files.push((modified, entry.path()));
+        }
+    }
+    files.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    let available = files.len();
+    let mut sessions: Vec<(u64, String, Vec<Message>)> = vec![];
+    for (_, path) in files.into_iter().take(RECALL_SCAN_MAX) {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(saved) = serde_json::from_str::<SavedSession>(&text) else { continue };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        sessions.push((saved.saved_at, name, saved.messages));
+    }
+    // The file mtime picks the scan set; `saved_at` orders the results.
+    sessions.sort_by_key(|(t, _, _)| std::cmp::Reverse(*t));
+    let scanned = sessions.len();
+    let mut hits = vec![];
+    'sessions: for (saved_at, name, messages) in sessions {
+        for m in &messages {
+            // System prompts and hidden context notes (anchors, summaries,
+            // resume briefs) are derived text — hits there are noise.
+            if m.role == Role::System || crate::compact::is_context_note(m) {
+                continue;
+            }
+            let label = match m.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool result",
+                Role::System => continue,
+            };
+            if let Some(snippet) = around(&m.content, &re) {
+                hits.push(RecallHit { session: name.clone(), saved_at, role: label.into(), snippet });
+                if hits.len() >= limit {
+                    break 'sessions;
+                }
+            }
+            // File paths and commands mostly live in tool-call arguments.
+            if m.role == Role::Assistant {
+                for call in &m.tool_calls {
+                    let args = serde_json::to_string(&call.function.arguments).unwrap_or_default();
+                    let text = format!("{} {args}", call.function.name);
+                    if let Some(snippet) = around(&text, &re) {
+                        hits.push(RecallHit {
+                            session: name.clone(),
+                            saved_at,
+                            role: format!("tool call: {}", call.function.name),
+                            snippet,
+                        });
+                        if hits.len() >= limit {
+                            break 'sessions;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Recall { scanned, available, hits })
+}
+
+/// A single-line excerpt around the first match, or None when absent.
+fn around(text: &str, re: &regex::Regex) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let m = re.find(text)?;
+    let total = text.chars().count();
+    let start = text[..m.start()].chars().count().saturating_sub(RECALL_WINDOW);
+    let end = (text[..m.end()].chars().count() + RECALL_WINDOW).min(total);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(text.chars().skip(start).take(end - start));
+    if end < total {
+        out.push('…');
+    }
+    // Whitespace runs (multi-line tool outputs) collapse to one line.
+    Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,9 +982,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Write a session file at an explicit `saved_at` into a project root's
+    /// `.rift/sessions/` — the layout `recall` searches.
+    fn save_session(root: &Path, name: &str, saved_at: u64, messages: Vec<Message>) {
+        let dir = root.join(".rift/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = SavedSession {
+            model: "m".into(),
+            saved_at,
+            cwd: root.to_str().unwrap().into(),
+            messages,
+            plan: vec![],
+        };
+        std::fs::write(dir.join(name), serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+    }
+
     #[test]
-    fn cap_history_keeps_leading_context_notes() {
-        let big = "x".repeat(3 * 1024 * 1024);
+    fn recall_finds_details_across_saved_sessions() {
+        let root = std::env::temp_dir().join(format!("rift-recall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut old = vec![
+            Message::system("sys"),
+            Message::user("the deploy key rotation"),
+            Message::tool_result("bash", "run: RIFT_ALLOW_ROTATE=1 cargo run -- rotate-keys"),
+        ];
+        let mut call = Message::user("");
+        call.role = Role::Assistant;
+        call.tool_calls = vec![call_with_path("edit", "src/deploy/rotate.rs")];
+        old.push(call);
+        save_session(&root, "100.json", 1000, old);
+
+        let new = vec![
+            Message::system("sys"),
+            Message::user("now check the deploys"),
+            Message::user(format!("{}. Summary:]\nrotated the keys already", crate::compact::SUMMARY_PREFIX)),
+        ];
+        save_session(&root, "200.json", 2000, new);
+
+        // Case-insensitive, and it reaches INSIDE tool results and tool-call
+        // arguments (where paths and commands live).
+        let r = recall(&root, "ROTATE", 5).unwrap();
+        assert_eq!((r.scanned, r.available), (2, 2));
+        assert_eq!(r.hits.len(), 2);
+        assert!(r.hits.iter().all(|h| h.session == "100.json"));
+        assert_eq!(r.hits[0].role, "tool result");
+        assert!(r.hits[0].snippet.contains("RIFT_ALLOW_ROTATE=1"));
+        assert_eq!(r.hits[1].role, "tool call: edit");
+        assert!(r.hits[1].snippet.contains("src/deploy/rotate.rs"));
+
+        // Newest session first.
+        let r = recall(&root, "deploy", 5).unwrap();
+        assert_eq!(r.hits[0].session, "200.json");
+        assert!(r.hits.iter().any(|h| h.session == "100.json"));
+
+        // Hidden context notes are skipped: the phrase only exists inside the
+        // compaction summary, so it must not match.
+        assert!(recall(&root, "rotated the keys already", 5).unwrap().hits.is_empty());
+
+        // The limit caps the hit list; an empty query is an error.
+        assert_eq!(recall(&root, "deploy", 1).unwrap().hits.len(), 1);
+        assert!(recall(&root, "   ", 5).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cap_history_keeps_leading_context_notes() {        let big = "x".repeat(3 * 1024 * 1024);
         let anchor = Message::user(format!("{}\n\noriginal goal", crate::compact::TASK_ANCHOR_PREFIX));
         let summary = Message::user(format!("{}. Summary:]\ncompressed", crate::compact::SUMMARY_PREFIX));
         let mut messages = vec![Message::system("sys"), anchor.clone(), summary.clone()];

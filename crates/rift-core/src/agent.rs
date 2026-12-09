@@ -229,6 +229,10 @@ pub struct Agent {
     /// Invoked with the full pre-compaction history just before summarization
     /// replaces it — the frontends' "save the session first" hook.
     pre_compact: Option<PreCompactHook>,
+    /// Consecutive summarization failures. At [`compact::MAX_SUMMARY_FAILURES`]
+    /// automatic compaction stops attempting summaries (earlier stages still
+    /// run, so the budget stays enforced); a success or `/compact` resets it.
+    compact_failures: u32,
 }
 
 impl Agent {
@@ -245,6 +249,7 @@ impl Agent {
             pending_images: vec![],
             turn_marks: vec![],
             pre_compact: None,
+            compact_failures: 0,
         }
     }
 
@@ -252,6 +257,13 @@ impl Agent {
     /// with a changing save target (/save, /model) re-install it per turn.
     pub fn set_pre_compact_hook(&mut self, hook: Option<PreCompactHook>) {
         self.pre_compact = hook;
+    }
+
+    /// Tell the agent its history was just rebuilt by a successful
+    /// summarization outside `enforce_budget` (the `/compact` command).
+    /// Re-arms automatic summarization after a run of failures.
+    pub fn note_compact_success(&mut self) {
+        self.compact_failures = 0;
     }
 
     /// How many turns /rewind can currently reach back.
@@ -341,6 +353,41 @@ impl Agent {
         (used, self.cfg.num_ctx)
     }
 
+    /// After a successful summarization, re-read the files the agent was
+    /// working on (captured before the rebuild) and insert their current
+    /// contents right behind the summary message. Returns the new prompt
+    /// estimate — unchanged when nothing readable was found or when the note
+    /// would push the prompt back over the compaction line.
+    fn reattach_files_in_play(
+        &mut self,
+        targets: &[String],
+        est: u64,
+        tx: &UnboundedSender<AgentEvent>,
+    ) -> u64 {
+        let budget = compact::attachment_budget_chars(self.cfg.num_ctx);
+        let Some(msg) = compact::post_compact_attachments(&self.ctx.cwd, targets, budget) else {
+            return est;
+        };
+        let attach_tok = compact::estimate_tokens(&msg.content);
+        let with = est.saturating_add(attach_tok);
+        let fits = !compact::compact_due(with, self.cfg.num_ctx)
+            && with.saturating_add(compact::SAFETY_MARGIN) <= self.cfg.num_ctx;
+        if !fits {
+            return est;
+        }
+        let Some(at) = self.messages.iter().position(|m| {
+            m.role == Role::User && m.content.starts_with(compact::SUMMARY_PREFIX)
+        }) else {
+            return est;
+        };
+        let files = msg.content.matches("\n### ").count();
+        self.messages.insert(at + 1, msg);
+        let _ = tx.send(AgentEvent::Info(format!(
+            "compaction re-attached {files} file(s) in play (~{attach_tok} tok)"
+        )));
+        with
+    }
+
     /// Enforce the context budget before a request. Stage 0 drops the
     /// reasoning of finished rounds (never sent anyway); stage 1 prunes old
     /// tool outputs; stage 2 (LLM summarization) collapses old history
@@ -377,33 +424,55 @@ impl Agent {
             let _ = tx.send(AgentEvent::Context { used: est2, limit: self.cfg.num_ctx });
             return true;
         }
-        let _ = tx.send(AgentEvent::Info(format!(
-            "context ~{}% full (~{est2}/{} tok) — compacting: summarizing earlier conversation…",
-            compact::usage_pct(est2, self.cfg.num_ctx),
-            self.cfg.num_ctx
-        )));
         let plan = self.ctx.plan_snapshot();
-        // The full pre-compaction history goes to disk before it is replaced:
-        // whatever the summary drops must still exist somewhere if this
-        // process dies right after.
-        if let Some(hook) = self.pre_compact.clone() {
-            hook(&self.messages, &plan);
-        }
-        let outcome =
-            compact::summarize_history(&*self.client, &self.cfg.model, self.cfg.num_ctx, &self.messages, &plan)
-                .await;
-        let mut summarized = true;
-        match outcome {
-            Ok(rebuilt) => {
-                self.messages = rebuilt;
-                // Summarization rebuilds history — message indices in the
-                // rewind checkpoints no longer point anywhere meaningful.
-                self.clear_turn_marks();
-                counters.compact_summaries += 1;
+        let mut summarized = false;
+        let mut attach_targets: Vec<String> = Vec::new();
+        if self.compact_failures >= compact::MAX_SUMMARY_FAILURES {
+            let _ = tx.send(AgentEvent::Warning(format!(
+                "summarization paused after {} consecutive failures — continuing on pruned history \
+                 (/compact retries it)",
+                self.compact_failures
+            )));
+        } else {
+            let _ = tx.send(AgentEvent::Info(format!(
+                "context ~{}% full (~{est2}/{} tok) — compacting: summarizing earlier conversation…",
+                compact::usage_pct(est2, self.cfg.num_ctx),
+                self.cfg.num_ctx
+            )));
+            // The full pre-compaction history goes to disk before it is
+            // replaced: whatever the summary drops must still exist somewhere
+            // if this process dies right after.
+            if let Some(hook) = self.pre_compact.clone() {
+                hook(&self.messages, &plan);
             }
-            Err(e) => {
-                summarized = false;
-                let _ = tx.send(AgentEvent::Warning(format!("summarization failed ({e}); continuing pruned")));
+            let outcome = compact::summarize_history(
+                &*self.client,
+                &self.cfg.model,
+                self.cfg.num_ctx,
+                &self.messages,
+                &plan,
+            )
+            .await;
+            match outcome {
+                Ok(rebuilt) => {
+                    // Captured before the rebuild: it reads the head that the
+                    // summary message is about to replace.
+                    attach_targets = compact::attachment_targets(&self.messages);
+                    self.messages = rebuilt;
+                    // Summarization rebuilds history — message indices in the
+                    // rewind checkpoints no longer point anywhere meaningful.
+                    self.clear_turn_marks();
+                    self.compact_failures = 0;
+                    counters.compact_summaries += 1;
+                    summarized = true;
+                }
+                Err(e) => {
+                    self.compact_failures += 1;
+                    let _ = tx.send(AgentEvent::Warning(format!(
+                        "summarization failed ({e}); continuing pruned ({}/{})",
+                        self.compact_failures, compact::MAX_SUMMARY_FAILURES
+                    )));
+                }
             }
         }
         // The rebuild keeps the current turn verbatim — if that alone keeps
@@ -422,6 +491,12 @@ impl Agent {
                 )));
             }
         }
+        // The summary erased the tool results that held the files in play;
+        // put their current contents back so the model neither re-reads them
+        // blind nor works from a stale paraphrase. The gate refuses the note
+        // if it would push the prompt back over the line it just dropped
+        // below.
+        est3 = self.reattach_files_in_play(&attach_targets, est3, tx);
         let how = if summarized { "history summarized" } else { "running on pruned history" };
         let _ = tx.send(AgentEvent::Info(format!(
             "compacted: {how} — now ~{est3} tok ({}% of num_ctx)",
@@ -607,6 +682,11 @@ impl Agent {
         // the machinery — with 1-4 rounds total, every round is precious.
         let budget_wrap = self.cfg.max_iterations >= 5;
         let mut wrap_up_nudged = false;
+
+        // Mid-turn checklist re-injection: fire after this many tool rounds
+        // without a plan call of the model's own (a plan call resets it).
+        const PLAN_PING_EVERY: usize = 3;
+        let mut plan_ping_in = PLAN_PING_EVERY;
 
         for iteration in 1..=self.cfg.max_iterations {
             stats.iterations = iteration;
@@ -881,6 +961,7 @@ impl Agent {
             }
             used_tools = true;
 
+            let mut plan_called_this_round = false;
             for call in tool_calls {
                 let requested_name = call.function.name.clone();
                 let canonical = self.registry.resolve_alias(&requested_name).to_string();
@@ -980,6 +1061,7 @@ impl Agent {
                     preview: tool_preview(&canonical, ok, &result),
                 });
                 if canonical == "plan" && ok {
+                    plan_called_this_round = true;
                     let _ = tx.send(AgentEvent::Plan(self.ctx.plan_snapshot()));
                 }
                 if ok && matches!(canonical.as_str(), "write" | "edit") {
@@ -1029,6 +1111,25 @@ impl Agent {
             if cancel.is_cancelled() {
                 return Ok(self.finish_cancelled(stats, start, user_input, &tool_records, tx));
             }
+
+            // Long turns drift off their checklist (and a compaction erased
+            // the plan tool's own output) — every few tool rounds, put the
+            // open items back in front of the model. A plan call resets the
+            // cadence: it just saw the list itself.
+            if plan_called_this_round {
+                plan_ping_in = PLAN_PING_EVERY;
+            } else {
+                plan_ping_in = plan_ping_in.saturating_sub(1);
+                if plan_ping_in == 0 {
+                    if let Some(note) = plan_reminder(&self.ctx.plan_snapshot()) {
+                        self.messages.push(Message::user(note));
+                        let _ = tx.send(AgentEvent::Info(
+                            "re-injected the unfinished plan items".into(),
+                        ));
+                    }
+                    plan_ping_in = PLAN_PING_EVERY;
+                }
+            }
         }
 
         stats.duration_ms = start.elapsed().as_millis();
@@ -1041,6 +1142,42 @@ impl Agent {
         let _ = tx.send(AgentEvent::Done(stats.clone()));
         Ok(stats)
     }
+}
+
+/// Cap for the mid-turn plan reminder (chars) — it rides in every few tool
+/// rounds, so it must stay small no matter how verbose the checklist is.
+const PLAN_REMINDER_MAX_CHARS: usize = 800;
+
+/// Mid-turn checklist re-injection: the plan's unfinished items rendered
+/// compactly, or None when nothing is open (no plan, or all `[x]`). Long
+/// turns drift off the checklist, and compaction erases the plan tool's own
+/// output — this note puts the open items back in front of the model.
+fn plan_reminder(plan: &[PlanItem]) -> Option<String> {
+    let open: Vec<&PlanItem> = plan.iter().filter(|i| !i.done).collect();
+    if open.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "[system] Checklist reminder — these plan items of yours are still open. Keep working \
+         through them and mark each one done with the plan tool as you finish it:\n",
+    );
+    let mut shown = 0;
+    for (i, item) in open.iter().enumerate() {
+        let line = format!("- {}. {}\n", i + 1, item.text.trim());
+        if text.chars().count() + line.chars().count() > PLAN_REMINDER_MAX_CHARS {
+            break;
+        }
+        text.push_str(&line);
+        shown += 1;
+    }
+    if shown == 0 {
+        // A single giant item: clip it rather than dropping the reminder.
+        let head: String = open[0].text.trim().chars().take(PLAN_REMINDER_MAX_CHARS / 2).collect();
+        text.push_str(&format!("- 1. {head}…\n"));
+    } else if shown < open.len() {
+        text.push_str(&format!("… (+{} more open item(s))\n", open.len() - shown));
+    }
+    Some(text)
 }
 
 /// The file/pattern argument of a tool call, for traces — what retrieval
@@ -1688,6 +1825,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compaction_reattaches_the_files_in_play() {
+        // The summary erases the tool result that held the file's contents;
+        // the rebuild must bring the current disk contents back so the model
+        // does not have to rediscover them.
+        let dir = std::env::temp_dir().join(format!("rift-reattach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.md"), "hello from disk").unwrap();
+
+        let cfg = AgentConfig { num_ctx: 8192, max_iterations: 3, ..Default::default() };
+        let mut agent = Agent::new(
+            Arc::new(TextProvider),
+            cfg,
+            ToolRegistry::standard(),
+            ToolCtx::new(dir.clone()),
+            "system".into(),
+        );
+        agent.messages.push(Message::user("renovate the README"));
+        let mut read_call = Message::user("");
+        read_call.role = Role::Assistant;
+        let mut args = serde_json::Map::new();
+        args.insert("path".into(), serde_json::Value::String("notes.md".into()));
+        read_call.tool_calls = vec![rift_provider::ToolCall {
+            id: Some("c1".into()),
+            function: rift_provider::ToolCallFunction {
+                index: None,
+                name: "read".into(),
+                arguments: args,
+            },
+        }];
+        agent.messages.push(read_call);
+        agent.messages.push(Message::tool_result("read", "hello from disk"));
+        pad_over_compact_line(&mut agent);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let stats = agent.run_turn("polish the changelog", &tx, &cancel).await.unwrap();
+        assert_eq!(stats.failures.compact_summaries, 1);
+
+        let attachment = agent
+            .messages
+            .iter()
+            .find(|m| m.content.starts_with("[system] files in play"))
+            .expect("compaction must re-attach the files in play");
+        assert!(attachment.content.contains("### notes.md"));
+        assert!(attachment.content.contains("hello from disk"));
+        // It sits right behind the summary, before the current turn, so the
+        // tool-call protocol of the live round is untouched.
+        let summary_at = agent
+            .messages
+            .iter()
+            .position(|m| m.content.starts_with(compact::SUMMARY_PREFIX))
+            .unwrap();
+        assert_eq!(agent.messages[summary_at + 1].content, attachment.content);
+
+        let mut info = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::Info(s) = ev {
+                info.push_str(&s);
+                info.push('\n');
+            }
+        }
+        assert!(info.contains("re-attached 1 file(s) in play"), "{info}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn summarizing_falls_back_to_eliding_this_turns_outputs() {
         let cfg = AgentConfig { num_ctx: 8192, ..Default::default() };
         let mut agent = Agent::new(
@@ -1816,6 +2021,237 @@ mod tests {
             }
         }
         assert!(warned, "the stop must be explained");
+    }
+
+    /// Returns a summary cut off by the output limit until `broken` is
+    /// cleared, then a good one.
+    struct BreakableSummaryProvider {
+        calls: Arc<std::sync::Mutex<u32>>,
+        broken: Arc<std::sync::Mutex<bool>>,
+    }
+    #[async_trait::async_trait]
+    impl Provider for BreakableSummaryProvider {
+        fn base_url(&self) -> &str {
+            "stub"
+        }
+        async fn tags(&self) -> Result<Vec<rift_provider::ModelEntry>> {
+            Ok(vec![])
+        }
+        async fn show(&self, _m: &str) -> Result<rift_provider::ModelCapabilities> {
+            Ok(rift_provider::ModelCapabilities::default())
+        }
+        async fn chat_stream(
+            &self,
+            _req: &ChatRequest,
+            _on_delta: &mut (dyn FnMut(StreamDelta) + Send),
+        ) -> Result<rift_provider::ChatOutcome> {
+            *self.calls.lock().unwrap() += 1;
+            let broken = *self.broken.lock().unwrap();
+            let mut message = Message::user("");
+            message.role = Role::Assistant;
+            message.content = if broken { "half a summary".into() } else { "## Goal\nship it".into() };
+            Ok(rift_provider::ChatOutcome {
+                message,
+                done_reason: broken.then(|| "length".to_string()),
+                stats: rift_provider::ChatStats::default(),
+                truncation_suspected: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn summarization_backs_off_after_repeated_failures() {
+        let calls = Arc::new(std::sync::Mutex::new(0));
+        let broken = Arc::new(std::sync::Mutex::new(true));
+        let cfg = AgentConfig { num_ctx: 8192, max_iterations: 3, ..Default::default() };
+        let mut agent = Agent::new(
+            Arc::new(BreakableSummaryProvider { calls: calls.clone(), broken: broken.clone() }),
+            cfg,
+            ToolRegistry::standard(),
+            ToolCtx::new(std::env::temp_dir()),
+            "system".into(),
+        );
+        let hooked = Arc::new(std::sync::Mutex::new(0));
+        let seen = hooked.clone();
+        agent.set_pre_compact_hook(Some(Arc::new(move |_, _| *seen.lock().unwrap() += 1)));
+        agent.messages.push(Message::user("renovate the README"));
+        pad_over_compact_line(&mut agent);
+
+        let overhead = compact::estimate_tokens(
+            &serde_json::to_string(&agent.registry().tool_defs()).unwrap_or_default(),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Three failed attempts: each is counted, and the pre-compaction hook
+        // still fires (the history is real; the summarizer is what fails).
+        for i in 1..=compact::MAX_SUMMARY_FAILURES {
+            let mut counters = FailureCounters::default();
+            agent.enforce_budget(overhead, &tx, &mut counters).await;
+            assert_eq!(agent.compact_failures, i);
+            assert_eq!(counters.compact_summaries, 0);
+        }
+        assert_eq!(*calls.lock().unwrap(), compact::MAX_SUMMARY_FAILURES);
+        assert_eq!(*hooked.lock().unwrap(), compact::MAX_SUMMARY_FAILURES);
+
+        // Past the limit the breaker opens: no request, no hook, and a warning
+        // saying why (a manual /compact re-arms it).
+        let mut counters = FailureCounters::default();
+        agent.enforce_budget(overhead, &tx, &mut counters).await;
+        assert_eq!(*calls.lock().unwrap(), compact::MAX_SUMMARY_FAILURES);
+        assert_eq!(*hooked.lock().unwrap(), compact::MAX_SUMMARY_FAILURES);
+        let mut paused = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::Warning(w) = ev {
+                paused |= w.contains("summarization paused");
+            }
+        }
+        assert!(paused, "the skipped summarization must be explained");
+
+        // A success re-arms automatic summarization.
+        *broken.lock().unwrap() = false;
+        agent.note_compact_success();
+        let mut counters = FailureCounters::default();
+        agent.enforce_budget(overhead, &tx, &mut counters).await;
+        assert_eq!(*calls.lock().unwrap(), compact::MAX_SUMMARY_FAILURES + 1);
+        assert_eq!(counters.compact_summaries, 1);
+        assert_eq!(agent.compact_failures, 0);
+        assert!(agent.messages.iter().any(|m| m.content.starts_with(compact::SUMMARY_PREFIX)));
+    }
+
+    #[test]
+    fn plan_reminder_lists_only_open_items() {
+        assert_eq!(plan_reminder(&[]), None);
+        let all_done = vec![PlanItem { text: "a".into(), done: true }];
+        assert_eq!(plan_reminder(&all_done), None);
+        let mixed = vec![
+            PlanItem { text: "finished step".into(), done: true },
+            PlanItem { text: "open step".into(), done: false },
+        ];
+        let note = plan_reminder(&mixed).unwrap();
+        assert!(note.starts_with("[system]"));
+        assert!(note.contains("1. open step"), "{note}");
+        assert!(!note.contains("finished step"), "{note}");
+    }
+
+    #[test]
+    fn plan_reminder_stays_small_on_verbose_checklists() {
+        let many: Vec<PlanItem> = (0..60)
+            .map(|i| PlanItem { text: format!("item {i} {}", "x".repeat(60)), done: false })
+            .collect();
+        let note = plan_reminder(&many).unwrap();
+        assert!(note.chars().count() <= PLAN_REMINDER_MAX_CHARS + 100, "len {}", note.chars().count());
+        assert!(note.contains("more open item(s)"), "{note}");
+        // A single giant item is clipped, not dropped.
+        let giant = vec![PlanItem { text: "y".repeat(5000), done: false }];
+        let note = plan_reminder(&giant).unwrap();
+        assert!(note.chars().count() < PLAN_REMINDER_MAX_CHARS, "len {}", note.chars().count());
+    }
+
+    #[tokio::test]
+    async fn unfinished_plan_items_are_reinjected_mid_turn() {
+        let cfg = AgentConfig { max_iterations: 4, ..Default::default() };
+        let mut agent = Agent::new(
+            Arc::new(BusyProvider { calls: 0.into() }),
+            cfg,
+            ToolRegistry::standard(),
+            ToolCtx::new(std::env::temp_dir()),
+            "system".into(),
+        );
+        agent.ctx().set_plan(vec![
+            PlanItem { text: "wire the widget".into(), done: true },
+            PlanItem { text: "polish the widget".into(), done: false },
+        ]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        agent.run_turn("poke around", &tx, &cancel).await.unwrap();
+
+        let notes: Vec<_> = agent
+            .messages
+            .iter()
+            .filter(|m| m.content.starts_with("[system] Checklist reminder"))
+            .collect();
+        assert_eq!(notes.len(), 1, "one reminder per quiet cadence in a 4-round turn");
+        assert!(notes[0].content.contains("polish the widget"));
+        assert!(!notes[0].content.contains("wire the widget"));
+        let mut announced = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::Info(s) = ev {
+                announced |= s.contains("re-injected the unfinished plan items");
+            }
+        }
+        assert!(announced, "the injection must be announced");
+    }
+
+    /// Calls the plan tool on its second round, then lists.
+    struct PlanThenListProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Provider for PlanThenListProvider {
+        fn base_url(&self) -> &str {
+            "stub"
+        }
+        async fn tags(&self) -> Result<Vec<rift_provider::ModelEntry>> {
+            Ok(vec![])
+        }
+        async fn show(&self, _m: &str) -> Result<rift_provider::ModelCapabilities> {
+            Ok(rift_provider::ModelCapabilities::default())
+        }
+        async fn chat_stream(
+            &self,
+            _req: &ChatRequest,
+            _on_delta: &mut (dyn FnMut(StreamDelta) + Send),
+        ) -> Result<rift_provider::ChatOutcome> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut message = Message::user("");
+            message.role = Role::Assistant;
+            let mut args = serde_json::Map::new();
+            let name = if n == 1 {
+                args.insert("set".into(), serde_json::json!(["alpha", "beta"]));
+                "plan"
+            } else {
+                args.insert("path".into(), serde_json::Value::String(".".into()));
+                args.insert("nonce".into(), serde_json::Value::from(n as u64));
+                "ls"
+            };
+            message.tool_calls = vec![rift_provider::ToolCall {
+                id: Some(format!("c{n}")),
+                function: rift_provider::ToolCallFunction {
+                    index: None,
+                    name: name.into(),
+                    arguments: args,
+                },
+            }];
+            Ok(rift_provider::ChatOutcome {
+                message,
+                done_reason: None,
+                stats: rift_provider::ChatStats::default(),
+                truncation_suspected: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_call_restarts_the_reminder_cadence() {
+        let cfg = AgentConfig { max_iterations: 4, ..Default::default() };
+        let mut agent = Agent::new(
+            Arc::new(PlanThenListProvider { calls: 0.into() }),
+            cfg,
+            ToolRegistry::standard(),
+            ToolCtx::new(std::env::temp_dir()),
+            "system".into(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        agent.run_turn("poke around", &tx, &cancel).await.unwrap();
+
+        assert!(agent.messages.iter().any(|m| m.content.contains("[ ] 1. alpha")), "the plan tool ran");
+        // Rounds 1 (quiet), 2 (plan call resets the countdown), 3, 4: the
+        // cadence never reaches zero, so no reminder lands even though items
+        // are open.
+        assert!(
+            !agent.messages.iter().any(|m| m.content.starts_with("[system] Checklist reminder")),
+            "the model's own plan call must restart the cadence"
+        );
     }
 
     /// Fails its first `fail_times` calls on purpose: `transport` picks a

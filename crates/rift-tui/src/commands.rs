@@ -13,7 +13,7 @@ use rift_core::{
     builtin_bash_deny, compact, run_swarm, Agent, AgentEvent, Candidate, McpClient, McpTool,
     SessionStore, Swarm,
 };
-use rift_ollama::{Message, OllamaClient, Provider, Role};
+use rift_ollama::{ChatOptions, ChatRequest, Message, OllamaClient, Provider, Role, StreamDelta};
 use rift_openai::OpenAiClient;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -131,6 +131,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/temp", "<0.0-2.0>", "set sampling temperature"),
     ("/theme", "[name]", "browse/switch color themes (13 built-in: dark, light, mono, dracula, nord, gruvbox, …)"),
     ("/ctx", "<n>", "set context window (num_ctx) — saved as the default"),
+    ("/recap", "", "40-word recap: what the session is working on, where it stands, next step"),
     ("/remember", "[fact]", "save a durable fact to project memory (.rift/memory.md); bare = show memory"),
     ("/release-notes", "", "show what's new in this version (closable popup)"),
     ("/retry", "", "re-run the last prompt"),
@@ -185,6 +186,7 @@ pub async fn run_command(
         "/model" => cmd_model(rest, agent, cx, fx).await,
         "/clear" => cmd_clear(agent, cx, fx),
         "/compact" => cmd_compact(agent, cx, fx, cancel).await,
+        "/recap" => cmd_recap(agent, fx, cancel).await,
         "/copy" => cmd_copy(rest, agent, fx).await,
         "/tokens" => cmd_tokens(agent, fx),
         "/sessions" => cmd_sessions(rest, agent, cx, fx),
@@ -724,12 +726,85 @@ async fn cmd_compact(
     agent.messages = rebuilt;
     // The rebuild invalidated the rewind checkpoints' message indices.
     agent.clear_turn_marks();
+    // A manual /compact re-arms automatic summarization after a failure run.
+    agent.note_compact_success();
     let after = compact::estimate_prompt_tokens(&agent.messages, overhead, cal);
     let _ = fx.send(UiEffect::Out(
         Kind::Info,
         format!("compacted: ~{before} → ~{after} tok ({} messages)", agent.messages.len()),
     ));
     Ok(format!("compacted to ~{after} tok"))
+}
+
+/// /recap — where does this session stand? A ≤40-word side query that sees
+/// the whole conversation but has no tools, and whose exchange never joins
+/// the history (a one-shot /btw). It runs inside the agent task, so unlike
+/// /btw it sees the live context, not the last autosave.
+async fn cmd_recap(
+    agent: &Agent,
+    fx: &UnboundedSender<UiEffect>,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let has_history = agent
+        .messages
+        .iter()
+        .any(|m| m.role != Role::System && !compact::is_context_note(m));
+    if !has_history {
+        bail!("nothing to recap yet — send the first message");
+    }
+    let mut messages = agent.messages.clone();
+    // Old reasoning is dead weight for an aside (and the biggest single
+    // contributor to a full window), so drop it before estimating.
+    for m in &mut messages {
+        m.thinking = None;
+    }
+    // A near-full window is exactly when a recap is wanted: keep the side
+    // request inside it with the ladder's cheap first stage — on the copy,
+    // the live history stays untouched.
+    if compact::compact_due(
+        compact::estimate_prompt_tokens(&messages, 0, agent.calibration()),
+        agent.cfg.num_ctx,
+    ) {
+        compact::prune_old_turns(&mut messages);
+    }
+    messages.push(Message::user(
+        "[side request — an aside from the user, NOT part of the main task; this exchange is not \
+         kept in the conversation] In at most 40 words, state where this session stands: what is \
+         being worked on, what was last done, and the natural next step. Plain text, no tools, \
+         no lists — one or two sentences.",
+    ));
+    let req = ChatRequest {
+        model: agent.cfg.model.clone(),
+        messages,
+        tools: vec![],
+        stream: false,
+        think: Some(false),
+        effort: None,
+        keep_alive: Some("10m".into()),
+        options: Some(ChatOptions {
+            num_ctx: Some(agent.cfg.num_ctx),
+            temperature: Some(0.0),
+            num_predict: Some(200),
+        }),
+    };
+    let mut noop = |_: StreamDelta| {};
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("cancelled"),
+        r = agent.client().chat_stream(&req, &mut noop) => r?,
+    };
+    if outcome.truncation_suspected {
+        bail!("the session is too large to recap as-is — /compact first, then retry");
+    }
+    let mut text = outcome.message.content.trim().to_string();
+    if text.is_empty() {
+        bail!("the model sent an empty recap — try again, or /compact first");
+    }
+    if outcome.done_reason.as_deref() == Some("length") {
+        text.push('…');
+    }
+    let _ = fx.send(UiEffect::Out(Kind::Info, format!("◎ recap: {text}")));
+    Ok("recap shown".into())
 }
 
 fn cmd_tokens(agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
