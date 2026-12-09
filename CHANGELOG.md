@@ -3,6 +3,19 @@
 All notable changes to rift. Versions follow the roadmap phases in
 [docs/ROADMAP.md](docs/ROADMAP.md); dates are release dates.
 
+## v2.9.3 — 2026-12-09
+
+- Maintenance release — no behavior changes. The two largest source files
+  were split into focused modules (`app.rs` into `app/`, `tools.rs` into
+  `tools/`), making the TUI and tool implementations easier to navigate.
+- Declared MSRV (`rust-version = "1.88"`) and a version-lockstep test so
+  `cargo publish` can't drift on release day.
+- CI now enforces `cargo fmt` (previously advisory) and runs `cargo audit`
+  for dependency vulnerabilities; `clippy::unwrap_used` warns on new
+  panic paths outside tests.
+- `.rift.json.example` now shows the current v2 permissions schema;
+  `tokio` no longer enables every feature.
+
 ## v2.9.2 — 2026-10-19
 
 - **Type while the agent works.** Enter during a turn used to answer
