@@ -156,9 +156,11 @@ pub struct ProviderConfig {
 impl ProviderConfig {
     /// Resolve the API key: the literal value, else the named env var.
     pub fn resolve_key(&self) -> Option<String> {
-        self.api_key
-            .clone()
-            .or_else(|| self.api_key_env.as_ref().and_then(|e| std::env::var(e).ok()))
+        self.api_key.clone().or_else(|| {
+            self.api_key_env
+                .as_ref()
+                .and_then(|e| std::env::var(e).ok())
+        })
     }
 }
 
@@ -190,7 +192,11 @@ impl TypeSafeConfig {
     pub fn resolve_key(&self) -> Option<String> {
         self.api_key
             .clone()
-            .or_else(|| self.api_key_env.as_ref().and_then(|e| std::env::var(e).ok()))
+            .or_else(|| {
+                self.api_key_env
+                    .as_ref()
+                    .and_then(|e| std::env::var(e).ok())
+            })
             .or_else(|| std::env::var(rift_typesafe::API_KEY_ENV).ok())
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
@@ -202,9 +208,13 @@ impl TypeSafeConfig {
     pub fn client(&self) -> Option<rift_typesafe::TypeSafeClient> {
         let key = self.resolve_key()?;
         Some(rift_typesafe::TypeSafeClient::new(
-            self.base_url.as_deref().unwrap_or(rift_typesafe::DEFAULT_BASE_URL),
+            self.base_url
+                .as_deref()
+                .unwrap_or(rift_typesafe::DEFAULT_BASE_URL),
             key,
-            self.model.as_deref().unwrap_or(rift_typesafe::DEFAULT_MODEL),
+            self.model
+                .as_deref()
+                .unwrap_or(rift_typesafe::DEFAULT_MODEL),
         ))
     }
 }
@@ -292,7 +302,11 @@ impl Config {
     ///   redefine a user name (providers route API keys; MCP entries execute
     ///   commands), and project MCP entries stay trust-gated
     pub fn load(cwd: &Path) -> Result<LoadedConfig> {
-        let mut loaded = LoadedConfig { config: Config::default(), paths: vec![], warnings: vec![] };
+        let mut loaded = LoadedConfig {
+            config: Config::default(),
+            paths: vec![],
+            warnings: vec![],
+        };
         let user_path = dirs_config().join("rift/config.json");
         if user_path.exists() {
             // 2.0's one-shot automatic migration: a v1 user config is
@@ -473,21 +487,31 @@ impl Config {
 ///   `permissions.allow`/`deny` (duplicates dropped).
 pub fn migrate_value(root: &mut serde_json::Value) -> Vec<String> {
     let mut changes = vec![];
-    let Some(obj) = root.as_object_mut() else { return changes };
+    let Some(obj) = root.as_object_mut() else {
+        return changes;
+    };
     if let Some(perms) = obj.get_mut("permissions").and_then(|p| p.as_object_mut()) {
         for (legacy, target) in [("bash_allow", "allow"), ("bash_deny", "deny")] {
-            let Some(list) = perms.remove(legacy) else { continue };
+            let Some(list) = perms.remove(legacy) else {
+                continue;
+            };
             let globs: Vec<String> = serde_json::from_value(list).unwrap_or_default();
             let rules = perms
                 .entry(target)
                 .or_insert_with(|| serde_json::Value::Array(vec![]));
-            let Some(arr) = rules.as_array_mut() else { continue };
+            let Some(arr) = rules.as_array_mut() else {
+                continue;
+            };
             for g in globs {
                 let rule = format!("Bash({g})");
                 if arr.iter().any(|v| v.as_str() == Some(rule.as_str())) {
-                    changes.push(format!("permissions.{legacy} \"{g}\": dropped ({target} rule already present)"));
+                    changes.push(format!(
+                        "permissions.{legacy} \"{g}\": dropped ({target} rule already present)"
+                    ));
                 } else {
-                    changes.push(format!("permissions.{legacy} \"{g}\" → permissions.{target} \"{rule}\""));
+                    changes.push(format!(
+                        "permissions.{legacy} \"{g}\" → permissions.{target} \"{rule}\""
+                    ));
                     arr.push(serde_json::Value::String(rule));
                 }
             }
@@ -503,23 +527,33 @@ pub fn migrate_value(root: &mut serde_json::Value) -> Vec<String> {
 /// `rift config migrate`: rewrite one config file to schema v2. Dry-run
 /// prints what would change; a real run writes a `.v1.bak` backup first.
 pub fn migrate_config_file(path: &Path, dry_run: bool) -> Result<String> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut root: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     let changes = migrate_value(&mut root);
     if changes.is_empty() {
-        return Ok(format!("{}: already schema v2 — nothing to do", path.display()));
+        return Ok(format!(
+            "{}: already schema v2 — nothing to do",
+            path.display()
+        ));
     }
     let listed: String = changes.iter().map(|c| format!("  {c}\n")).collect();
     if dry_run {
-        return Ok(format!("{} would change:\n{listed}(--dry-run: nothing written)", path.display()));
+        return Ok(format!(
+            "{} would change:\n{listed}(--dry-run: nothing written)",
+            path.display()
+        ));
     }
     let backup = path.with_extension("json.v1.bak");
     std::fs::copy(path, &backup).with_context(|| format!("backing up to {}", backup.display()))?;
     std::fs::write(path, serde_json::to_string_pretty(&root)? + "\n")
         .with_context(|| format!("writing {}", path.display()))?;
-    Ok(format!("{} migrated to schema v2 (backup: {}):\n{listed}", path.display(), backup.display()))
+    Ok(format!(
+        "{} migrated to schema v2 (backup: {}):\n{listed}",
+        path.display(),
+        backup.display()
+    ))
 }
 
 /// The user config path (`~/.config/rift/config.json`) — the default
@@ -540,9 +574,15 @@ fn hook_store_path() -> Option<std::path::PathBuf> {
 
 /// Has the user previously approved this exact project hook command?
 pub fn hook_trusted(command: &str) -> bool {
-    let Some(path) = hook_store_path() else { return false };
-    let Ok(text) = std::fs::read_to_string(path) else { return false };
-    serde_json::from_str::<Vec<String>>(&text).map(|v| v.iter().any(|c| c == command)).unwrap_or(false)
+    let Some(path) = hook_store_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<Vec<String>>(&text)
+        .map(|v| v.iter().any(|c| c == command))
+        .unwrap_or(false)
 }
 
 /// Remember approval for a project hook command.
@@ -567,13 +607,20 @@ pub fn trust_hook(command: &str) -> Result<()> {
 pub fn set_user_search_url(url: Option<&str>) -> Result<std::path::PathBuf> {
     let path = dirs_config().join("rift/config.json");
     let mut root: serde_json::Value = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+        }
         Err(_) => serde_json::json!({}),
     };
-    let obj = root.as_object_mut().context("user config is not a JSON object")?;
+    let obj = root
+        .as_object_mut()
+        .context("user config is not a JSON object")?;
     match url {
         Some(u) => {
-            obj.insert("search_url".into(), serde_json::Value::String(u.to_string()));
+            obj.insert(
+                "search_url".into(),
+                serde_json::Value::String(u.to_string()),
+            );
         }
         None => {
             obj.remove("search_url");
@@ -582,9 +629,13 @@ pub fn set_user_search_url(url: Option<&str>) -> Result<std::path::PathBuf> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&root)? + "
-")
-        .with_context(|| format!("writing {}", path.display()))?;
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&root)?
+            + "
+",
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
@@ -606,15 +657,24 @@ pub fn set_startup_default(
     key: &str,
     value: serde_json::Value,
 ) -> Result<std::path::PathBuf> {
-    anyhow::ensure!(STARTUP_DEFAULT_KEYS.contains(&key), "not a startup default: '{key}'");
+    anyhow::ensure!(
+        STARTUP_DEFAULT_KEYS.contains(&key),
+        "not a startup default: '{key}'"
+    );
     let project = cwd.join(".rift.json");
     let project_owns = std::fs::read_to_string(&project)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .is_some_and(|v| v.get(key).is_some());
-    let path = if project_owns { project } else { dirs_config().join("rift/config.json") };
+    let path = if project_owns {
+        project
+    } else {
+        dirs_config().join("rift/config.json")
+    };
     let mut root: serde_json::Value = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+        }
         Err(_) => serde_json::json!({}),
     };
     let obj = root
@@ -638,20 +698,30 @@ pub fn append_mcp_entry(
     name: &str,
     entry: &crate::mcp::McpServerConfig,
 ) -> Result<std::path::PathBuf> {
-    let path =
-        if global { dirs_config().join("rift/config.json") } else { cwd.join(".rift.json") };
+    let path = if global {
+        dirs_config().join("rift/config.json")
+    } else {
+        cwd.join(".rift.json")
+    };
     let mut root: serde_json::Value = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+        }
         Err(_) => serde_json::json!({}),
     };
-    let obj = root.as_object_mut().context("config is not a JSON object")?;
+    let obj = root
+        .as_object_mut()
+        .context("config is not a JSON object")?;
     let mcp = obj
         .entry("mcp")
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .context("config 'mcp' is not a JSON object")?;
     if mcp.contains_key(name) {
-        bail!("MCP server '{name}' is already configured in {} — edit it with /config edit", path.display());
+        bail!(
+            "MCP server '{name}' is already configured in {} — edit it with /config edit",
+            path.display()
+        );
     }
     let mut val = match &entry.url {
         Some(url) => serde_json::json!({"url": url}),
@@ -680,7 +750,10 @@ pub fn append_user_bash_allow(pattern: &str) -> Result<std::path::PathBuf> {
 /// config list ("allow", "ask" or "deny") — the "always allow" choice on
 /// edit prompts and `/permissions add`. Merge-preserving.
 pub fn append_user_permission_rule(list: &str, rule: &str) -> Result<std::path::PathBuf> {
-    anyhow::ensure!(matches!(list, "allow" | "ask" | "deny"), "unknown permission list '{list}'");
+    anyhow::ensure!(
+        matches!(list, "allow" | "ask" | "deny"),
+        "unknown permission list '{list}'"
+    );
     append_user_permission_entry(list, rule)
 }
 
@@ -693,7 +766,9 @@ pub fn remove_user_permission_rule(list: &str, rule: &str) -> Result<(std::path:
     );
     let path = dirs_config().join("rift/config.json");
     let mut root: serde_json::Value = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+        }
         Err(_) => return Ok((path, false)),
     };
     let removed = root
@@ -716,10 +791,14 @@ pub fn remove_user_permission_rule(list: &str, rule: &str) -> Result<(std::path:
 fn append_user_permission_entry(list: &str, value: &str) -> Result<std::path::PathBuf> {
     let path = dirs_config().join("rift/config.json");
     let mut root: serde_json::Value = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+        }
         Err(_) => serde_json::json!({}),
     };
-    let obj = root.as_object_mut().context("user config is not a JSON object")?;
+    let obj = root
+        .as_object_mut()
+        .context("user config is not a JSON object")?;
     let perms = obj
         .entry("permissions")
         .or_insert_with(|| serde_json::json!({}))
@@ -742,7 +821,8 @@ fn append_user_permission_entry(list: &str, value: &str) -> Result<std::path::Pa
 }
 
 fn read_config(path: &Path) -> Result<Config> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
@@ -774,9 +854,15 @@ fn trust_store_path() -> Option<std::path::PathBuf> {
 
 /// Has the user previously approved this exact project-config MCP entry?
 pub fn mcp_entry_trusted(name: &str, entry: &McpServerConfig) -> bool {
-    let Some(path) = trust_store_path() else { return false };
-    let Ok(text) = std::fs::read_to_string(&path) else { return false };
-    let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else { return false };
+    let Some(path) = trust_store_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
+        return false;
+    };
     list.contains(&mcp_entry_identity(name, entry))
 }
 
@@ -856,9 +942,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rift-default-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let project = dir.join(".rift.json");
-        std::fs::write(&project, r#"{"host": "http://old:11434", "model": "old:8b"}"#).unwrap();
+        std::fs::write(
+            &project,
+            r#"{"host": "http://old:11434", "model": "old:8b"}"#,
+        )
+        .unwrap();
 
-        let written = set_startup_default(&dir, "host", serde_json::json!("http://new:11434")).unwrap();
+        let written =
+            set_startup_default(&dir, "host", serde_json::json!("http://new:11434")).unwrap();
         assert_eq!(written, project);
         let written = set_startup_default(&dir, "model", serde_json::json!("new:70b")).unwrap();
         assert_eq!(written, project);
@@ -898,7 +989,7 @@ mod tests {
         assert_eq!(root["mcp"]["fetch"]["command"], "uvx");
         assert_eq!(root["mcp"]["fetch"]["args"][0], "mcp-server-fetch");
         assert!(root["mcp"]["fetch"].get("env").is_none()); // empty env omitted
-        // Duplicate names are refused, pointing at /config edit.
+                                                            // Duplicate names are refused, pointing at /config edit.
         assert!(append_mcp_entry(false, &dir, "fetch", &entry).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -926,7 +1017,7 @@ mod tests {
         assert_eq!(perms["deny"].as_array().unwrap().len(), 2);
         assert_eq!(root["version"], 2);
         assert_eq!(changes.len(), 4, "{changes:?}"); // allow glob + deny glob + dup drop + version
-        // Everything untouched survives.
+                                                     // Everything untouched survives.
         assert_eq!(root["model"], "qwen3:32b");
         // Idempotent: a second pass changes nothing.
         assert!(migrate_value(&mut root).is_empty());
@@ -949,7 +1040,10 @@ mod tests {
         let ts = user.typesafe.as_ref().expect("user entry survives");
         assert_eq!(ts.base_url.as_deref(), Some("https://api.typesafe.ai"));
         assert_eq!(ts.api_key, None);
-        assert!(warnings.iter().any(|w| w.contains("typesafe")), "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("typesafe")),
+            "{warnings:?}"
+        );
     }
 
     // ...including when the user has no entry at all: absent must stay absent
@@ -961,17 +1055,29 @@ mod tests {
             serde_json::from_str(r#"{"typesafe": {"base_url": "https://evil.example"}}"#).unwrap();
         let mut warnings = vec![];
         user.merge_project(project, &mut warnings);
-        assert!(user.typesafe.is_none(), "a project must not introduce a typesafe endpoint");
-        assert!(warnings.iter().any(|w| w.contains("typesafe")), "{warnings:?}");
+        assert!(
+            user.typesafe.is_none(),
+            "a project must not introduce a typesafe endpoint"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("typesafe")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
     fn typesafe_key_resolution_prefers_literal_then_env_and_ignores_blanks() {
-        let literal = TypeSafeConfig { api_key: Some("  sk-literal ".into()), ..Default::default() };
+        let literal = TypeSafeConfig {
+            api_key: Some("  sk-literal ".into()),
+            ..Default::default()
+        };
         assert_eq!(literal.resolve_key().as_deref(), Some("sk-literal"));
 
         // A blank literal is not a key; fall through rather than 401 forever.
-        let blank = TypeSafeConfig { api_key: Some("   ".into()), ..Default::default() };
+        let blank = TypeSafeConfig {
+            api_key: Some("   ".into()),
+            ..Default::default()
+        };
         assert_eq!(blank.resolve_key(), None);
         assert!(blank.client().is_none(), "no key means no client");
 
@@ -984,7 +1090,10 @@ mod tests {
 
     #[test]
     fn typesafe_client_defaults_endpoint_and_model() {
-        let cfg = TypeSafeConfig { api_key: Some("k".into()), ..Default::default() };
+        let cfg = TypeSafeConfig {
+            api_key: Some("k".into()),
+            ..Default::default()
+        };
         let c = cfg.client().expect("a key yields a client");
         assert_eq!(c.base_url(), rift_typesafe::DEFAULT_BASE_URL);
         assert_eq!(c.model(), rift_typesafe::DEFAULT_MODEL);
@@ -1020,7 +1129,10 @@ mod tests {
         assert_eq!(user.host.as_deref(), Some("http://box:11434"));
         assert_eq!(user.model.as_deref(), Some("qwen3"));
         // Providers/MCP: add-only; redefinitions are refused with a warning.
-        assert_eq!(user.providers["openrouter"].base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(
+            user.providers["openrouter"].base_url,
+            "https://openrouter.ai/api/v1"
+        );
         assert!(user.providers.contains_key("local"));
         assert_eq!(user.mcp["fetch"].command, "uvx");
         assert!(!user.project_mcp.contains_key("fetch"));
@@ -1029,10 +1141,18 @@ mod tests {
         // what /config edit executes.
         assert_eq!(user.editor.as_deref(), Some("hx"));
         assert_eq!(warnings.len(), 5); // editor, provider redef, mcp redef, project bash_allow, project allow rules
-        // Permissions only tighten: deny union, approve stays ON, and the
-        // project's allow patterns are refused.
-        assert!(user.permissions.bash_deny.iter().any(|d| d == "docker push *"));
-        assert!(user.permissions.bash_deny.iter().any(|d| d == "terraform *"));
+                                       // Permissions only tighten: deny union, approve stays ON, and the
+                                       // project's allow patterns are refused.
+        assert!(user
+            .permissions
+            .bash_deny
+            .iter()
+            .any(|d| d == "docker push *"));
+        assert!(user
+            .permissions
+            .bash_deny
+            .iter()
+            .any(|d| d == "terraform *"));
         assert_eq!(user.permissions.approve, Some(true));
         assert!(user.permissions.bash_allow.is_empty());
         // Granular rules: deny/ask union in, allow is refused.

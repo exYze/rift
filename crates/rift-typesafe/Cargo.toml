@@ -2,6 +2,7 @@
 name = "rift-typesafe"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "TypeSafe System One (Jev) client for rift: typed noul/choice/score decisions"
@@ -13,3 +14,6 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 anyhow.workspace = true
+
+[lints]
+workspace = true

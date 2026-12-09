@@ -21,7 +21,11 @@ fn latest_from(text: &str) -> (String, Vec<String>) {
         // An "Unreleased" section may sit above the newest release between
         // tags — the notes popup is about what this version shipped, so
         // skip to the first versioned heading.
-        .find_map(|l| l.strip_prefix("## ").filter(|h| h.starts_with('v')).map(str::to_string))
+        .find_map(|l| {
+            l.strip_prefix("## ")
+                .filter(|h| h.starts_with('v'))
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
     let mut body: Vec<String> = Vec::new();
     for line in lines {

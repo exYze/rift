@@ -2,6 +2,7 @@
 name = "rift-openai"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "OpenAI-compatible provider for rift (vLLM, LM Studio, llama.cpp, OpenRouter, LiteLLM, Ollama /v1)"
@@ -15,3 +16,6 @@ reqwest.workspace = true
 futures-util.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+
+[lints]
+workspace = true

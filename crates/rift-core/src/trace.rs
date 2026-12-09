@@ -141,7 +141,9 @@ impl TraceWriter {
             .append(true)
             .open(path)
             .with_context(|| format!("opening trace file {}", path.display()))?;
-        Ok(Self { path: path.to_path_buf() })
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -165,7 +167,10 @@ impl TraceWriter {
 mod tests {
     use super::*;
 
-    fn sample_trace<'a>(tools: &'a [ToolTraceRecord], failures: &'a FailureCounters) -> TurnTrace<'a> {
+    fn sample_trace<'a>(
+        tools: &'a [ToolTraceRecord],
+        failures: &'a FailureCounters,
+    ) -> TurnTrace<'a> {
         TurnTrace {
             ts: 1_700_000_000,
             model: "gemma4:26b",
@@ -190,10 +195,21 @@ mod tests {
         let w = TraceWriter::new(&path).unwrap();
 
         let tools = vec![
-            ToolTraceRecord { name: "read".into(), ok: true, target: Some("src/lib.rs".into()) },
-            ToolTraceRecord { name: "edit".into(), ok: false, target: None },
+            ToolTraceRecord {
+                name: "read".into(),
+                ok: true,
+                target: Some("src/lib.rs".into()),
+            },
+            ToolTraceRecord {
+                name: "edit".into(),
+                ok: false,
+                target: None,
+            },
         ];
-        let failures = FailureCounters { tool_errors: 1, ..Default::default() };
+        let failures = FailureCounters {
+            tool_errors: 1,
+            ..Default::default()
+        };
         w.record(&sample_trace(&tools, &failures)).unwrap();
         w.record(&sample_trace(&tools, &failures)).unwrap();
 
@@ -213,7 +229,11 @@ mod tests {
     #[test]
     fn counters_fold_and_classify() {
         let mut total = FailureCounters::default();
-        let turn = FailureCounters { alias_hits: 2, compact_prunes: 1, ..Default::default() };
+        let turn = FailureCounters {
+            alias_hits: 2,
+            compact_prunes: 1,
+            ..Default::default()
+        };
         total.add(&turn);
         total.add(&turn);
         assert_eq!(total.alias_hits, 4);

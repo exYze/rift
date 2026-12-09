@@ -851,11 +851,18 @@ while True:
         );
         let mgr = LspManager::from_config(&dir, Some(LspSetting::Servers(map))).unwrap();
         let file = dir.join("a.mock");
-        let out = mgr.diagnostics(&file, "ok\nx boom x\n").await.expect("diagnostic expected");
+        let out = mgr
+            .diagnostics(&file, "ok\nx boom x\n")
+            .await
+            .expect("diagnostic expected");
         assert_eq!(out, "a.mock:2:3 error: boom found");
         // Clean text → publish with an empty list → nothing to report.
         assert!(mgr.diagnostics(&file, "all fine\n").await.is_none());
-        assert!(mgr.status().await.iter().any(|(l, _, s)| l == "mock" && *s == "running"));
+        assert!(mgr
+            .status()
+            .await
+            .iter()
+            .any(|(l, _, s)| l == "mock" && *s == "running"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

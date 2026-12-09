@@ -26,7 +26,10 @@ async fn live_model_listing_and_capabilities() {
     let models = client.tags().await.expect("tags");
     assert!(!models.is_empty(), "server lists no models");
     let caps = client.show(&model).await.expect("show");
-    assert!(caps.supports("tools"), "'{model}' lacks the tools capability rift requires");
+    assert!(
+        caps.supports("tools"),
+        "'{model}' lacks the tools capability rift requires"
+    );
 }
 
 #[tokio::test]
@@ -44,7 +47,11 @@ async fn live_stream_completes_with_stats() {
         think: Some(false),
         effort: None,
         keep_alive: Some("10m".into()),
-        options: Some(ChatOptions { num_ctx: Some(4096), temperature: Some(0.0), num_predict: Some(50) }),
+        options: Some(ChatOptions {
+            num_ctx: Some(4096),
+            temperature: Some(0.0),
+            num_predict: Some(50),
+        }),
     };
     let mut streamed = String::new();
     let mut on_delta = |d: StreamDelta| {
@@ -52,12 +59,21 @@ async fn live_stream_completes_with_stats() {
             streamed.push_str(&c);
         }
     };
-    let outcome = client.chat_stream(&req, &mut on_delta).await.expect("chat_stream");
+    let outcome = client
+        .chat_stream(&req, &mut on_delta)
+        .await
+        .expect("chat_stream");
     assert!(!outcome.message.content.is_empty(), "empty completion");
-    assert_eq!(outcome.message.content, streamed, "deltas must reassemble to the final message");
+    assert_eq!(
+        outcome.message.content, streamed,
+        "deltas must reassemble to the final message"
+    );
     assert!(outcome.done_reason.is_some(), "no done_reason");
     assert!(outcome.stats.eval_count > 0, "no eval stats");
-    assert!(!outcome.truncation_suspected, "tiny prompt flagged as truncated");
+    assert!(
+        !outcome.truncation_suspected,
+        "tiny prompt flagged as truncated"
+    );
 }
 
 #[tokio::test]
@@ -80,17 +96,30 @@ async fn live_tool_call_round_trip() {
         think: Some(false),
         effort: None,
         keep_alive: Some("10m".into()),
-        options: Some(ChatOptions { num_ctx: Some(4096), temperature: Some(0.0), num_predict: Some(200) }),
+        options: Some(ChatOptions {
+            num_ctx: Some(4096),
+            temperature: Some(0.0),
+            num_predict: Some(200),
+        }),
     };
     let mut on_delta = |_: StreamDelta| {};
-    let outcome = client.chat_stream(&req, &mut on_delta).await.expect("chat_stream");
+    let outcome = client
+        .chat_stream(&req, &mut on_delta)
+        .await
+        .expect("chat_stream");
     // Protocol assertions only: IF the model called the tool, the call must
     // be well-formed (named, object arguments).
     for call in &outcome.message.tool_calls {
         assert_eq!(call.function.name, "echo", "unexpected tool name");
-        assert!(call.function.arguments.contains_key("text"), "arguments missing 'text': {:?}", call.function.arguments);
+        assert!(
+            call.function.arguments.contains_key("text"),
+            "arguments missing 'text': {:?}",
+            call.function.arguments
+        );
     }
     if outcome.message.tool_calls.is_empty() {
-        eprintln!("note: model answered without calling the tool (allowed, but weakens this check)");
+        eprintln!(
+            "note: model answered without calling the tool (allowed, but weakens this check)"
+        );
     }
 }

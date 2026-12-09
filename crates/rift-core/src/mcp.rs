@@ -60,7 +60,10 @@ mod http_tests {
         let reqs = server.requests().await;
         assert_eq!(reqs.len(), 3);
         assert!(reqs[0].contains("\"method\":\"initialize\""));
-        assert!(reqs[0].to_lowercase().contains("x-test: 1"), "custom header missing");
+        assert!(
+            reqs[0].to_lowercase().contains("x-test: 1"),
+            "custom header missing"
+        );
         assert!(reqs[1].contains("notifications/initialized"));
         assert!(reqs[2].contains("tools/list"));
     }
@@ -92,7 +95,9 @@ impl McpServerConfig {
     pub fn target(&self) -> String {
         match &self.url {
             Some(u) => u.clone(),
-            None => format!("{} {}", self.command, self.args.join(" ")).trim().to_string(),
+            None => format!("{} {}", self.command, self.args.join(" "))
+                .trim()
+                .to_string(),
         }
     }
 }
@@ -154,7 +159,9 @@ impl McpClient {
                 )
                 .await
                 .with_context(|| format!("MCP initialize failed for '{name}' at {url}"))?;
-            client.notify("notifications/initialized", json!({})).await?;
+            client
+                .notify("notifications/initialized", json!({}))
+                .await?;
             return Ok(client);
         }
         if cfg.command.trim().is_empty() {
@@ -189,7 +196,9 @@ impl McpClient {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
                 let id = v.get("id").cloned();
                 let is_request = v.get("method").is_some();
                 match (id, is_request) {
@@ -228,7 +237,9 @@ impl McpClient {
             .await
             .with_context(|| format!("MCP initialize failed for '{name}'"))?;
         let _ = init; // protocolVersion negotiation: accept whatever the server returns
-        client.notify("notifications/initialized", json!({})).await?;
+        client
+            .notify("notifications/initialized", json!({}))
+            .await?;
         Ok(client)
     }
 
@@ -236,7 +247,9 @@ impl McpClient {
         match &self.transport {
             Transport::Stdio { stdin, .. } => {
                 let mut stdin = stdin.lock().await;
-                stdin.write_all(serde_json::to_string(msg)?.as_bytes()).await?;
+                stdin
+                    .write_all(serde_json::to_string(msg)?.as_bytes())
+                    .await?;
                 stdin.write_all(b"\n").await?;
                 stdin.flush().await?;
                 Ok(())
@@ -253,7 +266,13 @@ impl McpClient {
     /// body (None for accepted-without-body notifications). Captures the
     /// Mcp-Session-Id header the first time the server sends one.
     async fn http_post(&self, msg: &Value) -> Result<Option<Value>> {
-        let Transport::Http { url, headers, session, http } = &self.transport else {
+        let Transport::Http {
+            url,
+            headers,
+            session,
+            http,
+        } = &self.transport
+        else {
             bail!("not an HTTP transport");
         };
         let mut req = http
@@ -271,7 +290,11 @@ impl McpClient {
             .await
             .map_err(|_| anyhow!("MCP server '{}' timed out", self.name))?
             .with_context(|| format!("MCP server '{}' unreachable", self.name))?;
-        if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        if let Some(sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+        {
             *session.write().await = Some(sid.to_string());
         }
         let status = resp.status();
@@ -285,7 +308,11 @@ impl McpClient {
             .await
             .map_err(|_| anyhow!("MCP server '{}' timed out reading the response", self.name))??;
         if !status.is_success() {
-            bail!("MCP server '{}' returned {status}: {}", self.name, body.chars().take(300).collect::<String>());
+            bail!(
+                "MCP server '{}' returned {status}: {}",
+                self.name,
+                body.chars().take(300).collect::<String>()
+            );
         }
         if body.trim().is_empty() {
             return Ok(None); // 202 Accepted (notifications)
@@ -295,8 +322,12 @@ impl McpClient {
             // event carrying a result or error.
             let mut answer = None;
             for line in body.lines() {
-                let Some(data) = line.strip_prefix("data:") else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { continue };
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
+                    continue;
+                };
                 if v.get("result").is_some() || v.get("error").is_some() {
                     answer = Some(v);
                 }
@@ -320,10 +351,9 @@ impl McpClient {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let resp = match &self.transport {
-            Transport::Http { .. } => self
-                .http_post(&msg)
-                .await?
-                .ok_or_else(|| anyhow!("MCP server '{}' sent no response to {method}", self.name))?,
+            Transport::Http { .. } => self.http_post(&msg).await?.ok_or_else(|| {
+                anyhow!("MCP server '{}' sent no response to {method}", self.name)
+            })?,
             Transport::Stdio { pending, .. } => {
                 let (tx, rx) = oneshot::channel();
                 pending.lock().await.insert(id, tx);
@@ -351,7 +381,9 @@ impl McpClient {
             bail!(
                 "MCP '{}' {method} error: {}",
                 self.name,
-                err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown")
+                err.get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown")
             );
         }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
@@ -417,10 +449,12 @@ fn parse_tool_content(result: &Value) -> (String, bool) {
                 .join("\n")
         })
         .unwrap_or_default();
-    let is_error = result.get("isError").and_then(|b| b.as_bool()).unwrap_or(false);
+    let is_error = result
+        .get("isError")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
     (text, is_error)
 }
-
 
 /// An MCP server tool exposed through the regular tool registry, namespaced
 /// `<server>_<tool>` (the convention models already know from Claude Code).
@@ -436,7 +470,13 @@ impl McpTool {
     pub fn new(client: Arc<McpClient>, info: McpToolInfo) -> Self {
         let qualified_name = format!("{}_{}", client.name, info.name);
         let description = format!("[{} MCP] {}", client.name, info.description);
-        Self { client, qualified_name, remote_name: info.name, description, schema: info.input_schema }
+        Self {
+            client,
+            qualified_name,
+            remote_name: info.name,
+            description,
+            schema: info.input_schema,
+        }
     }
 }
 

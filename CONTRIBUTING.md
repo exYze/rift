@@ -27,9 +27,9 @@ cargo clippy --workspace --all-targets -- -D warnings   # CI gate: zero warnings
 cargo test --workspace                          # CI gate: all tests
 ```
 
-CI is the reviewer: clippy `-D warnings` plus the full test suite on
-macOS, Linux, and Windows. There is no rustfmt gate — match the style of
-the surrounding code instead of reformatting.
+CI is the reviewer: `cargo fmt --check`, clippy `-D warnings`, `cargo audit`,
+and the full test suite on macOS, Linux, and Windows. Run `cargo fmt`
+before pushing.
 
 Live provider tests (optional, need a real server):
 

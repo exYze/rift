@@ -145,7 +145,10 @@ fn transcript_for_summary(messages: &[Message], max_chars: usize) -> String {
         tail_start -= 1;
     }
     let mut out = lines[..head_end].concat();
-    out.push_str(&format!("[... {} messages omitted for length ...]\n", tail_start - head_end));
+    out.push_str(&format!(
+        "[... {} messages omitted for length ...]\n",
+        tail_start - head_end
+    ));
     out.push_str(&lines[tail_start..].concat());
     out
 }
@@ -242,7 +245,10 @@ mod tests {
 
     #[test]
     fn budget_subtracts_reserves() {
-        assert_eq!(usable_budget(32_768), 32_768 - OUTPUT_RESERVE - SAFETY_MARGIN);
+        assert_eq!(
+            usable_budget(32_768),
+            32_768 - OUTPUT_RESERVE - SAFETY_MARGIN
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 name = "rift-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Rift agent engine: tool registry, agent loop, session state"
@@ -27,3 +28,6 @@ tree-sitter-python = "0.23"
 tree-sitter-javascript = "0.23"
 tree-sitter-typescript = "0.23"
 tree-sitter-go = "0.23"
+
+[lints]
+workspace = true

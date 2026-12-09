@@ -5,6 +5,7 @@ resolver = "2"
 [workspace.package]
 version = "2.9.2"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/exYze/rift"
 
@@ -18,7 +19,19 @@ rift-openai = { path = "crates/rift-openai", version = "2.9.2" }
 rift-anthropic = { path = "crates/rift-anthropic", version = "2.9.2" }
 rift-typesafe = { path = "crates/rift-typesafe", version = "2.9.2" }
 rift-core = { path = "crates/rift-core", version = "2.9.2" }
-tokio = { version = "1", features = ["full"] }
+# Explicit feature set instead of "full": the crates use rt, sync, time, fs,
+# process, io-util/io-std, net (mock server), and macros — nothing else.
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "fs",
+    "process",
+    "io-util",
+    "io-std",
+    "net",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
@@ -32,3 +45,8 @@ tokio-util = "0.7"
 lto = true
 strip = true
 codegen-units = 1
+
+[workspace.lints.clippy]
+# Agent-loop code should surface errors, not panic mid-turn. Test code is
+# exempt via `allow-unwrap-in-tests` in clippy.toml.
+unwrap_used = "warn"

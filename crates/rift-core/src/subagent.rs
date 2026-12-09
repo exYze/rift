@@ -49,15 +49,20 @@ impl SubAgentHandle {
         let Some(requested) = requested.filter(|m| !m.trim().is_empty()) else {
             return Ok((self.client.clone(), cfg));
         };
-        let name = self.roles.get(requested.trim()).map(String::as_str).unwrap_or(requested.trim());
+        let name = self
+            .roles
+            .get(requested.trim())
+            .map(String::as_str)
+            .unwrap_or(requested.trim());
         if name == self.cfg.model {
             return Ok((self.client.clone(), cfg));
         }
         let Some(factory) = &self.factory else {
             bail!("per-task models are not available in this session (no model router configured)");
         };
-        let (client, actual) = factory(name)
-            .map_err(|e| anyhow!("cannot route model '{requested}' (resolved to '{name}'): {e:#}"))?;
+        let (client, actual) = factory(name).map_err(|e| {
+            anyhow!("cannot route model '{requested}' (resolved to '{name}'): {e:#}")
+        })?;
         cfg.model = actual;
         cfg.think = None;
         cfg.effort = None;
@@ -95,7 +100,9 @@ fn parse_persona(text: &str, fallback_name: &str) -> AgentPersona {
     if let Some(rest) = text.strip_prefix("---") {
         if let Some((front, after)) = rest.split_once("\n---") {
             for line in front.lines() {
-                let Some((key, value)) = line.split_once(':') else { continue };
+                let Some((key, value)) = line.split_once(':') else {
+                    continue;
+                };
                 let value = value.trim();
                 match key.trim() {
                     "name" if !value.is_empty() => name = value.to_string(),
@@ -110,7 +117,13 @@ fn parse_persona(text: &str, fallback_name: &str) -> AgentPersona {
             body = after.trim_start_matches(['-']).trim_start();
         }
     }
-    AgentPersona { name, description, model, tools, body: body.trim().to_string() }
+    AgentPersona {
+        name,
+        description,
+        model,
+        tools,
+        body: body.trim().to_string(),
+    }
 }
 
 /// Load personas: project `.rift/agents/*.md` first, then user-wide
@@ -120,14 +133,22 @@ pub fn load_personas(cwd: &std::path::Path) -> Vec<AgentPersona> {
     let user_dir = crate::paths::config_dir().map(|d| d.join("rift/agents"));
     let dirs = std::iter::once(cwd.join(".rift/agents")).chain(user_dir);
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("agent").to_string();
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("agent")
+                .to_string();
             let persona = parse_persona(&text, &stem);
             if !personas.iter().any(|p| p.name == persona.name) {
                 personas.push(persona);
@@ -185,9 +206,14 @@ impl Tool for AgentTool {
     async fn execute(&self, args: &Map<String, Value>, ctx: &ToolCtx) -> Result<String> {
         let specs = parse_tasks(args)?;
         let Some(handle) = ctx.subagent_handle() else {
-            bail!("the agent tool is not available here (sub-agents cannot spawn further sub-agents)");
+            bail!(
+                "the agent tool is not available here (sub-agents cannot spawn further sub-agents)"
+            );
         };
-        let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+        let background = args
+            .get("background")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if background {
             run_background(&handle, ctx, specs)
         } else {
@@ -217,13 +243,18 @@ fn parse_tasks(args: &Map<String, Value>) -> Result<Vec<TaskSpec>> {
         bail!("'tasks' must contain at least one {{description, prompt}} entry");
     }
     if items.len() > SUBAGENT_MAX_TASKS {
-        bail!("too many tasks ({}); at most {SUBAGENT_MAX_TASKS} sub-agents per call", items.len());
+        bail!(
+            "too many tasks ({}); at most {SUBAGENT_MAX_TASKS} sub-agents per call",
+            items.len()
+        );
     }
     items
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let obj = item.as_object().ok_or_else(|| anyhow!("tasks[{i}] must be an object"))?;
+            let obj = item
+                .as_object()
+                .ok_or_else(|| anyhow!("tasks[{i}] must be an object"))?;
             let prompt = obj
                 .get("prompt")
                 .and_then(|v| v.as_str())
@@ -237,8 +268,14 @@ fn parse_tasks(args: &Map<String, Value>) -> Result<Vec<TaskSpec>> {
             Ok(TaskSpec {
                 label: desc.trim().to_string(),
                 prompt: prompt.to_string(),
-                model: obj.get("model").and_then(|v| v.as_str()).map(|s| s.trim().to_string()),
-                agent: obj.get("agent").and_then(|v| v.as_str()).map(|s| s.trim().to_string()),
+                model: obj
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string()),
+                agent: obj
+                    .get("agent")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string()),
             })
         })
         .collect()
@@ -254,16 +291,27 @@ fn build_child(
     persona: Option<&str>,
 ) -> Result<Agent> {
     let persona = match persona.filter(|p| !p.trim().is_empty()) {
-        Some(name) => Some(handle.personas.iter().find(|p| p.name == name.trim()).ok_or_else(|| {
-            anyhow!(
-                "unknown agent persona '{name}' — available: {}",
-                if handle.personas.is_empty() {
-                    "none configured (.rift/agents/*.md)".to_string()
-                } else {
-                    handle.personas.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
-                }
-            )
-        })?),
+        Some(name) => Some(
+            handle
+                .personas
+                .iter()
+                .find(|p| p.name == name.trim())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "unknown agent persona '{name}' — available: {}",
+                        if handle.personas.is_empty() {
+                            "none configured (.rift/agents/*.md)".to_string()
+                        } else {
+                            handle
+                                .personas
+                                .iter()
+                                .map(|p| p.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    )
+                })?,
+        ),
         None => None,
     };
     // Model precedence: task model > persona model > session model.
@@ -284,7 +332,13 @@ fn build_child(
          then reply with a concise final report (findings, files changed, verification results) — \
          that report is all the main agent receives, so include everything it needs and nothing else.",
     );
-    Ok(Agent::new(client, cfg, registry, ctx.subagent_ctx(), prompt))
+    Ok(Agent::new(
+        client,
+        cfg,
+        registry,
+        ctx.subagent_ctx(),
+        prompt,
+    ))
 }
 
 /// The last plain-text assistant message — the child's final report.
@@ -293,7 +347,9 @@ fn final_text(agent: &Agent) -> Option<String> {
         .messages
         .iter()
         .rev()
-        .find(|m| m.role == Role::Assistant && m.tool_calls.is_empty() && !m.content.trim().is_empty())
+        .find(|m| {
+            m.role == Role::Assistant && m.tool_calls.is_empty() && !m.content.trim().is_empty()
+        })
         .map(|m| m.content.trim().to_string())
 }
 
@@ -326,9 +382,10 @@ fn spawn_forwarder(
                     text: format!("! {w}"),
                     warn: true,
                 },
-                AgentEvent::Done(s) => {
-                    AgentEvent::SubAgentFinished { tag: tag.clone(), steps: s.iterations }
-                }
+                AgentEvent::Done(s) => AgentEvent::SubAgentFinished {
+                    tag: tag.clone(),
+                    steps: s.iterations,
+                },
                 _ => continue,
             };
             reg.emit(fwd);
@@ -343,7 +400,12 @@ async fn run_foreground(handle: &SubAgentHandle, ctx: &ToolCtx, specs: Vec<TaskS
     let reg = ctx.bg().clone();
     let many = specs.len() > 1;
     let futs = specs.into_iter().enumerate().map(|(i, spec)| {
-        let TaskSpec { label, prompt, model, agent } = spec;
+        let TaskSpec {
+            label,
+            prompt,
+            model,
+            agent,
+        } = spec;
         let child = build_child(handle, ctx, model.as_deref(), agent.as_deref());
         let reg = reg.clone();
         async move {
@@ -359,7 +421,9 @@ async fn run_foreground(handle: &SubAgentHandle, ctx: &ToolCtx, specs: Vec<TaskS
             });
             let (tx, rx) = mpsc::unbounded_channel();
             let fwd = spawn_forwarder(rx, reg.clone(), tag);
-            let res = agent.run_turn(&prompt, &tx, &CancellationToken::new()).await;
+            let res = agent
+                .run_turn(&prompt, &tx, &CancellationToken::new())
+                .await;
             drop(tx);
             let _ = fwd.await;
             let report = match res {
@@ -372,7 +436,11 @@ async fn run_foreground(handle: &SubAgentHandle, ctx: &ToolCtx, specs: Vec<TaskS
     });
     let results = futures_util::future::join_all(futs).await;
     if !many {
-        return results.into_iter().next().map(|(_, r)| r).unwrap_or_default();
+        return results
+            .into_iter()
+            .next()
+            .map(|(_, r)| r)
+            .unwrap_or_default();
     }
     results
         .into_iter()
@@ -389,7 +457,12 @@ pub fn launch_background(ctx: &ToolCtx, label: &str, prompt: &str) -> Result<u64
     let Some(handle) = ctx.subagent_handle() else {
         bail!("background agents are not available in this session");
     };
-    let spec = TaskSpec { label: label.to_string(), prompt: prompt.to_string(), model: None, agent: None };
+    let spec = TaskSpec {
+        label: label.to_string(),
+        prompt: prompt.to_string(),
+        model: None,
+        agent: None,
+    };
     spawn_background(&handle, ctx, spec).map(|(id, _)| id)
 }
 
@@ -414,8 +487,17 @@ fn run_background(handle: &SubAgentHandle, ctx: &ToolCtx, specs: Vec<TaskSpec>) 
 }
 
 /// Register and start one detached child; returns (task id, model name).
-fn spawn_background(handle: &SubAgentHandle, ctx: &ToolCtx, spec: TaskSpec) -> Result<(u64, String)> {
-    let TaskSpec { label, prompt, model, agent: persona } = spec;
+fn spawn_background(
+    handle: &SubAgentHandle,
+    ctx: &ToolCtx,
+    spec: TaskSpec,
+) -> Result<(u64, String)> {
+    let TaskSpec {
+        label,
+        prompt,
+        model,
+        agent: persona,
+    } = spec;
     let reg = ctx.bg().clone();
     let mut agent = build_child(handle, ctx, model.as_deref(), persona.as_deref())?;
     let (id, cancel) = reg.register(TaskKind::Agent, &label, None)?;
@@ -465,7 +547,8 @@ mod tests {
 
         // Lenient form: a single task passed at the top level.
         let bare: Map<String, Value> =
-            serde_json::from_value(json!({"description": "solo", "prompt": "Do the thing."})).unwrap();
+            serde_json::from_value(json!({"description": "solo", "prompt": "Do the thing."}))
+                .unwrap();
         let specs = parse_tasks(&bare).unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].prompt, "Do the thing.");
@@ -475,7 +558,10 @@ mod tests {
             "tasks": [{"description": "impl", "prompt": "Write it.", "model": "fast"}]
         }))
         .unwrap();
-        assert_eq!(parse_tasks(&routed).unwrap()[0].model.as_deref(), Some("fast"));
+        assert_eq!(
+            parse_tasks(&routed).unwrap()[0].model.as_deref(),
+            Some("fast")
+        );
     }
 
     /// A provider stub, enough for routing tests (never actually called).
@@ -510,7 +596,10 @@ mod tests {
                 ..Default::default()
             },
             factory: Some(Arc::new(|model: &str| {
-                Ok((Arc::new(StubProvider(format!("routed:{model}"))) as Arc<dyn Provider>, model.to_string()))
+                Ok((
+                    Arc::new(StubProvider(format!("routed:{model}"))) as Arc<dyn Provider>,
+                    model.to_string(),
+                ))
             })),
             roles: std::collections::HashMap::from([("fast".to_string(), "cheap:7b".to_string())]),
             personas: vec![],
@@ -524,7 +613,10 @@ mod tests {
         assert_eq!(p.name, "reviewer");
         assert_eq!(p.description, "read-only code reviewer");
         assert_eq!(p.model.as_deref(), Some("fast"));
-        assert_eq!(p.tools.as_deref(), Some(&["read".to_string(), "grep".into(), "glob".into()][..]));
+        assert_eq!(
+            p.tools.as_deref(),
+            Some(&["read".to_string(), "grep".into(), "glob".into()][..])
+        );
         assert_eq!(p.body, "Review code without changing it.");
         // No frontmatter: whole file is the body, filename is the name.
         let bare = parse_persona("Just do things.", "doer");
@@ -536,9 +628,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rift-personas-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(".rift/agents")).unwrap();
         std::fs::write(dir.join(".rift/agents/reviewer.md"), text).unwrap();
-        std::fs::write(dir.join(".rift/agents/tester.md"), "---\nname: tester\ndescription: runs tests\n---\nRun the tests.").unwrap();
+        std::fs::write(
+            dir.join(".rift/agents/tester.md"),
+            "---\nname: tester\ndescription: runs tests\n---\nRun the tests.",
+        )
+        .unwrap();
         let personas = load_personas(&dir);
-        assert_eq!(personas.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["reviewer", "tester"]);
+        assert_eq!(
+            personas.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["reviewer", "tester"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -556,7 +655,10 @@ mod tests {
         // Persona model applies when the task sets none.
         let agent = build_child(&handle, &ctx, None, Some("reviewer")).unwrap();
         assert_eq!(agent.cfg.model, "cheap:7b");
-        assert_eq!(agent.registry().names(), vec!["read".to_string(), "grep".into()]);
+        assert_eq!(
+            agent.registry().names(),
+            vec!["read".to_string(), "grep".into()]
+        );
         // Task model outranks the persona's.
         let agent = build_child(&handle, &ctx, Some("other:1b"), Some("reviewer")).unwrap();
         assert_eq!(agent.cfg.model, "other:1b");
@@ -619,15 +721,26 @@ mod tests {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let fwd = spawn_forwarder(rx, reg, "agent 1".into());
-        tx.send(AgentEvent::ToolStart { name: "read".into(), args: "path=x".into() }).unwrap();
-        tx.send(AgentEvent::ToolResult { name: "read".into(), ok: true, preview: String::new() })
-            .unwrap();
+        tx.send(AgentEvent::ToolStart {
+            name: "read".into(),
+            args: "path=x".into(),
+        })
+        .unwrap();
+        tx.send(AgentEvent::ToolResult {
+            name: "read".into(),
+            ok: true,
+            preview: String::new(),
+        })
+        .unwrap();
         tx.send(AgentEvent::Warning("slow".into())).unwrap();
         // Content/thinking must NOT forward — N children streaming prose
         // would drown the frontend.
         tx.send(AgentEvent::Content("prose".into())).unwrap();
-        tx.send(AgentEvent::Done(crate::TurnStats { iterations: 3, ..Default::default() }))
-            .unwrap();
+        tx.send(AgentEvent::Done(crate::TurnStats {
+            iterations: 3,
+            ..Default::default()
+        }))
+        .unwrap();
         drop(tx);
         fwd.await.unwrap();
 
@@ -639,7 +752,10 @@ mod tests {
             }
             other => panic!("expected activity, got {other:?}"),
         }
-        matches!(notify_rx.try_recv().unwrap(), AgentEvent::SubAgentActivity { .. });
+        matches!(
+            notify_rx.try_recv().unwrap(),
+            AgentEvent::SubAgentActivity { .. }
+        );
         match notify_rx.try_recv().unwrap() {
             AgentEvent::SubAgentActivity { text, warn, .. } => {
                 assert_eq!(text, "! slow");
@@ -654,7 +770,10 @@ mod tests {
             }
             other => panic!("expected finished, got {other:?}"),
         }
-        assert!(notify_rx.try_recv().is_err(), "content must not be forwarded");
+        assert!(
+            notify_rx.try_recv().is_err(),
+            "content must not be forwarded"
+        );
     }
 
     #[tokio::test]
@@ -663,7 +782,8 @@ mod tests {
         // refuse instead of recursing.
         let ctx = ToolCtx::new(std::env::temp_dir());
         let args: Map<String, Value> =
-            serde_json::from_value(json!({"tasks": [{"description": "x", "prompt": "y"}]})).unwrap();
+            serde_json::from_value(json!({"tasks": [{"description": "x", "prompt": "y"}]}))
+                .unwrap();
         let err = AgentTool.execute(&args, &ctx).await.unwrap_err();
         assert!(err.to_string().contains("not available"));
     }

@@ -15,7 +15,11 @@ fn chat_req(num_ctx: Option<u64>) -> ChatRequest {
         think: None,
         effort: None,
         keep_alive: None,
-        options: num_ctx.map(|n| ChatOptions { num_ctx: Some(n), temperature: None, num_predict: None }),
+        options: num_ctx.map(|n| ChatOptions {
+            num_ctx: Some(n),
+            temperature: None,
+            num_predict: None,
+        }),
     }
 }
 
@@ -116,7 +120,10 @@ async fn tool_calls_arrive_whole() {
     assert_eq!(message.tool_calls.len(), 1);
     assert_eq!(message.tool_calls[0].function.name, "read");
     assert_eq!(message.tool_calls[0].function.arguments["path"], "a.rs");
-    assert!(r.deltas.iter().any(|d| matches!(d, StreamDelta::ToolCall(_))));
+    assert!(r
+        .deltas
+        .iter()
+        .any(|d| matches!(d, StreamDelta::ToolCall(_))));
 }
 
 // Non-2xx from a reverse proxy is often an HTML page with no JSON error —
@@ -147,8 +154,14 @@ async fn effort_becomes_string_think() {
     let r = run(&server, &req).await;
     r.outcome.expect("stream should succeed");
     let raw = &server.requests().await[0];
-    assert!(raw.contains("\"think\":\"high\""), "think must carry the level string: {raw}");
-    assert!(!raw.contains("\"effort\""), "the neutral effort field must not leak to the wire: {raw}");
+    assert!(
+        raw.contains("\"think\":\"high\""),
+        "think must carry the level string: {raw}"
+    );
+    assert!(
+        !raw.contains("\"effort\""),
+        "the neutral effort field must not leak to the wire: {raw}"
+    );
 }
 
 // Vision attachments: the neutral data-URL form becomes Ollama's bare-base64
@@ -166,6 +179,12 @@ async fn image_attachments_become_bare_base64() {
     let r = run(&server, &req).await;
     r.outcome.expect("stream should succeed");
     let raw = &server.requests().await[0];
-    assert!(raw.contains("\"images\":[\"AAAABBBB\"]"), "bare base64 missing: {raw}");
-    assert!(!raw.contains("data:image"), "data-URL prefix must not reach Ollama: {raw}");
+    assert!(
+        raw.contains("\"images\":[\"AAAABBBB\"]"),
+        "bare base64 missing: {raw}"
+    );
+    assert!(
+        !raw.contains("data:image"),
+        "data-URL prefix must not reach Ollama: {raw}"
+    );
 }

@@ -72,34 +72,43 @@ const EMBEDDED: &[(&str, &str)] = &[
 fn parse_target(stem: &str, text: &str) -> PromptTarget {
     let mut family = stem.to_string();
     let mut matches = vec![];
-    let body = match text.strip_prefix("---").and_then(|rest| rest.find("\n---").map(|end| {
-        let (head, body) = rest.split_at(end);
-        for line in head.lines() {
-            if let Some((key, value)) = line.split_once(':') {
-                match key.trim() {
-                    "family" => family = value.trim().to_string(),
-                    "match" => {
-                        matches = value
-                            .split(',')
-                            .map(|m| m.trim().to_lowercase())
-                            .filter(|m| !m.is_empty())
-                            .collect()
+    let body = match text.strip_prefix("---").and_then(|rest| {
+        rest.find("\n---").map(|end| {
+            let (head, body) = rest.split_at(end);
+            for line in head.lines() {
+                if let Some((key, value)) = line.split_once(':') {
+                    match key.trim() {
+                        "family" => family = value.trim().to_string(),
+                        "match" => {
+                            matches = value
+                                .split(',')
+                                .map(|m| m.trim().to_lowercase())
+                                .filter(|m| !m.is_empty())
+                                .collect()
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
-        body.trim_start_matches("\n---").trim_start().to_string()
-    })) {
+            body.trim_start_matches("\n---").trim_start().to_string()
+        })
+    }) {
         Some(body) => body,
         None => text.trim_start().to_string(),
     };
-    PromptTarget { family, matches, template: body }
+    PromptTarget {
+        family,
+        matches,
+        template: body,
+    }
 }
 
 /// The targets compiled into the binary.
 pub fn embedded_targets() -> Vec<PromptTarget> {
-    EMBEDDED.iter().map(|(stem, text)| parse_target(stem, text)).collect()
+    EMBEDDED
+        .iter()
+        .map(|(stem, text)| parse_target(stem, text))
+        .collect()
 }
 
 /// User-level override targets: `~/.config/rift/prompts/*.md` first, then
@@ -110,7 +119,9 @@ pub fn embedded_targets() -> Vec<PromptTarget> {
 /// Wildcard (`match: *`) targets sort after the concrete ones so a user's
 /// family-specific override still beats their catch-all custom prompt.
 pub fn override_targets() -> Vec<PromptTarget> {
-    let Some(dir) = crate::paths::config_dir() else { return vec![] };
+    let Some(dir) = crate::paths::config_dir() else {
+        return vec![];
+    };
     let mut out = targets_from_dir(&dir.join("rift/prompts"));
     if let Ok(entries) = std::fs::read_dir(dir.join("rift/plugins")) {
         let mut plugin_dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
@@ -124,7 +135,9 @@ pub fn override_targets() -> Vec<PromptTarget> {
 }
 
 fn targets_from_dir(dir: &Path) -> Vec<PromptTarget> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
     let mut files: Vec<_> = entries
         .flatten()
         .map(|e| e.path())
@@ -150,7 +163,11 @@ pub fn select<'a>(model: &str, targets: &'a [PromptTarget]) -> Option<&'a Prompt
     let model = model.to_lowercase();
     targets
         .iter()
-        .find(|t| t.matches.iter().any(|m| m == "*" || model.contains(m.as_str())))
+        .find(|t| {
+            t.matches
+                .iter()
+                .any(|m| m == "*" || model.contains(m.as_str()))
+        })
         .or_else(|| targets.iter().find(|t| t.family == "default"))
         .or_else(|| targets.first())
 }
@@ -172,14 +189,22 @@ fn custom_prompt_file_text(body: &str) -> String {
 /// The saved custom prompt's body (frontmatter stripped), if one exists.
 pub fn load_custom_prompt() -> Option<String> {
     let text = std::fs::read_to_string(custom_prompt_path()?).ok()?;
-    Some(parse_target("custom", &text).template.trim_end().to_string())
+    Some(
+        parse_target("custom", &text)
+            .template
+            .trim_end()
+            .to_string(),
+    )
 }
 
 /// Persist `body` as the user's custom system prompt (all models, all
 /// sessions). `{cwd}` and `{shell}` placeholders are honored at render
 /// time like any other target. Returns the path written.
 pub fn save_custom_prompt(body: &str) -> Result<PathBuf> {
-    anyhow::ensure!(!body.trim().is_empty(), "refusing to save an empty system prompt");
+    anyhow::ensure!(
+        !body.trim().is_empty(),
+        "refusing to save an empty system prompt"
+    );
     let path = custom_prompt_path().context("no home directory for the custom prompt")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -192,7 +217,9 @@ pub fn save_custom_prompt(body: &str) -> Result<PathBuf> {
 /// Delete the custom prompt, restoring the built-in targets. Returns
 /// whether a file was actually removed.
 pub fn delete_custom_prompt() -> Result<bool> {
-    let Some(path) = custom_prompt_path() else { return Ok(false) };
+    let Some(path) = custom_prompt_path() else {
+        return Ok(false);
+    };
     if !path.exists() {
         return Ok(false);
     }
@@ -238,7 +265,9 @@ mod tests {
         let t = select("llama3.3:70b", &targets).unwrap();
         assert_eq!(t.family, "default");
         let p = render(t, "/work/repo");
-        assert!(p.starts_with("You are Rift, an expert coding agent working in the directory /work/repo."));
+        assert!(p.starts_with(
+            "You are Rift, an expert coding agent working in the directory /work/repo."
+        ));
         assert!(!p.contains("{cwd}") && !p.contains("{shell}"));
         assert!(p.contains("repo_map"));
         assert!(p.ends_with("already see."));
@@ -247,7 +276,11 @@ mod tests {
     #[test]
     fn gemma_models_get_the_gemma_target() {
         let targets = embedded_targets();
-        for model in ["gemma4:26b", "codegemma:7b", "hf.co/Jiunsong/SuperGemma4-31b-GGUF:latest"] {
+        for model in [
+            "gemma4:26b",
+            "codegemma:7b",
+            "hf.co/Jiunsong/SuperGemma4-31b-GGUF:latest",
+        ] {
             let t = select(model, &targets).unwrap();
             assert_eq!(t.family, "gemma", "{model}");
         }
@@ -295,12 +328,23 @@ mod tests {
     fn family_matching_first_hit_wins_then_default() {
         let targets = vec![
             parse_target("qwen", "---\nmatch: qwen\n---\nqwen prompt"),
-            parse_target("gemma", "---\nfamily: gemma\nmatch: gemma, codegemma\n---\ngemma prompt"),
+            parse_target(
+                "gemma",
+                "---\nfamily: gemma\nmatch: gemma, codegemma\n---\ngemma prompt",
+            ),
             parse_target("default", "---\n---\ndefault prompt"),
         ];
-        assert_eq!(select("hf.co/unsloth/Qwen3.6-27B:latest", &targets).unwrap().family, "qwen");
+        assert_eq!(
+            select("hf.co/unsloth/Qwen3.6-27B:latest", &targets)
+                .unwrap()
+                .family,
+            "qwen"
+        );
         assert_eq!(select("codegemma:7b", &targets).unwrap().family, "gemma");
-        assert_eq!(select("deepseek-coder", &targets).unwrap().family, "default");
+        assert_eq!(
+            select("deepseek-coder", &targets).unwrap().family,
+            "default"
+        );
         assert_eq!(select("", &targets).unwrap().family, "default");
     }
 
@@ -316,12 +360,18 @@ mod tests {
     fn wildcard_target_matches_every_model_but_concrete_wins_first() {
         let mut targets = vec![
             parse_target("gemma", "---\nmatch: gemma\n---\nfamily prompt"),
-            parse_target("custom", "---\nfamily: custom\nmatch: *\n---\ncustom prompt"),
+            parse_target(
+                "custom",
+                "---\nfamily: custom\nmatch: *\n---\ncustom prompt",
+            ),
         ];
         targets.extend(embedded_targets());
         // The user's concrete family file still beats their catch-all…
         assert_eq!(select("gemma4:26b", &targets).unwrap().family, "gemma");
-        assert_eq!(select("gemma4:26b", &targets).unwrap().template, "family prompt");
+        assert_eq!(
+            select("gemma4:26b", &targets).unwrap().template,
+            "family prompt"
+        );
         // …while every other model (matched or default-bound) gets custom.
         for model in ["qwen3:32b", "deepseek-r1:70b", "llama3.3:70b", ""] {
             assert_eq!(select(model, &targets).unwrap().family, "custom", "{model}");
@@ -335,7 +385,10 @@ mod tests {
         assert_eq!(t.family, "custom");
         assert_eq!(t.matches, vec!["*"]);
         // parse_target keeps the file's trailing newline; render() trims it.
-        assert_eq!(t.template.trim_end(), "You are my rift.\nBe terse in {cwd}.");
+        assert_eq!(
+            t.template.trim_end(),
+            "You are my rift.\nBe terse in {cwd}."
+        );
         // Renders like any target: placeholders fill, nothing left behind.
         let p = render(&t, "/work/repo");
         assert!(p.contains("/work/repo") && !p.contains("{cwd}"));
@@ -348,13 +401,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rift-prompts-wild-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("custom.md"), custom_prompt_file_text("catch-all")).unwrap();
-        std::fs::write(dir.join("gemma.md"), "---\nmatch: gemma\n---\ngemma override").unwrap();
+        std::fs::write(
+            dir.join("gemma.md"),
+            "---\nmatch: gemma\n---\ngemma override",
+        )
+        .unwrap();
 
         let mut targets = targets_from_dir(&dir);
         targets.sort_by_key(|t| t.matches.iter().any(|m| m == "*"));
         targets.extend(embedded_targets());
-        assert_eq!(select("gemma4:26b", &targets).unwrap().template, "gemma override");
-        assert_eq!(select("qwen3:32b", &targets).unwrap().template.trim_end(), "catch-all");
+        assert_eq!(
+            select("gemma4:26b", &targets).unwrap().template,
+            "gemma override"
+        );
+        assert_eq!(
+            select("qwen3:32b", &targets).unwrap().template.trim_end(),
+            "catch-all"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

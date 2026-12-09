@@ -35,7 +35,11 @@ fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>, String) {
         return (None, None, text.to_string());
     };
     let (head, body) = rest.split_at(end);
-    let body = body.trim_start_matches("\n---").trim_start_matches('-').trim_start().to_string();
+    let body = body
+        .trim_start_matches("\n---")
+        .trim_start_matches('-')
+        .trim_start()
+        .to_string();
     let mut name = None;
     let mut description = None;
     for line in head.lines() {
@@ -86,10 +90,16 @@ fn skill_from_file(path: &Path, default_name: &str) -> Option<Skill> {
 }
 
 fn scan_dir(dir: &Path, out: &mut Vec<Skill>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+        let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
         let skill = if path.is_dir() {
@@ -140,7 +150,9 @@ pub struct SkillTool {
 
 impl SkillTool {
     pub fn new(skills: Vec<Skill>) -> Self {
-        Self { skills: std::sync::Arc::new(skills) }
+        Self {
+            skills: std::sync::Arc::new(skills),
+        }
     }
 }
 
@@ -170,7 +182,11 @@ impl Tool for SkillTool {
             Some(s) => Ok(format!("--- SKILL: {} ---\n{}", s.name, s.body)),
             None => bail!(
                 "no skill named '{name}'. Available: {}",
-                self.skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+                self.skills
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         }
     }
@@ -182,7 +198,8 @@ mod tests {
 
     #[test]
     fn frontmatter_parsed_and_optional() {
-        let (n, d, b) = parse_frontmatter("---\nname: greet\ndescription: says hi\n---\n\nDo the thing.");
+        let (n, d, b) =
+            parse_frontmatter("---\nname: greet\ndescription: says hi\n---\n\nDo the thing.");
         assert_eq!(n.as_deref(), Some("greet"));
         assert_eq!(d.as_deref(), Some("says hi"));
         assert_eq!(b, "Do the thing.");
@@ -202,7 +219,11 @@ mod tests {
             "---\nname: deploy\ndescription: ship the app\n---\nRun the deploy script.",
         )
         .unwrap();
-        std::fs::write(sdir.join("haiku.md"), "# Haiku\nWrite a haiku about the diff.").unwrap();
+        std::fs::write(
+            sdir.join("haiku.md"),
+            "# Haiku\nWrite a haiku about the diff.",
+        )
+        .unwrap();
 
         let skills = load_skills(&dir);
         assert_eq!(skills.len(), 2);
@@ -216,7 +237,10 @@ mod tests {
     #[test]
     fn oversized_skill_body_is_capped() {
         let capped = cap_body("x".repeat(SKILL_BODY_MAX_CHARS + 5000));
-        assert!(capped.chars().count() <= SKILL_BODY_MAX_CHARS + 100, "body not capped");
+        assert!(
+            capped.chars().count() <= SKILL_BODY_MAX_CHARS + 100,
+            "body not capped"
+        );
         assert!(capped.contains("truncated"), "missing truncation marker");
         assert_eq!(cap_body("short".into()), "short"); // small bodies untouched
     }

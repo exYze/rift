@@ -130,10 +130,18 @@ pub struct ToolFunctionDef {
 }
 
 impl ToolDef {
-    pub fn function(name: impl Into<String>, description: impl Into<String>, parameters: Value) -> Self {
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+    ) -> Self {
         Self {
             kind: "function".into(),
-            function: ToolFunctionDef { name: name.into(), description: description.into(), parameters },
+            function: ToolFunctionDef {
+                name: name.into(),
+                description: description.into(),
+                parameters,
+            },
         }
     }
 }
@@ -269,7 +277,10 @@ fn parse_read_timeout(raw: Option<&str>) -> Option<std::time::Duration> {
     const DEFAULT: u64 = 120;
     // Unset, blank, or unparseable all mean "the default" — a typo in an env
     // var must not silently remove the only guard against a hung server.
-    let secs = raw.map(str::trim).filter(|s| !s.is_empty()).and_then(|s| s.parse::<u64>().ok());
+    let secs = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok());
     match secs {
         Some(0) => None,
         Some(s) => Some(std::time::Duration::from_secs(s)),
@@ -330,9 +341,11 @@ pub fn api_error_message(body: &str) -> String {
         .ok()
         .and_then(|v| {
             let e = v.get("error")?;
-            e.as_str()
-                .map(str::to_string)
-                .or_else(|| e.get("message").and_then(|m| m.as_str()).map(str::to_string))
+            e.as_str().map(str::to_string).or_else(|| {
+                e.get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
         })
         .unwrap_or_else(|| body.chars().take(600).collect())
 }
@@ -342,7 +355,9 @@ pub fn api_error_message(body: &str) -> String {
 /// is ever retried — never a stream mid-read — so this is safe for streaming
 /// endpoints: nothing has been consumed when a send fails. Non-2xx responses
 /// are returned untouched for the caller to interpret.
-pub async fn send_with_retry(builder: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+pub async fn send_with_retry(
+    builder: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
     const ATTEMPTS: u32 = 3;
     let mut delay = std::time::Duration::from_millis(400);
     for _ in 1..ATTEMPTS {
@@ -423,8 +438,12 @@ pub fn extract_textual_tool_calls(content: &str, known_tools: &[String]) -> Vec<
     };
     let mut calls = Vec::new();
     for c in candidates {
-        let Some(obj) = c.as_object() else { return vec![] };
-        let Some(name) = obj.get("name").and_then(|n| n.as_str()) else { return vec![] };
+        let Some(obj) = c.as_object() else {
+            return vec![];
+        };
+        let Some(name) = obj.get("name").and_then(|n| n.as_str()) else {
+            return vec![];
+        };
         if !known_tools.iter().any(|t| t == name) {
             return vec![];
         }
@@ -436,7 +455,11 @@ pub fn extract_textual_tool_calls(content: &str, known_tools: &[String]) -> Vec<
             .unwrap_or_default();
         calls.push(ToolCall {
             id: None,
-            function: ToolCallFunction { index: Some(calls.len() as i64), name: name.to_string(), arguments: args },
+            function: ToolCallFunction {
+                index: Some(calls.len() as i64),
+                name: name.to_string(),
+                arguments: args,
+            },
         });
     }
     calls
@@ -456,6 +479,7 @@ fn strip_code_fence(text: &str) -> Option<&str> {
 /// connection-close so streaming chunk boundaries land exactly where a test
 /// puts them. Not part of the public API.
 #[doc(hidden)]
+#[allow(clippy::unwrap_used)] // test helpers: panics are the point
 pub mod test_support {
     use std::sync::Arc;
 
@@ -473,7 +497,11 @@ pub mod test_support {
 
     impl MockResponse {
         pub fn json(status: u16, body: &str) -> Self {
-            Self { status, content_type: "application/json", chunks: vec![body.to_string()] }
+            Self {
+                status,
+                content_type: "application/json",
+                chunks: vec![body.to_string()],
+            }
         }
         /// 200 stream (SSE or NDJSON — the client decides how to parse).
         pub fn stream(chunks: &[&str]) -> Self {
@@ -493,13 +521,17 @@ pub mod test_support {
     impl MockServer {
         /// Serve `responses` in order, one per connection.
         pub async fn start(responses: Vec<MockResponse>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock server");
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
             let recorded = requests.clone();
             tokio::spawn(async move {
                 for resp in responses {
-                    let Ok((mut sock, _)) = listener.accept().await else { return };
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
                     let raw = read_request(&mut sock).await;
                     recorded.lock().await.push(raw);
                     let head = format!(
@@ -537,7 +569,9 @@ pub mod test_support {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&tmp[..n]);
-                    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
                     let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
                     let need = headers
                         .lines()
@@ -568,8 +602,14 @@ mod tests {
         // Unset: the 120s guard against a hung server stays.
         assert_eq!(parse_read_timeout(None), Some(Duration::from_secs(120)));
         // Raised for a big context on slow hardware.
-        assert_eq!(parse_read_timeout(Some("600")), Some(Duration::from_secs(600)));
-        assert_eq!(parse_read_timeout(Some(" 600 ")), Some(Duration::from_secs(600)));
+        assert_eq!(
+            parse_read_timeout(Some("600")),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            parse_read_timeout(Some(" 600 ")),
+            Some(Duration::from_secs(600))
+        );
         // 0 is the explicit "no limit" opt-out.
         assert_eq!(parse_read_timeout(Some("0")), None);
         // A typo must NOT read as "no limit" — that would silently remove the
@@ -585,7 +625,10 @@ mod tests {
 
     #[test]
     fn textual_tool_call_object() {
-        let calls = extract_textual_tool_calls(r#"{"name": "read", "arguments": {"path": "a.rs"}}"#, &known());
+        let calls = extract_textual_tool_calls(
+            r#"{"name": "read", "arguments": {"path": "a.rs"}}"#,
+            &known(),
+        );
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "read");
         assert_eq!(calls[0].function.arguments["path"], "a.rs");
@@ -601,7 +644,9 @@ mod tests {
 
     #[test]
     fn ignores_unknown_names_and_plain_json() {
-        assert!(extract_textual_tool_calls(r#"{"name": "nope", "arguments": {}}"#, &known()).is_empty());
+        assert!(
+            extract_textual_tool_calls(r#"{"name": "nope", "arguments": {}}"#, &known()).is_empty()
+        );
         assert!(extract_textual_tool_calls(r#"{"key": "value"}"#, &known()).is_empty());
         assert!(extract_textual_tool_calls("just prose", &known()).is_empty());
     }
@@ -617,9 +662,13 @@ mod tests {
 
     fn byte_stream(
         chunks: &[&str],
-    ) -> impl futures_util::Stream<Item = std::result::Result<Vec<u8>, std::io::Error>> + Unpin {
+    ) -> impl futures_util::Stream<Item = std::result::Result<Vec<u8>, std::io::Error>> + Unpin
+    {
         futures_util::stream::iter(
-            chunks.iter().map(|c| Ok(c.as_bytes().to_vec())).collect::<Vec<_>>(),
+            chunks
+                .iter()
+                .map(|c| Ok(c.as_bytes().to_vec()))
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -644,7 +693,11 @@ mod tests {
         let mut seen = vec![];
         for_each_line(stream, |line| {
             seen.push(line.to_string());
-            Ok(if line == "STOP" { LineFlow::Break } else { LineFlow::Continue })
+            Ok(if line == "STOP" {
+                LineFlow::Break
+            } else {
+                LineFlow::Continue
+            })
         })
         .await
         .unwrap();

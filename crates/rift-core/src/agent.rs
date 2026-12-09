@@ -93,8 +93,15 @@ pub enum AgentEvent {
     Iteration(usize),
     Thinking(String),
     Content(String),
-    ToolStart { name: String, args: String },
-    ToolResult { name: String, ok: bool, preview: String },
+    ToolStart {
+        name: String,
+        args: String,
+    },
+    ToolResult {
+        name: String,
+        ok: bool,
+        preview: String,
+    },
     /// Informational note (compaction activity, budget state) — not a problem.
     Info(String),
     Warning(String),
@@ -102,35 +109,74 @@ pub enum AgentEvent {
     Plan(Vec<crate::tools::PlanItem>),
     /// A write/edit was applied: the file and a capped ± preview of the
     /// change, so frontends can render a red/green diff in the transcript.
-    EditDiff { path: String, diff: Vec<String> },
+    EditDiff {
+        path: String,
+        diff: Vec<String>,
+    },
     /// A delegated sub-agent (the `task` tool) started. `tag` names its
     /// lane for frontends that group per-agent activity ("agent 1" for
     /// foreground fan-outs; background agents announce via TaskStarted and
     /// carry a "task #id" tag on their activity instead).
-    SubAgentStarted { tag: String, model: String, label: String },
+    SubAgentStarted {
+        tag: String,
+        model: String,
+        label: String,
+    },
     /// One preformatted line of a sub-agent's activity (tool calls,
     /// warnings) — content/thinking streams are not forwarded.
-    SubAgentActivity { tag: String, text: String, warn: bool },
+    SubAgentActivity {
+        tag: String,
+        text: String,
+        warn: bool,
+    },
     /// A sub-agent's turn ended; its report goes to the parent agent (or
     /// the task output buffer), not through this event.
-    SubAgentFinished { tag: String, steps: usize },
+    SubAgentFinished {
+        tag: String,
+        steps: usize,
+    },
     /// A background task (bash run_in_background / background sub-agent)
     /// started. Flows through the session-wide notify channel, so it can
     /// arrive outside any turn.
-    TaskStarted { id: u64, label: String },
+    TaskStarted {
+        id: u64,
+        label: String,
+    },
     /// A background task finished on its own (kills are silent). `preview`
     /// is the output tail (shell) or final report (agent), capped ~1KB.
-    TaskFinished { id: u64, label: String, ok: bool, preview: String },
+    TaskFinished {
+        id: u64,
+        label: String,
+        ok: bool,
+        preview: String,
+    },
     /// Messages the user typed while the turn was running were handed to
-    /// the model at a tool-call boundary (see InputQueue).
-    QueuedDelivered { count: usize },
+    /// the model at a tool-call boundary (see InputQueue). `raw` is what
+    /// the user typed for each delivered entry, oldest first.
+    QueuedDelivered {
+        raw: Vec<String>,
+    },
     /// Turn finished (success or abort); always the final event of a turn.
     Done(TurnStats),
     /// Context-window occupancy: estimated tokens the conversation holds
     /// vs the working num_ctx — the frontends' context gauge. Emitted by
     /// the agent-owning task after every turn/command (post-compaction),
     /// and once at startup so resumed sessions show their fill level.
-    Context { used: u64, limit: u64 },
+    Context {
+        used: u64,
+        limit: u64,
+    },
+}
+
+/// One message the user typed while a turn was running.
+#[derive(Clone, Debug, Default)]
+pub struct QueuedInput {
+    /// What the model receives (@-mentions expanded).
+    pub text: String,
+    /// What the user typed — echoed when delivered, restored on Esc.
+    pub raw: String,
+    /// Images attached to this message (data URLs); they travel with it.
+    pub images: Vec<String>,
 }
 
 /// Messages the user sends while a turn is running. The frontend pushes;
@@ -138,17 +184,20 @@ pub enum AgentEvent {
 /// messages to the model mid-turn. Whatever is still queued when the turn
 /// ends is the frontend's to send as the next turn (drain it after Done).
 #[derive(Clone, Default)]
-pub struct InputQueue(Arc<std::sync::Mutex<Vec<String>>>);
+pub struct InputQueue(Arc<std::sync::Mutex<Vec<QueuedInput>>>);
 
 impl InputQueue {
-    pub fn push(&self, text: String) {
+    pub fn push(&self, input: QueuedInput) {
         if let Ok(mut q) = self.0.lock() {
-            q.push(text);
+            q.push(input);
         }
     }
 
-    pub fn take_all(&self) -> Vec<String> {
-        self.0.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    pub fn take_all(&self) -> Vec<QueuedInput> {
+        self.0
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
     }
 
     pub fn len(&self) -> usize {
@@ -160,13 +209,39 @@ impl InputQueue {
     }
 }
 
+/// Prefix of the user-role message a batch of queued input becomes mid-turn.
+const QUEUED_NOTE: &str =
+    "[the user sent this while you were working — take it into account now; it may \
+                           redirect, refine, or add to the current task]";
+
+/// Prefix of the note an Esc-cancelled turn adds to the next user message.
+const ESC_NOTE: &str = "[note: the user pressed Esc";
+
 /// The user-role message a batch of queued input becomes mid-turn.
-fn queued_message(queued: &[String]) -> String {
-    format!(
-        "[the user sent this while you were working — take it into account now; it may \
-         redirect, refine, or add to the current task]\n\n{}",
-        queued.join("\n\n")
-    )
+fn queued_message(queued: &[QueuedInput]) -> Message {
+    let texts: Vec<&str> = queued.iter().map(|q| q.text.as_str()).collect();
+    let mut msg = Message::user(format!("{QUEUED_NOTE}\n\n{}", texts.join("\n\n")));
+    msg.images = queued
+        .iter()
+        .flat_map(|q| q.images.iter().cloned())
+        .collect();
+    msg
+}
+
+/// A stored user message without the bookkeeping note the agent prefixed
+/// (Esc interrupt, mid-turn delivery) — the text the user actually sent,
+/// for resumed transcripts and exports.
+pub fn user_sent_text(content: &str) -> &str {
+    if let Some(rest) = content.strip_prefix(QUEUED_NOTE) {
+        return rest.trim_start_matches('\n');
+    }
+    match content.strip_prefix(ESC_NOTE) {
+        Some(rest) => rest
+            .split_once("]\n\n")
+            .map(|(_, real)| real)
+            .unwrap_or(content),
+        None => content,
+    }
 }
 
 pub struct Agent {
@@ -197,7 +272,13 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn new(client: Arc<dyn Provider>, cfg: AgentConfig, registry: ToolRegistry, ctx: ToolCtx, system_prompt: String) -> Self {
+    pub fn new(
+        client: Arc<dyn Provider>,
+        cfg: AgentConfig,
+        registry: ToolRegistry,
+        ctx: ToolCtx,
+        system_prompt: String,
+    ) -> Self {
         Self {
             client,
             cfg,
@@ -312,7 +393,8 @@ impl Agent {
             return;
         }
         let touched = compact::prune_old_turns(&mut self.messages);
-        let est2 = compact::estimate_prompt_tokens(&self.messages, tools_overhead, self.calibration);
+        let est2 =
+            compact::estimate_prompt_tokens(&self.messages, tools_overhead, self.calibration);
         if touched > 0 {
             counters.compact_prunes += 1;
             let _ = tx.send(AgentEvent::Info(format!(
@@ -322,19 +404,36 @@ impl Agent {
         if est2 <= budget {
             return;
         }
-        let _ = tx.send(AgentEvent::Info("compacting: summarizing earlier conversation…".into()));
-        match compact::summarize_history(&*self.client, &self.cfg.model, self.cfg.num_ctx, &self.messages).await {
+        let _ = tx.send(AgentEvent::Info(
+            "compacting: summarizing earlier conversation…".into(),
+        ));
+        match compact::summarize_history(
+            &*self.client,
+            &self.cfg.model,
+            self.cfg.num_ctx,
+            &self.messages,
+        )
+        .await
+        {
             Ok(rebuilt) => {
                 self.messages = rebuilt;
                 // Summarization rebuilds history — message indices in the
                 // rewind checkpoints no longer point anywhere meaningful.
                 self.turn_marks.clear();
                 counters.compact_summaries += 1;
-                let est3 = compact::estimate_prompt_tokens(&self.messages, tools_overhead, self.calibration);
-                let _ = tx.send(AgentEvent::Info(format!("compacted: history summarized (~{est3} tok)")));
+                let est3 = compact::estimate_prompt_tokens(
+                    &self.messages,
+                    tools_overhead,
+                    self.calibration,
+                );
+                let _ = tx.send(AgentEvent::Info(format!(
+                    "compacted: history summarized (~{est3} tok)"
+                )));
             }
             Err(e) => {
-                let _ = tx.send(AgentEvent::Warning(format!("summarization failed ({e}); continuing pruned")));
+                let _ = tx.send(AgentEvent::Warning(format!(
+                    "summarization failed ({e}); continuing pruned"
+                )));
             }
         }
     }
@@ -346,8 +445,7 @@ impl Agent {
     /// finds the history already inside budget.
     pub async fn idle_compact(&mut self, tx: &UnboundedSender<AgentEvent>) {
         let tools = self.registry.tool_defs();
-        let overhead =
-            compact::estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default());
+        let overhead = compact::estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default());
         // Idle compaction is bookkeeping between turns; its compaction
         // counters aren't attributed to any turn's trace.
         let mut counters = FailureCounters::default();
@@ -403,8 +501,8 @@ impl Agent {
         // deliberate — the abandoned task must not be resumed on its own.
         let user_input: String = if std::mem::take(&mut self.interrupted) {
             format!(
-                "[note: the user pressed Esc to CANCEL your previous, incomplete turn. Treat that \
-                 interrupted task as abandoned — do NOT resume it unless this message asks you to.]\n\n{user_input}"
+                "{ESC_NOTE} to CANCEL your previous, incomplete turn. Treat that interrupted task as \
+                 abandoned — do NOT resume it unless this message asks you to.]\n\n{user_input}"
             )
         } else {
             user_input.to_string()
@@ -427,7 +525,8 @@ impl Agent {
         // /model and /host switches carry over to delegated agents. Only
         // refreshes where a frontend installed one — child agents and swarm
         // candidates stay without (no nested delegation).
-        self.ctx.refresh_subagent(self.client.clone(), self.cfg.clone());
+        self.ctx
+            .refresh_subagent(self.client.clone(), self.cfg.clone());
 
         let tools = self.registry.tool_defs();
         let known = self.registry.names();
@@ -460,7 +559,7 @@ impl Agent {
         // An explicit content request ("...in a code block", "do not use any
         // tools") disables the chat-only recovery machinery entirely — even
         // for headless work items, an answer in chat IS the deliverable.
-        let chat_output = prompt_wants_chat_output(user_input);
+        let mut chat_output = prompt_wants_chat_output(user_input);
         let mut actionable_prompt =
             !chat_output && (self.cfg.always_task || prompt_looks_actionable(user_input));
 
@@ -498,11 +597,16 @@ impl Agent {
                 ));
             }
 
-            self.enforce_budget(tools_overhead, tx, &mut stats.failures).await;
+            self.enforce_budget(tools_overhead, tx, &mut stats.failures)
+                .await;
 
             // Old turns' reasoning isn't needed for continuity — strip it
             // from the request (not from stored history) to save context.
-            let last_user = self.messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
+            let last_user = self
+                .messages
+                .iter()
+                .rposition(|m| m.role == Role::User)
+                .unwrap_or(0);
             let request_messages: Vec<Message> = self
                 .messages
                 .iter()
@@ -525,7 +629,11 @@ impl Agent {
                 messages: request_messages,
                 // Final round: no tools, so the model can only answer in
                 // text (providers omit an empty list from the request).
-                tools: if final_iteration { vec![] } else { tools.clone() },
+                tools: if final_iteration {
+                    vec![]
+                } else {
+                    tools.clone()
+                },
                 stream: true,
                 think: self.cfg.think,
                 effort: self.cfg.effort.clone(),
@@ -590,7 +698,9 @@ impl Agent {
             let cleaned = strip_template_tokens(&msg.content);
             if cleaned != msg.content.trim() {
                 stats.failures.template_strips += 1;
-                let _ = tx.send(AgentEvent::Warning("stripped leaked template tokens from output".into()));
+                let _ = tx.send(AgentEvent::Warning(
+                    "stripped leaked template tokens from output".into(),
+                ));
                 msg.content = cleaned;
             }
 
@@ -629,7 +739,12 @@ impl Agent {
                 // code) — either pure chat, or it explored with read-only
                 // tools and then "fixed" the task in its reply. Nudge once to
                 // apply for real.
-                if !final_iteration && !used_mutating && !nudged_apply && !chat_output && (content_has_code || actionable_prompt) {
+                if !final_iteration
+                    && !used_mutating
+                    && !nudged_apply
+                    && !chat_output
+                    && (content_has_code || actionable_prompt)
+                {
                     nudged_apply = true;
                     stats.failures.apply_nudges += 1;
                     let _ = tx.send(AgentEvent::Warning(
@@ -647,7 +762,12 @@ impl Agent {
                 // the chat-only attempt entirely and retry greedily — at
                 // temperature 0 the model reliably follows the tool-calling
                 // instructions. Headless/swarm only (no human to confuse).
-                if !final_iteration && !used_tools && !retried_greedy && self.cfg.always_task && !chat_output {
+                if !final_iteration
+                    && !used_tools
+                    && !retried_greedy
+                    && self.cfg.always_task
+                    && !chat_output
+                {
                     retried_greedy = true;
                     nudged_apply = false;
                     stats.failures.greedy_retries += 1;
@@ -666,14 +786,19 @@ impl Agent {
                         .unwrap_or(self.messages.len());
                     self.messages.truncate(cut);
                     let _ = tx.send(AgentEvent::Warning(
-                        "model never used tools on a work item; retrying the turn at temperature 0".into(),
+                        "model never used tools on a work item; retrying the turn at temperature 0"
+                            .into(),
                     ));
                     continue;
                 }
                 stats.duration_ms = start.elapsed().as_millis();
                 // "wrapped" = answered under budget pressure (the wrap-up
                 // nudge fired this turn) — worth telling apart in traces.
-                let outcome = if wrap_up_nudged { "wrapped" } else { "answered" };
+                let outcome = if wrap_up_nudged {
+                    "wrapped"
+                } else {
+                    "answered"
+                };
                 self.write_trace(user_input, outcome, &stats, &tool_records, tx);
                 let _ = tx.send(AgentEvent::Done(stats.clone()));
                 return Ok(stats);
@@ -721,13 +846,18 @@ impl Agent {
                     continue;
                 }
 
-                let _ = tx.send(AgentEvent::ToolStart { name: canonical.clone(), args: args_json });
+                let _ = tx.send(AgentEvent::ToolStart {
+                    name: canonical.clone(),
+                    args: args_json,
+                });
 
                 let (ok, result) = match self.registry.get(&canonical) {
                     // Once cancelled, every remaining call gets a "cancelled"
                     // result so the assistant message's tool_calls all stay
                     // answered and the history remains valid.
-                    Some(_) if cancel.is_cancelled() => (false, "ERROR: cancelled by user".to_string()),
+                    Some(_) if cancel.is_cancelled() => {
+                        (false, "ERROR: cancelled by user".to_string())
+                    }
                     Some(tool) => {
                         tokio::select! {
                             biased;
@@ -835,17 +965,35 @@ impl Agent {
 
             // Tool-call boundary: every call of this round has its result,
             // so a user message can follow without breaking the sequence.
-            // Hand over what the user typed meanwhile — unless no round is
-            // left to act on it (it then goes out as the next turn instead).
-            if iteration < self.cfg.max_iterations {
+            // Hand over what the user typed meanwhile — unless no round with
+            // tools is left to act on it (the budget-wrap final round has
+            // none); it then goes out as the next turn instead.
+            let last_tool_round = if budget_wrap {
+                self.cfg.max_iterations - 1
+            } else {
+                self.cfg.max_iterations
+            };
+            if iteration < last_tool_round {
                 let queued = self.queue.take_all();
                 if !queued.is_empty() {
-                    actionable_prompt |= queued.iter().any(|q| prompt_looks_actionable(q));
+                    // The newest instruction decides how the reply should
+                    // land: a redirect to real work re-arms the apply nudge,
+                    // "just answer in chat" disarms it.
+                    for q in &queued {
+                        if prompt_wants_chat_output(&q.text) {
+                            chat_output = true;
+                            actionable_prompt = false;
+                        } else if prompt_looks_actionable(&q.text) {
+                            chat_output = false;
+                            actionable_prompt = true;
+                        }
+                    }
                     // New direction from the user: the failure streak so far
                     // says nothing about the redirected work.
                     consecutive_fail = 0;
-                    self.messages.push(Message::user(queued_message(&queued)));
-                    let _ = tx.send(AgentEvent::QueuedDelivered { count: queued.len() });
+                    self.messages.push(queued_message(&queued));
+                    let raw = queued.into_iter().map(|q| q.raw).collect();
+                    let _ = tx.send(AgentEvent::QueuedDelivered { raw });
                 }
             }
         }
@@ -901,8 +1049,21 @@ fn prompt_looks_actionable(prompt: &str) -> bool {
     }
     let p = prompt.to_lowercase();
     const VERBS: &[&str] = &[
-        "fix", "implement", "add ", "refactor", "rename", "create", "write ", "update",
-        "change", "make ", "remove", "delete", "extend", "convert", "build ",
+        "fix",
+        "implement",
+        "add ",
+        "refactor",
+        "rename",
+        "create",
+        "write ",
+        "update",
+        "change",
+        "make ",
+        "remove",
+        "delete",
+        "extend",
+        "convert",
+        "build ",
     ];
     VERBS.iter().any(|v| p.contains(v))
 }
@@ -911,7 +1072,9 @@ fn prompt_looks_actionable(prompt: &str) -> bool {
 /// `<|tool_response>`, `<|eot_id|>`) into their text. Strip them.
 fn strip_template_tokens(s: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"<\|[^<>]{0,48}>").unwrap());
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"<\|[^<>]{0,48}>").expect("static template-token regex")
+    });
     re.replace_all(s, "").trim().to_string()
 }
 
@@ -992,7 +1155,9 @@ mod tests {
             let mark_index = agent.messages.len();
             agent.messages.push(Message::user(format!("turn {i}")));
             agent.ctx.begin_turn();
-            agent.turn_marks.push((agent.ctx.current_turn(), mark_index));
+            agent
+                .turn_marks
+                .push((agent.ctx.current_turn(), mark_index));
             agent.messages.push(Message {
                 role: Role::Assistant,
                 content: format!("reply {i}"),
@@ -1050,7 +1215,8 @@ mod tests {
                 images: vec![],
             };
             if req.tools.is_empty() {
-                message.content = "wrap-up: listed the directory repeatedly; nothing remains".into();
+                message.content =
+                    "wrap-up: listed the directory repeatedly; nothing remains".into();
             } else {
                 let mut args = serde_json::Map::new();
                 args.insert("path".into(), serde_json::Value::String(".".into()));
@@ -1078,7 +1244,10 @@ mod tests {
     async fn budget_exhaustion_wraps_up_with_a_text_answer() {
         // A model that would happily call tools forever must end the turn
         // with a text answer, not "stopped without a final answer".
-        let cfg = AgentConfig { max_iterations: 6, ..Default::default() };
+        let cfg = AgentConfig {
+            max_iterations: 6,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(BusyProvider { calls: 0.into() }),
             cfg,
@@ -1088,7 +1257,10 @@ mod tests {
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let stats = agent.run_turn("poke around the directory", &tx, &cancel).await.unwrap();
+        let stats = agent
+            .run_turn("poke around the directory", &tx, &cancel)
+            .await
+            .unwrap();
 
         assert_eq!(stats.iterations, 6, "must run to the budget, not past it");
         assert_eq!(stats.failures.wrap_ups, 1);
@@ -1107,7 +1279,10 @@ mod tests {
             match ev {
                 AgentEvent::Done(_) => saw_done = true,
                 AgentEvent::Warning(w) => {
-                    assert!(!w.contains("without a final answer"), "budget death still fired: {w}")
+                    assert!(
+                        !w.contains("without a final answer"),
+                        "budget death still fired: {w}"
+                    )
                 }
                 _ => {}
             }
@@ -1115,12 +1290,14 @@ mod tests {
         assert!(saw_done);
     }
 
-    /// Calls `ls` once, then answers. "Types" into the queue while call
-    /// `typed_at` is in flight; records whether round 2 saw the message.
+    /// Calls `ls` for the first `tool_rounds` calls (while tools are
+    /// offered), then answers. "Types" into the queue while call `typed_at`
+    /// is in flight; records whether a later round saw the message.
     struct SteeredProvider {
         calls: std::sync::atomic::AtomicUsize,
         queue: InputQueue,
         typed_at: usize,
+        tool_rounds: usize,
         saw_queued: std::sync::atomic::AtomicBool,
     }
     #[async_trait::async_trait]
@@ -1141,7 +1318,11 @@ mod tests {
         ) -> Result<rift_provider::ChatOutcome> {
             let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == self.typed_at {
-                self.queue.push("also check the README".into());
+                self.queue.push(QueuedInput {
+                    text: "also check the README".into(),
+                    raw: "also check the README".into(),
+                    images: vec![],
+                });
             }
             let mut message = Message {
                 role: Role::Assistant,
@@ -1153,19 +1334,27 @@ mod tests {
                 provider_data: None,
                 images: vec![],
             };
-            if n == 0 {
+            if n < self.tool_rounds && !req.tools.is_empty() {
                 let mut args = serde_json::Map::new();
                 args.insert("path".into(), serde_json::Value::String(".".into()));
                 message.tool_calls = vec![rift_provider::ToolCall {
-                    id: Some("c0".into()),
-                    function: rift_provider::ToolCallFunction { index: None, name: "ls".into(), arguments: args },
+                    id: Some(format!("c{n}")),
+                    function: rift_provider::ToolCallFunction {
+                        index: None,
+                        name: "ls".into(),
+                        arguments: args,
+                    },
                 }];
             } else {
-                let last = req.messages.last().unwrap();
-                if last.role == Role::User && last.content.contains("also check the README") {
-                    self.saw_queued.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
                 message.content = "done".into();
+            }
+            if req
+                .messages
+                .iter()
+                .any(|m| m.role == Role::User && m.content.contains("also check the README"))
+            {
+                self.saw_queued
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
             }
             Ok(rift_provider::ChatOutcome {
                 message,
@@ -1183,6 +1372,7 @@ mod tests {
             calls: 0.into(),
             queue: queue.clone(),
             typed_at: 0,
+            tool_rounds: 1,
             saw_queued: false.into(),
         });
         let mut agent = Agent::new(
@@ -1194,17 +1384,29 @@ mod tests {
         );
         agent.queue = queue.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        agent.run_turn("what files are here?", &tx, &CancellationToken::new()).await.unwrap();
+        agent
+            .run_turn("what files are here?", &tx, &CancellationToken::new())
+            .await
+            .unwrap();
 
-        assert!(provider.saw_queued.load(std::sync::atomic::Ordering::SeqCst), "round 2 never saw the queued text");
+        assert!(
+            provider
+                .saw_queued
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "round 2 never saw the queued text"
+        );
         assert!(queue.is_empty(), "delivered input must leave the queue");
         // It follows the tool result, so the call/result pairing stays intact.
-        let i = agent.messages.iter().position(|m| m.content.contains("also check the README")).unwrap();
+        let i = agent
+            .messages
+            .iter()
+            .position(|m| m.content.contains("also check the README"))
+            .unwrap();
         assert_eq!(agent.messages[i - 1].role, Role::Tool);
         let mut delivered = 0;
         while let Ok(ev) = rx.try_recv() {
-            if let AgentEvent::QueuedDelivered { count } = ev {
-                delivered += count;
+            if let AgentEvent::QueuedDelivered { raw } = ev {
+                delivered += raw.len();
             }
         }
         assert_eq!(delivered, 1);
@@ -1215,8 +1417,13 @@ mod tests {
         // Typed while the final (text-only) round runs: no boundary follows,
         // so the frontend must find it still queued after Done.
         let queue = InputQueue::default();
-        let provider =
-            Arc::new(SteeredProvider { calls: 0.into(), queue: queue.clone(), typed_at: 1, saw_queued: false.into() });
+        let provider = Arc::new(SteeredProvider {
+            calls: 0.into(),
+            queue: queue.clone(),
+            typed_at: 1,
+            tool_rounds: 1,
+            saw_queued: false.into(),
+        });
         let mut agent = Agent::new(
             provider,
             AgentConfig::default(),
@@ -1226,9 +1433,86 @@ mod tests {
         );
         agent.queue = queue.clone();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        agent.run_turn("what files are here?", &tx, &CancellationToken::new()).await.unwrap();
-        assert_eq!(queue.take_all(), vec!["also check the README".to_string()]);
-        assert!(!agent.messages.iter().any(|m| m.content.contains("also check the README")));
+        agent
+            .run_turn("what files are here?", &tx, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            queue
+                .take_all()
+                .into_iter()
+                .map(|q| q.text)
+                .collect::<Vec<_>>(),
+            vec!["also check the README"]
+        );
+        assert!(!agent
+            .messages
+            .iter()
+            .any(|m| m.content.contains("also check the README")));
+    }
+
+    #[tokio::test]
+    async fn queued_input_skips_the_tool_less_final_round() {
+        // Budget wrap: round 5 of 5 runs without tools, so input typed
+        // during round 4 can't be acted on this turn — it must stay queued
+        // for the next one instead of being swallowed.
+        let queue = InputQueue::default();
+        let provider = Arc::new(SteeredProvider {
+            calls: 0.into(),
+            queue: queue.clone(),
+            typed_at: 3,
+            tool_rounds: usize::MAX,
+            saw_queued: false.into(),
+        });
+        let cfg = AgentConfig {
+            max_iterations: 5,
+            ..AgentConfig::default()
+        };
+        let mut agent = Agent::new(
+            provider.clone(),
+            cfg,
+            ToolRegistry::standard(),
+            ToolCtx::new(std::env::temp_dir()),
+            "system".into(),
+        );
+        agent.queue = queue.clone();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .run_turn("list the files a few times", &tx, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!provider
+            .saw_queued
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            queue.len(),
+            1,
+            "input typed before the final round must be left for the next turn"
+        );
+    }
+
+    #[test]
+    fn user_sent_text_strips_bookkeeping_notes() {
+        let queued = queued_message(&[
+            QueuedInput {
+                text: "also check the README".into(),
+                raw: String::new(),
+                images: vec![],
+            },
+            QueuedInput {
+                text: "and the docs".into(),
+                raw: String::new(),
+                images: vec!["data:x".into()],
+            },
+        ]);
+        assert_eq!(queued.images, vec!["data:x".to_string()]);
+        assert_eq!(
+            user_sent_text(&queued.content),
+            "also check the README\n\nand the docs"
+        );
+        let esc = format!("{ESC_NOTE} to CANCEL your previous turn.]\n\nwhat is 2+2?");
+        assert_eq!(user_sent_text(&esc), "what is 2+2?");
+        assert_eq!(user_sent_text("plain"), "plain");
     }
 
     #[test]
@@ -1249,7 +1533,10 @@ mod tests {
     fn strips_leaked_template_tokens() {
         assert_eq!(strip_template_tokens("<|tool_response>"), "");
         assert_eq!(strip_template_tokens("done <|eot_id|> now"), "done  now");
-        assert_eq!(strip_template_tokens("x < y and a |> b"), "x < y and a |> b");
+        assert_eq!(
+            strip_template_tokens("x < y and a |> b"),
+            "x < y and a |> b"
+        );
         assert_eq!(strip_template_tokens("plain answer"), "plain answer");
     }
 }

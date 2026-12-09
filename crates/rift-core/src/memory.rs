@@ -29,7 +29,10 @@ pub fn append_memory(cwd: &Path, fact: &str) -> Result<PathBuf> {
     let path = memory_path(cwd);
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let line = format!("- {}", fact.replace('\n', "\n  "));
-    if existing.lines().any(|l| l == line.lines().next().unwrap_or_default()) {
+    if existing
+        .lines()
+        .any(|l| l == line.lines().next().unwrap_or_default())
+    {
         bail!("that fact is already in {}", path.display());
     }
     if existing.len() as u64 > MEMORY_MAX_BYTES {
@@ -87,9 +90,14 @@ mod tests {
         assert!(loaded.contains("- cargo clippy must pass"));
 
         // Exact duplicates refuse; empty and essay-length entries refuse.
-        assert!(append_memory(&dir, "cargo clippy must pass with -D warnings before push").is_err());
+        assert!(
+            append_memory(&dir, "cargo clippy must pass with -D warnings before push").is_err()
+        );
         assert!(append_memory(&dir, "   ").is_err());
-        let essay = (0..10).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let essay = (0..10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(append_memory(&dir, &essay).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

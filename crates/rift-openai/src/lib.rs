@@ -37,11 +37,17 @@ impl OpenAiClient {
         if !base.ends_with("/v1") {
             base = format!("{base}/v1");
         }
-        Self { base_url: base, api_key, http: http_client() }
+        Self {
+            base_url: base,
+            api_key,
+            http: http_client(),
+        }
     }
 
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let b = self.http.request(method, format!("{}{path}", self.base_url));
+        let b = self
+            .http
+            .request(method, format!("{}{path}", self.base_url));
         match &self.api_key {
             Some(k) => b.bearer_auth(k),
             None => b,
@@ -163,7 +169,8 @@ fn to_oai_message(m: &Message) -> OaiMessage {
             kind: "function",
             function: OaiToolCallFn {
                 name: tc.function.name.clone(),
-                arguments: serde_json::to_string(&tc.function.arguments).unwrap_or_else(|_| "{}".into()),
+                arguments: serde_json::to_string(&tc.function.arguments)
+                    .unwrap_or_else(|_| "{}".into()),
             },
         })
         .collect();
@@ -191,7 +198,11 @@ fn to_oai_message(m: &Message) -> OaiMessage {
         } else {
             None
         },
-        name: if m.role == Role::Tool { m.tool_name.clone() } else { None },
+        name: if m.role == Role::Tool {
+            m.tool_name.clone()
+        } else {
+            None
+        },
         reasoning_content: if m.role == Role::Assistant {
             m.thinking.clone().filter(|t| !t.is_empty())
         } else {
@@ -227,11 +238,15 @@ fn build_request(req: &ChatRequest) -> OaiRequest {
         // Ollama's num_predict maps to OpenAI's max_tokens; num_ctx has no
         // equivalent (context is fixed per model).
         max_tokens: req.options.as_ref().and_then(|o| o.num_predict),
-        stream_options: Some(StreamOptions { include_usage: true }),
+        stream_options: Some(StreamOptions {
+            include_usage: true,
+        }),
         reasoning_effort: req.effort.clone(),
         // Only an EXPLICIT user choice travels: unknown body fields are a
         // 400 on some servers, and None means "server default" anyway.
-        thinking: req.think.map(|on| json!({"type": if on { "enabled" } else { "disabled" }})),
+        thinking: req
+            .think
+            .map(|on| json!({"type": if on { "enabled" } else { "disabled" }})),
         chat_template_kwargs: {
             let mut kw = serde_json::Map::new();
             if let Some(e) = &req.effort {
@@ -364,7 +379,9 @@ fn apply_chunk(
             acc.completion_tokens = u.completion_tokens;
         }
     }
-    let Some(choice) = chunk.choices.into_iter().next() else { return Ok(()) };
+    let Some(choice) = chunk.choices.into_iter().next() else {
+        return Ok(());
+    };
     if let Some(fr) = choice.finish_reason {
         acc.done_reason = Some(fr);
     }
@@ -383,7 +400,10 @@ fn apply_chunk(
     }
     for tc in delta.tool_calls.into_iter().flatten() {
         if tc.index >= MAX_TOOL_CALLS {
-            bail!("server sent tool_calls index {} (max {MAX_TOOL_CALLS})", tc.index);
+            bail!(
+                "server sent tool_calls index {} (max {MAX_TOOL_CALLS})",
+                tc.index
+            );
         }
         if tc.index >= acc.calls.len() {
             acc.calls.resize_with(tc.index + 1, ToolCallAcc::default);
@@ -427,7 +447,14 @@ impl Provider for OpenAiClient {
             return Err(anyhow!("{status}: {}", api_error_message(&text)));
         }
         let models: Models = resp.json().await?;
-        Ok(models.data.into_iter().map(|m| ModelEntry { name: m.id, capabilities: vec![] }).collect())
+        Ok(models
+            .data
+            .into_iter()
+            .map(|m| ModelEntry {
+                name: m.id,
+                capabilities: vec![],
+            })
+            .collect())
     }
 
     async fn show(&self, model: &str) -> Result<ModelCapabilities> {
@@ -445,24 +472,36 @@ impl Provider for OpenAiClient {
         // model rejects a 33k prompt — so `n_ctx_train` is a last resort for
         // builds that don't report the runtime value.
         let context_length = async {
-            let resp = send_with_retry(self.req(reqwest::Method::GET, "/models")).await.ok()?;
+            let resp = send_with_retry(self.req(reqwest::Method::GET, "/models"))
+                .await
+                .ok()?;
             let body: Value = resp.json().await.ok()?;
             let entry = body
                 .get("data")?
                 .as_array()?
                 .iter()
                 .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(model))?;
-            for key in ["max_model_len", "context_length", "max_context_length", "context_window"] {
+            for key in [
+                "max_model_len",
+                "context_length",
+                "max_context_length",
+                "context_window",
+            ] {
                 if let Some(n) = entry.get(key).and_then(|v| v.as_u64()) {
                     return Some(n);
                 }
             }
             let meta = entry.get("meta")?;
-            meta.get("n_ctx").or_else(|| meta.get("n_ctx_train"))?.as_u64()
+            meta.get("n_ctx")
+                .or_else(|| meta.get("n_ctx_train"))?
+                .as_u64()
         }
         .await
         .filter(|n| *n > 0);
-        Ok(ModelCapabilities { capabilities: vec!["tools".into(), "thinking".into()], context_length })
+        Ok(ModelCapabilities {
+            capabilities: vec!["tools".into(), "thinking".into()],
+            context_length,
+        })
     }
 
     async fn chat_stream(
@@ -471,7 +510,11 @@ impl Provider for OpenAiClient {
         on_delta: &mut (dyn FnMut(StreamDelta) + Send),
     ) -> Result<ChatOutcome> {
         let mut body = build_request(req);
-        let mut resp = send_with_retry(self.req(reqwest::Method::POST, "/chat/completions").json(&body)).await?;
+        let mut resp = send_with_retry(
+            self.req(reqwest::Method::POST, "/chat/completions")
+                .json(&body),
+        )
+        .await?;
         // Parameter-compat fallback: servers differ on which optional params
         // they accept (older ones 400 on stream_options; non-reasoning ones
         // on reasoning_effort/thinking). Drop exactly the params the error
@@ -493,14 +536,24 @@ impl Provider for OpenAiClient {
                 retry = true;
             }
             if !retry {
-                return Err(anyhow!("openai api error (400 Bad Request): {}", api_error_message(&text)));
+                return Err(anyhow!(
+                    "openai api error (400 Bad Request): {}",
+                    api_error_message(&text)
+                ));
             }
-            resp = send_with_retry(self.req(reqwest::Method::POST, "/chat/completions").json(&body)).await?;
+            resp = send_with_retry(
+                self.req(reqwest::Method::POST, "/chat/completions")
+                    .json(&body),
+            )
+            .await?;
         }
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("openai api error ({status}): {}", api_error_message(&text)));
+            return Err(anyhow!(
+                "openai api error ({status}): {}",
+                api_error_message(&text)
+            ));
         }
 
         let mut acc = StreamAcc::default();
@@ -512,7 +565,9 @@ impl Provider for OpenAiClient {
 
         // Server-Sent Events: `data: {json}` lines, terminated by `data: [DONE]`.
         for_each_line(resp.bytes_stream(), |line| {
-            let Some(payload) = line.strip_prefix("data:") else { return Ok(LineFlow::Continue) };
+            let Some(payload) = line.strip_prefix("data:") else {
+                return Ok(LineFlow::Continue);
+            };
             let payload = payload.trim();
             if payload == "[DONE]" {
                 return Ok(LineFlow::Break);
@@ -535,7 +590,8 @@ impl Provider for OpenAiClient {
                     .unwrap_or_else(|| err.to_string());
                 bail!("openai api error (mid-stream): {msg}");
             }
-            let parsed: OaiChunk = serde_json::from_value(value).context("unexpected stream event shape")?;
+            let parsed: OaiChunk =
+                serde_json::from_value(value).context("unexpected stream event shape")?;
             apply_chunk(parsed, &mut acc, on_delta)?;
             Ok(LineFlow::Continue)
         })
@@ -560,7 +616,11 @@ impl Provider for OpenAiClient {
             })?;
             let call = ToolCall {
                 id: (!c.id.is_empty()).then_some(c.id),
-                function: ToolCallFunction { index: Some(i as i64), name: c.name, arguments },
+                function: ToolCallFunction {
+                    index: Some(i as i64),
+                    name: c.name,
+                    arguments,
+                },
             };
             on_delta(StreamDelta::ToolCall(call.clone()));
             tool_calls.push(call);
@@ -580,9 +640,16 @@ impl Provider for OpenAiClient {
             prompt_eval_count: acc.prompt_tokens,
             eval_count: acc.completion_tokens,
             total_duration: started.elapsed().as_nanos() as u64,
-            eval_duration: first_chunk.map(|t| t.elapsed().as_nanos() as u64).unwrap_or(0),
+            eval_duration: first_chunk
+                .map(|t| t.elapsed().as_nanos() as u64)
+                .unwrap_or(0),
         };
-        Ok(ChatOutcome { message, done_reason: acc.done_reason, stats, truncation_suspected: false })
+        Ok(ChatOutcome {
+            message,
+            done_reason: acc.done_reason,
+            stats,
+            truncation_suspected: false,
+        })
     }
 }
 
@@ -647,7 +714,8 @@ mod tests {
         assert_eq!(acc.calls[0].args, r#"{"command":"ls"}"#);
         assert_eq!((acc.prompt_tokens, acc.completion_tokens), (42, 7));
         // The accumulated arg string parses to a proper object.
-        let args: serde_json::Map<String, Value> = serde_json::from_str(&acc.calls[0].args).unwrap();
+        let args: serde_json::Map<String, Value> =
+            serde_json::from_str(&acc.calls[0].args).unwrap();
         assert_eq!(args["command"], "ls");
     }
 
@@ -663,7 +731,8 @@ mod tests {
             };
             for piece in ["Hel", "lo"] {
                 let chunk: OaiChunk =
-                    serde_json::from_value(json!({"choices":[{"delta":{"content":piece}}]})).unwrap();
+                    serde_json::from_value(json!({"choices":[{"delta":{"content":piece}}]}))
+                        .unwrap();
                 apply_chunk(chunk, &mut acc, &mut sink).unwrap();
             }
         }

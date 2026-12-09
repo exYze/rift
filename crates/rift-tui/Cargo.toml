@@ -2,6 +2,7 @@
 name = "rift-tui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -36,3 +37,6 @@ syntect = { version = "5", default-features = false, features = ["default-fancy"
 [features]
 default = ["highlight"]
 highlight = ["dep:syntect"]
+
+[lints]
+workspace = true

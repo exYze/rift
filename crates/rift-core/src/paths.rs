@@ -48,7 +48,10 @@ mod tests {
         // CI runners set HOME (Unix) or USERPROFILE (Windows); either way these
         // must resolve. On a stock Windows runner HOME is unset, so this is the
         // test that actually exercises the USERPROFILE fallback.
-        assert!(home_dir().is_some(), "home_dir must resolve via HOME or USERPROFILE");
+        assert!(
+            home_dir().is_some(),
+            "home_dir must resolve via HOME or USERPROFILE"
+        );
         assert!(config_dir().is_some(), "config_dir must resolve");
         assert!(data_dir().is_some(), "data_dir must resolve");
     }

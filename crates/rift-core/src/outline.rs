@@ -25,8 +25,16 @@ fn spec_for(path: &Path) -> Option<LangSpec> {
         "rs" => LangSpec {
             language: tree_sitter_rust::LANGUAGE.into(),
             decls: &[
-                "function_item", "struct_item", "enum_item", "trait_item", "impl_item",
-                "mod_item", "const_item", "static_item", "type_item", "macro_definition",
+                "function_item",
+                "struct_item",
+                "enum_item",
+                "trait_item",
+                "impl_item",
+                "mod_item",
+                "const_item",
+                "static_item",
+                "type_item",
+                "macro_definition",
                 "union_item",
             ],
             containers: &["impl_item", "trait_item", "mod_item"],
@@ -41,8 +49,12 @@ fn spec_for(path: &Path) -> Option<LangSpec> {
         "js" | "jsx" | "mjs" | "cjs" => LangSpec {
             language: tree_sitter_javascript::LANGUAGE.into(),
             decls: &[
-                "function_declaration", "generator_function_declaration", "class_declaration",
-                "method_definition", "lexical_declaration", "variable_declaration",
+                "function_declaration",
+                "generator_function_declaration",
+                "class_declaration",
+                "method_definition",
+                "lexical_declaration",
+                "variable_declaration",
             ],
             containers: &["class_declaration"],
             transparent: &["export_statement"],
@@ -50,20 +62,35 @@ fn spec_for(path: &Path) -> Option<LangSpec> {
         "ts" => LangSpec {
             language: tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             decls: &[
-                "function_declaration", "class_declaration", "method_definition",
-                "interface_declaration", "type_alias_declaration", "enum_declaration",
-                "lexical_declaration", "variable_declaration", "abstract_class_declaration",
+                "function_declaration",
+                "class_declaration",
+                "method_definition",
+                "interface_declaration",
+                "type_alias_declaration",
+                "enum_declaration",
+                "lexical_declaration",
+                "variable_declaration",
+                "abstract_class_declaration",
                 "method_signature",
             ],
-            containers: &["class_declaration", "abstract_class_declaration", "interface_declaration"],
+            containers: &[
+                "class_declaration",
+                "abstract_class_declaration",
+                "interface_declaration",
+            ],
             transparent: &["export_statement"],
         },
         "tsx" => LangSpec {
             language: tree_sitter_typescript::LANGUAGE_TSX.into(),
             decls: &[
-                "function_declaration", "class_declaration", "method_definition",
-                "interface_declaration", "type_alias_declaration", "enum_declaration",
-                "lexical_declaration", "variable_declaration",
+                "function_declaration",
+                "class_declaration",
+                "method_definition",
+                "interface_declaration",
+                "type_alias_declaration",
+                "enum_declaration",
+                "lexical_declaration",
+                "variable_declaration",
             ],
             containers: &["class_declaration", "interface_declaration"],
             transparent: &["export_statement"],
@@ -71,8 +98,11 @@ fn spec_for(path: &Path) -> Option<LangSpec> {
         "go" => LangSpec {
             language: tree_sitter_go::LANGUAGE.into(),
             decls: &[
-                "function_declaration", "method_declaration", "type_declaration",
-                "const_declaration", "var_declaration",
+                "function_declaration",
+                "method_declaration",
+                "type_declaration",
+                "const_declaration",
+                "var_declaration",
             ],
             containers: &[],
             transparent: &[],
@@ -290,20 +320,32 @@ export class Repo {
         let py = "import util\nfrom models import Item\nfrom .local_mod import x\nimport os, sys\n";
         let got = extract_imports(&PathBuf::from("a.py"), py);
         for want in ["util", "models", "local_mod", "os", "sys"] {
-            assert!(got.contains(&want.to_string()), "py missing {want}: {got:?}");
+            assert!(
+                got.contains(&want.to_string()),
+                "py missing {want}: {got:?}"
+            );
         }
 
         let rs = "use crate::tools::ToolCtx;\nmod outline;\npub mod paths;\nuse std::fmt;\n";
         let got = extract_imports(&PathBuf::from("a.rs"), rs);
         for want in ["tools", "outline", "paths"] {
-            assert!(got.contains(&want.to_string()), "rs missing {want}: {got:?}");
+            assert!(
+                got.contains(&want.to_string()),
+                "rs missing {want}: {got:?}"
+            );
         }
-        assert!(!got.contains(&"std".to_string()), "external crates must not count: {got:?}");
+        assert!(
+            !got.contains(&"std".to_string()),
+            "external crates must not count: {got:?}"
+        );
 
         let ts = "import { x } from './util';\nconst y = require('../lib/helpers');\nimport z from 'react';\n";
         let got = extract_imports(&PathBuf::from("a.ts"), ts);
         assert!(got.contains(&"util".to_string()), "{got:?}");
         assert!(got.contains(&"helpers".to_string()), "{got:?}");
-        assert!(!got.contains(&"react".to_string()), "package imports must not count: {got:?}");
+        assert!(
+            !got.contains(&"react".to_string()),
+            "package imports must not count: {got:?}"
+        );
     }
 }

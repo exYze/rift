@@ -69,7 +69,10 @@ pub struct Rule {
 /// Tools whose specifier is a filesystem path (matched rel + abs with
 /// path-aware globbing); everything else matches flat (bash commands, URLs).
 fn is_path_tool(tool: &str) -> bool {
-    matches!(tool, "edit" | "write" | "read" | "ls" | "grep" | "glob" | "outline")
+    matches!(
+        tool,
+        "edit" | "write" | "read" | "ls" | "grep" | "glob" | "outline"
+    )
 }
 
 /// Does a rule written for `rule_tool` govern an invocation of `tool`?
@@ -135,14 +138,22 @@ impl Rule {
                     // case-insensitively where the filesystem does — a rule
                     // must not be evadable by `SECRETS/key.pem`.
                     .literal_separator(is_path_tool(&tool))
-                    .case_insensitive(is_path_tool(&tool) && cfg!(any(windows, target_os = "macos")))
+                    .case_insensitive(
+                        is_path_tool(&tool) && cfg!(any(windows, target_os = "macos")),
+                    )
                     .build()
                     .ok()?;
                 Some(glob.compile_matcher())
             }
             None => None,
         };
-        Some(Rule { tool, pattern, matcher, raw: raw_trim.to_string(), builtin: false })
+        Some(Rule {
+            tool,
+            pattern,
+            matcher,
+            raw: raw_trim.to_string(),
+            builtin: false,
+        })
     }
 
     /// Does this rule match an invocation of `tool` with `specifier`
@@ -262,7 +273,11 @@ impl RuleSet {
     /// Compile from config. Legacy `bash_allow`/`bash_deny` glob lists fold
     /// in as `Bash(...)` rules; `builtin_deny` is the hard-coded shell deny
     /// list. Unparseable rules are skipped and reported in `warnings`.
-    pub fn compile(perms: &Permissions, builtin_deny: &[&str], warnings: &mut Vec<String>) -> RuleSet {
+    pub fn compile(
+        perms: &Permissions,
+        builtin_deny: &[&str],
+        warnings: &mut Vec<String>,
+    ) -> RuleSet {
         let mut set = RuleSet::default();
         let mut load = |dst: &mut Vec<Rule>, raw: &str, builtin: bool| match Rule::parse(raw) {
             Some(mut r) => {
@@ -309,9 +324,11 @@ impl RuleSet {
     /// Deny > ask > allow. Returns the verdict and the text of the rule that
     /// decided it; None = no rule speaks, fall through to the approval mode.
     pub fn decide(&self, tool: &str, candidates: &[String]) -> Option<(Decision, String)> {
-        for (list, decision) in
-            [(&self.deny, Decision::Deny), (&self.ask, Decision::Ask), (&self.allow, Decision::Allow)]
-        {
+        for (list, decision) in [
+            (&self.deny, Decision::Deny),
+            (&self.ask, Decision::Ask),
+            (&self.allow, Decision::Allow),
+        ] {
             if let Some(rule) = list.iter().find(|r| r.matches(tool, candidates)) {
                 return Some((decision, rule.raw.clone()));
             }
@@ -323,12 +340,18 @@ impl RuleSet {
     /// caller splits the command).
     pub fn bash_deny_match(&self, segment: &str) -> Option<String> {
         let c = [segment.to_string()];
-        self.deny.iter().find(|r| r.matches("bash", &c)).map(|r| r.raw.clone())
+        self.deny
+            .iter()
+            .find(|r| r.matches("bash", &c))
+            .map(|r| r.raw.clone())
     }
 
     pub fn bash_ask_match(&self, segment: &str) -> Option<String> {
         let c = [segment.to_string()];
-        self.ask.iter().find(|r| r.matches("bash", &c)).map(|r| r.raw.clone())
+        self.ask
+            .iter()
+            .find(|r| r.matches("bash", &c))
+            .map(|r| r.raw.clone())
     }
 
     /// Is this one bash segment allow-listed? (The caller requires ALL
@@ -347,12 +370,20 @@ impl RuleSet {
     /// Convenience for file walkers: is reading `path` denied for `tool`?
     /// (Only deny matters on the read side — reads never prompt.)
     pub fn read_denied(&self, tool: &str, path: &Path, cwd: &Path) -> bool {
-        matches!(self.decide(tool, &path_candidates(path, cwd)), Some((Decision::Deny, _)))
+        matches!(
+            self.decide(tool, &path_candidates(path, cwd)),
+            Some((Decision::Deny, _))
+        )
     }
 
     /// User-visible rules per list (built-ins excluded), for /permissions.
     pub fn user_rules(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let show = |list: &[Rule]| list.iter().filter(|r| !r.builtin).map(|r| r.raw.clone()).collect();
+        let show = |list: &[Rule]| {
+            list.iter()
+                .filter(|r| !r.builtin)
+                .map(|r| r.raw.clone())
+                .collect()
+        };
         (show(&self.allow), show(&self.ask), show(&self.deny))
     }
 }
@@ -395,7 +426,11 @@ fn normalize_url(url: &str) -> Option<String> {
     };
     let host = host.to_ascii_lowercase();
     let default_port = matches!((scheme.as_str(), port), ("http", "80") | ("https", "443"));
-    let port_part = if port.is_empty() || default_port { String::new() } else { format!(":{port}") };
+    let port_part = if port.is_empty() || default_port {
+        String::new()
+    } else {
+        format!(":{port}")
+    };
     let path_part = if path.is_empty() { "/" } else { path };
     Some(format!("{scheme}://{userinfo}{host}{port_part}{path_part}"))
 }
@@ -476,7 +511,10 @@ mod tests {
         assert!(set.decide("write", &candidates).is_some());
         let secret = vec!["secrets/key.pem".to_string()];
         for tool in ["read", "ls", "grep", "glob", "outline"] {
-            assert_eq!(set.decide(tool, &secret), Some((Decision::Deny, "Read(secrets/**)".into())));
+            assert_eq!(
+                set.decide(tool, &secret),
+                Some((Decision::Deny, "Read(secrets/**)".into()))
+            );
         }
         // Write rules scope to write only.
         let set = compile(r#"{"deny": ["Write(src/**)"]}"#);
@@ -519,7 +557,11 @@ mod tests {
         let cwd = scratch_cwd("cand");
         let c = path_candidates(&cwd.join("src").join("main.rs"), &cwd);
         assert!(c.contains(&"src/main.rs".to_string()), "candidates: {c:?}");
-        assert!(c.iter().any(|s| s.ends_with("/src/main.rs") && s != "src/main.rs"), "candidates: {c:?}");
+        assert!(
+            c.iter()
+                .any(|s| s.ends_with("/src/main.rs") && s != "src/main.rs"),
+            "candidates: {c:?}"
+        );
         // A file that doesn't exist yet (a new write) still gets its
         // relative candidate, even when the cwd resolves through a symlink.
         let c = path_candidates(&cwd.join("src").join("new.rs"), &cwd);
@@ -533,12 +575,18 @@ mod tests {
         let set = compile(r#"{"deny": ["Read(secrets/**)"]}"#);
         // `..` must resolve before matching — foo/../secrets IS secrets
         // (foo doesn't even exist; the fold is lexical).
-        let c = path_candidates(&cwd.join("foo").join("..").join("secrets").join("key.pem"), &cwd);
+        let c = path_candidates(
+            &cwd.join("foo").join("..").join("secrets").join("key.pem"),
+            &cwd,
+        );
         assert!(set.decide("read", &c).is_some(), "traversal evaded: {c:?}");
         // Windows verbatim prefix must not evade the rule.
         #[cfg(windows)]
         {
-            let verbatim = PathBuf::from(format!(r"\\?\{}", cwd.join("secrets").join("key.pem").display()));
+            let verbatim = PathBuf::from(format!(
+                r"\\?\{}",
+                cwd.join("secrets").join("key.pem").display()
+            ));
             let c = path_candidates(&verbatim, &cwd);
             assert!(set.decide("read", &c).is_some(), "verbatim evaded: {c:?}");
         }
@@ -553,15 +601,20 @@ mod tests {
     #[test]
     fn url_candidates_normalize_scheme_host_and_port() {
         let set = compile(r#"{"deny": ["Fetch(*://*.internal/*)"]}"#);
-        for url in
-            ["https://X.INTERNAL/a", "HTTPS://build.internal:443/a", "http://x.internal:80/", "https://x.internal"]
-        {
+        for url in [
+            "https://X.INTERNAL/a",
+            "HTTPS://build.internal:443/a",
+            "http://x.internal:80/",
+            "https://x.internal",
+        ] {
             let c = url_candidates(url);
             assert!(set.decide("fetch", &c).is_some(), "{url} evaded via {c:?}");
         }
         // Non-default ports survive; IPv6 literals don't lose their colons.
         assert!(url_candidates("http://host:8080/a").contains(&"http://host:8080/a".to_string()));
-        assert!(url_candidates("http://[::1]:11434/x").contains(&"http://[::1]:11434/x".to_string()));
+        assert!(
+            url_candidates("http://[::1]:11434/x").contains(&"http://[::1]:11434/x".to_string())
+        );
     }
 
     #[test]
@@ -573,8 +626,14 @@ mod tests {
             &mut w,
         );
         assert!(set.bash_allow_match("git status"));
-        assert_eq!(set.bash_deny_match("docker push registry"), Some("Bash(docker push *)".into()));
-        assert_eq!(set.bash_deny_match("sudo whoami"), Some("Bash(sudo *)".into()));
+        assert_eq!(
+            set.bash_deny_match("docker push registry"),
+            Some("Bash(docker push *)".into())
+        );
+        assert_eq!(
+            set.bash_deny_match("sudo whoami"),
+            Some("Bash(sudo *)".into())
+        );
         // Built-ins are enforced but not listed.
         let (_, _, deny) = set.user_rules();
         assert_eq!(deny, vec!["Bash(docker push *)".to_string()]);
@@ -591,14 +650,26 @@ mod tests {
     #[test]
     fn suggest_edit_rule_scopes_to_top_dir() {
         let cwd = scratch_cwd("suggest");
-        assert_eq!(suggest_edit_rule(&cwd.join("src").join("main.rs"), &cwd), "Edit(src/**)");
-        assert_eq!(suggest_edit_rule(&cwd.join("Cargo.toml"), &cwd), "Edit(Cargo.toml)");
+        assert_eq!(
+            suggest_edit_rule(&cwd.join("src").join("main.rs"), &cwd),
+            "Edit(src/**)"
+        );
+        assert_eq!(
+            suggest_edit_rule(&cwd.join("Cargo.toml"), &cwd),
+            "Edit(Cargo.toml)"
+        );
         // Outside the cwd the suggestion scopes to the file's own directory —
         // never a drive-wide Edit(C:/**) that would exempt everything.
-        let outside = std::env::temp_dir().join("rift-permtest-outside").join("notes").join("todo.md");
+        let outside = std::env::temp_dir()
+            .join("rift-permtest-outside")
+            .join("notes")
+            .join("todo.md");
         let rule = suggest_edit_rule(&outside, &cwd);
         assert!(rule.ends_with("notes/**)"), "got: {rule}");
-        assert!(!rule.contains(":/**") && rule != "Edit(/**)", "too broad: {rule}");
+        assert!(
+            !rule.contains(":/**") && rule != "Edit(/**)",
+            "too broad: {rule}"
+        );
         let _ = std::fs::remove_dir_all(&cwd);
     }
 

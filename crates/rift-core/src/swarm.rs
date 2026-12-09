@@ -24,11 +24,14 @@ use crate::tools::{ToolCtx, ToolRegistry};
 /// plus the bare model name. Lets a single swarm race candidates across
 /// different providers — local vs cloud in the same run. Built by the
 /// caller (rift-tui owns the provider crates and the config).
-pub type ProviderFactory =
-    Arc<dyn Fn(&str) -> Result<(Arc<dyn Provider>, String)> + Send + Sync>;
+pub type ProviderFactory = Arc<dyn Fn(&str) -> Result<(Arc<dyn Provider>, String)> + Send + Sync>;
 
 async fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).current_dir(dir).output().await?;
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .await?;
     if !out.status.success() {
         bail!(
             "git {} failed: {}",
@@ -51,7 +54,10 @@ impl Swarm {
             bail!("swarm mode needs a git repository (run `git init` and commit first)")
         };
         let root = PathBuf::from(top.trim());
-        if git_in(&root, &["rev-parse", "--verify", "HEAD"]).await.is_err() {
+        if git_in(&root, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .is_err()
+        {
             bail!("repository has no commits yet; make an initial commit first");
         }
         let swarm = Self { root };
@@ -102,7 +108,9 @@ impl Swarm {
     async fn ensure_excluded(&self) -> Result<()> {
         let git_dir = git_in(&self.root, &["rev-parse", "--git-common-dir"]).await?;
         let exclude = self.root.join(git_dir.trim()).join("info/exclude");
-        let current = tokio::fs::read_to_string(&exclude).await.unwrap_or_default();
+        let current = tokio::fs::read_to_string(&exclude)
+            .await
+            .unwrap_or_default();
         // Drop the old blanket `.rift/` exclusion from earlier versions.
         let mut lines: Vec<&str> = current.lines().filter(|l| l.trim() != ".rift/").collect();
         let mut changed = lines.len() != current.lines().count();
@@ -125,7 +133,11 @@ impl Swarm {
         let path = self.root.join(".rift/worktrees").join(name);
         if path.exists() {
             // stale leftovers from a previous run
-            let _ = git_in(&self.root, &["worktree", "remove", "--force", &path.display().to_string()]).await;
+            let _ = git_in(
+                &self.root,
+                &["worktree", "remove", "--force", &path.display().to_string()],
+            )
+            .await;
             let _ = tokio::fs::remove_dir_all(&path).await;
             let _ = git_in(&self.root, &["worktree", "prune"]).await;
         }
@@ -134,7 +146,13 @@ impl Swarm {
         }
         git_in(
             &self.root,
-            &["worktree", "add", "--detach", &path.display().to_string(), "HEAD"],
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &path.display().to_string(),
+                "HEAD",
+            ],
         )
         .await
         .context("creating worktree")?;
@@ -174,18 +192,33 @@ impl Swarm {
 
     /// Apply a saved candidate patch to the user's working tree.
     pub async fn apply_patch(&self, name: &str) -> Result<()> {
-        let path = self.root.join(".rift/patches").join(format!("{name}.patch"));
+        let path = self
+            .root
+            .join(".rift/patches")
+            .join(format!("{name}.patch"));
         if !path.exists() {
             bail!("no patch named '{name}' — expected {}", path.display());
         }
-        git_in(&self.root, &["apply", "--3way", &path.display().to_string()])
-            .await
-            .context("applying patch (working tree may have conflicting local changes)")?;
+        git_in(
+            &self.root,
+            &["apply", "--3way", &path.display().to_string()],
+        )
+        .await
+        .context("applying patch (working tree may have conflicting local changes)")?;
         Ok(())
     }
 
     pub async fn remove_worktree(&self, worktree: &Path) -> Result<()> {
-        let _ = git_in(&self.root, &["worktree", "remove", "--force", &worktree.display().to_string()]).await;
+        let _ = git_in(
+            &self.root,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &worktree.display().to_string(),
+            ],
+        )
+        .await;
         let _ = git_in(&self.root, &["worktree", "prune"]).await;
         Ok(())
     }
@@ -216,9 +249,19 @@ impl Candidate {
     pub fn from_model(model: &str, ordinal: usize) -> Self {
         let safe: String = model
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect();
-        Self { name: format!("{ordinal}-{safe}"), model: model.to_string(), temperature: None }
+        Self {
+            name: format!("{ordinal}-{safe}"),
+            model: model.to_string(),
+            temperature: None,
+        }
     }
 }
 
@@ -290,7 +333,11 @@ pub async fn run_swarm(
             // model, clamp num_ctx to the model's max.
             match client.show(&cfg.model).await {
                 Ok(show) => {
-                    cfg.think = if show.supports("thinking") { None } else { Some(false) };
+                    cfg.think = if show.supports("thinking") {
+                        None
+                    } else {
+                        Some(false)
+                    };
                     if let Some(max) = show.context_length() {
                         cfg.num_ctx = cfg.num_ctx.min(max);
                     }
@@ -355,7 +402,15 @@ pub async fn run_swarm(
                 Err(e) => (None, format!("diff failed: {e:#}")),
             };
 
-            CandidateOutcome { candidate: cand, worktree, patch_path, diff_stat, summary, stats, error }
+            CandidateOutcome {
+                candidate: cand,
+                worktree,
+                patch_path,
+                diff_stat,
+                summary,
+                stats,
+                error,
+            }
         }
     });
 
@@ -400,7 +455,10 @@ fn judge_prompt(task: &str, outcomes: &[CandidateOutcome]) -> String {
          no changes or an error cannot win.\n"
     );
     for o in outcomes {
-        p.push_str(&format!("\n--- candidate {} (model {})\n", o.candidate.name, o.candidate.model));
+        p.push_str(&format!(
+            "\n--- candidate {} (model {})\n",
+            o.candidate.name, o.candidate.model
+        ));
         if let Some(e) = &o.error {
             p.push_str(&format!("error: {e}\n"));
             continue;
@@ -408,13 +466,20 @@ fn judge_prompt(task: &str, outcomes: &[CandidateOutcome]) -> String {
         match &o.patch_path {
             Some(path) => {
                 p.push_str(&format!("diff stat:\n{}\n", o.diff_stat.trim()));
-                let patch = std::fs::read_to_string(path).unwrap_or_else(|e| format!("(patch unreadable: {e})"));
-                p.push_str(&format!("patch:\n{}\n", cap(&patch, JUDGE_PATCH_MAX_CHARS, "patch")));
+                let patch = std::fs::read_to_string(path)
+                    .unwrap_or_else(|e| format!("(patch unreadable: {e})"));
+                p.push_str(&format!(
+                    "patch:\n{}\n",
+                    cap(&patch, JUDGE_PATCH_MAX_CHARS, "patch")
+                ));
             }
             None => p.push_str("(no changes)\n"),
         }
         if !o.summary.is_empty() {
-            p.push_str(&format!("summary: {}\n", cap(&o.summary, JUDGE_SUMMARY_MAX_CHARS, "summary")));
+            p.push_str(&format!(
+                "summary: {}\n",
+                cap(&o.summary, JUDGE_SUMMARY_MAX_CHARS, "summary")
+            ));
         }
     }
     p.push_str(
@@ -429,15 +494,15 @@ fn judge_prompt(task: &str, outcomes: &[CandidateOutcome]) -> String {
 /// decoration; the name must match a real candidate (exact, else unique
 /// substring either way).
 fn parse_winner(text: &str, outcomes: &[CandidateOutcome]) -> Option<String> {
-    let line = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find_map(|l| {
-            let lower = l.to_lowercase();
-            lower.find("winner:").map(|i| l[i + "winner:".len()..].trim().to_string())
-        })?;
-    let pick = line.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.').to_string();
+    let line = text.lines().rev().map(str::trim).find_map(|l| {
+        let lower = l.to_lowercase();
+        lower
+            .find("winner:")
+            .map(|i| l[i + "winner:".len()..].trim().to_string())
+    })?;
+    let pick = line
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.')
+        .to_string();
     if pick.is_empty() || pick.eq_ignore_ascii_case("none") {
         return None;
     }
@@ -447,7 +512,10 @@ fn parse_winner(text: &str, outcomes: &[CandidateOutcome]) -> Option<String> {
     }
     let matches: Vec<&&str> = names
         .iter()
-        .filter(|n| n.to_lowercase().contains(&pick.to_lowercase()) || pick.to_lowercase().contains(&n.to_lowercase()))
+        .filter(|n| {
+            n.to_lowercase().contains(&pick.to_lowercase())
+                || pick.to_lowercase().contains(&n.to_lowercase())
+        })
         .collect();
     match matches.as_slice() {
         [one] => Some(one.to_string()),
@@ -495,7 +563,10 @@ pub async fn judge_swarm(
         }),
     };
     let mut sink = |_delta| {};
-    let outcome = client.chat_stream(&req, &mut sink).await.context("judge call")?;
+    let outcome = client
+        .chat_stream(&req, &mut sink)
+        .await
+        .context("judge call")?;
     let text = outcome.message.content.trim().to_string();
 
     let mut winner = parse_winner(&text, outcomes);
@@ -507,7 +578,11 @@ pub async fn judge_swarm(
             winner = None;
         }
     }
-    Ok(JudgeVerdict { winner, text, confidence: None })
+    Ok(JudgeVerdict {
+        winner,
+        text,
+        confidence: None,
+    })
 }
 
 // ---- System One (Jev) judge ----------------------------------------------
@@ -539,7 +614,10 @@ pub fn is_system_one_judge(judge_model: &str) -> bool {
 /// `jev-1.13.0`, bare `jev` -> the default alias).
 pub fn system_one_model(judge_model: &str) -> String {
     let m = judge_model.trim();
-    let m = m.strip_prefix("typesafe/").or_else(|| m.strip_prefix("TypeSafe/")).unwrap_or(m);
+    let m = m
+        .strip_prefix("typesafe/")
+        .or_else(|| m.strip_prefix("TypeSafe/"))
+        .unwrap_or(m);
     if m.eq_ignore_ascii_case("jev") || m.is_empty() {
         rift_typesafe::DEFAULT_MODEL.to_string()
     } else {
@@ -552,7 +630,10 @@ pub fn system_one_model(judge_model: &str) -> String {
 /// ineligible candidate is never offered as an option, so the model cannot
 /// pick one.
 fn eligible(outcomes: &[CandidateOutcome]) -> Vec<&CandidateOutcome> {
-    outcomes.iter().filter(|o| o.patch_path.is_some() && o.error.is_none()).collect()
+    outcomes
+        .iter()
+        .filter(|o| o.patch_path.is_some() && o.error.is_none())
+        .collect()
 }
 
 /// The race as structured state. Jev takes program state directly, so the
@@ -580,7 +661,8 @@ fn jev_state(task: &str, outcomes: &[CandidateOutcome]) -> serde_json::Value {
             if !o.summary.is_empty() {
                 // Labelled as a claim: the model must weigh the diff, not the
                 // candidate's own account of it.
-                m["self_reported_summary"] = cap(&o.summary, JUDGE_SUMMARY_MAX_CHARS, "summary").into();
+                m["self_reported_summary"] =
+                    cap(&o.summary, JUDGE_SUMMARY_MAX_CHARS, "summary").into();
             }
             m
         })
@@ -598,47 +680,74 @@ fn render_jev_verdict(
     ranked: &[(String, f64)],
     outcomes: &[CandidateOutcome],
 ) -> String {
-    let mut t = format!("judge: {model} (System One — typed decision, no prose)
-");
-    let verdict = if any_correct >= ANY_CORRECT_MIN { "yes" } else { "no" };
-    t.push_str(&format!("any candidate correct? {verdict} (p={any_correct:.2})
-"));
+    let mut t = format!(
+        "judge: {model} (System One — typed decision, no prose)
+"
+    );
+    let verdict = if any_correct >= ANY_CORRECT_MIN {
+        "yes"
+    } else {
+        "no"
+    };
+    t.push_str(&format!(
+        "any candidate correct? {verdict} (p={any_correct:.2})
+"
+    ));
     match winner {
         Some(w) => {
             let c = confidence.unwrap_or(0.0);
-            t.push_str(&format!("winner: {w} (confidence {c:.2})
-"));
+            t.push_str(&format!(
+                "winner: {w} (confidence {c:.2})
+"
+            ));
             if c < LOW_CONFIDENCE {
-                t.push_str("  low confidence — read the diff before merging
-");
+                t.push_str(
+                    "  low confidence — read the diff before merging
+",
+                );
             }
         }
         None if any_correct < ANY_CORRECT_MIN => {
-            t.push_str("winner: none — no candidate is likely to have solved the task
-");
+            t.push_str(
+                "winner: none — no candidate is likely to have solved the task
+",
+            );
         }
-        None => t.push_str("winner: none
-"),
+        None => t.push_str(
+            "winner: none
+",
+        ),
     }
     if !ranked.is_empty() {
-        t.push_str("scores:
-");
+        t.push_str(
+            "scores:
+",
+        );
         for (name, p) in ranked {
-            t.push_str(&format!("  {name}: {p:.2}
-"));
+            t.push_str(&format!(
+                "  {name}: {p:.2}
+"
+            ));
         }
     }
     let skipped: Vec<String> = outcomes
         .iter()
         .filter(|o| o.patch_path.is_none() || o.error.is_some())
         .map(|o| {
-            let why = if o.error.is_some() { "errored" } else { "no changes" };
+            let why = if o.error.is_some() {
+                "errored"
+            } else {
+                "no changes"
+            };
             format!("{} ({why})", o.candidate.name)
         })
         .collect();
     if !skipped.is_empty() {
-        t.push_str(&format!("not eligible: {}
-", skipped.join(", ")));
+        t.push_str(&format!(
+            "not eligible: {}
+",
+            skipped.join(", ")
+        ));
     }
     t
 }
@@ -661,7 +770,8 @@ pub async fn judge_swarm_system_one(
         return Ok(JudgeVerdict {
             winner: None,
             text: "judge: no candidate produced changes — nothing to judge
-".into(),
+"
+            .into(),
             confidence: None,
         });
     }
@@ -696,7 +806,10 @@ pub async fn judge_swarm_system_one(
     ];
 
     let state = jev_state(task, outcomes);
-    let ev = client.evaluate(&state, &questions).await.context("system one judge call")?;
+    let ev = client
+        .evaluate(&state, &questions)
+        .await
+        .context("system one judge call")?;
 
     let winner_answer = ev.require(Q_WINNER)?;
     let any_correct = ev
@@ -713,15 +826,30 @@ pub async fn judge_swarm_system_one(
     // Gate on correctness, then re-verify eligibility. The option list made
     // an ineligible pick impossible, but a future API change must not turn
     // that into a silently wrong merge recommendation.
-    let mut winner = if any_correct >= ANY_CORRECT_MIN { picked } else { None };
+    let mut winner = if any_correct >= ANY_CORRECT_MIN {
+        picked
+    } else {
+        None
+    };
     if let Some(w) = &winner {
         if !runners.iter().any(|o| &o.candidate.name == w) {
             winner = None;
         }
     }
 
-    let text = render_jev_verdict(&ev.model, &winner, confidence, any_correct, &ranked, outcomes);
-    Ok(JudgeVerdict { winner, text, confidence })
+    let text = render_jev_verdict(
+        &ev.model,
+        &winner,
+        confidence,
+        any_correct,
+        &ranked,
+        outcomes,
+    );
+    Ok(JudgeVerdict {
+        winner,
+        text,
+        confidence,
+    })
 }
 
 /// Judge a race with whichever referee `judge_model` names: a System One
@@ -758,7 +886,11 @@ mod tests {
 
     fn outcome(name: &str, with_patch: bool) -> CandidateOutcome {
         CandidateOutcome {
-            candidate: Candidate { name: name.into(), model: "m".into(), temperature: None },
+            candidate: Candidate {
+                name: name.into(),
+                model: "m".into(),
+                temperature: None,
+            },
             worktree: PathBuf::new(),
             patch_path: with_patch.then(|| PathBuf::from("/x.patch")),
             diff_stat: String::new(),
@@ -787,15 +919,35 @@ mod tests {
 
     #[test]
     fn system_one_judge_specs_are_recognized_and_normalized() {
-        for spec in ["jev", "JEV", "jev-1.13.0", "typesafe/jev-latest", " typesafe/jev "] {
-            assert!(is_system_one_judge(spec), "{spec:?} should route to a System One judge");
+        for spec in [
+            "jev",
+            "JEV",
+            "jev-1.13.0",
+            "typesafe/jev-latest",
+            " typesafe/jev ",
+        ] {
+            assert!(
+                is_system_one_judge(spec),
+                "{spec:?} should route to a System One judge"
+            );
         }
         // Chat judges must keep going to the chat path.
-        for spec in ["gemma4:26b", "anthropic/claude-opus-5", "openrouter/qwen3", "jevons"] {
-            assert!(!is_system_one_judge(spec), "{spec:?} must not route to System One");
+        for spec in [
+            "gemma4:26b",
+            "anthropic/claude-opus-5",
+            "openrouter/qwen3",
+            "jevons",
+        ] {
+            assert!(
+                !is_system_one_judge(spec),
+                "{spec:?} must not route to System One"
+            );
         }
         assert_eq!(system_one_model("jev"), rift_typesafe::DEFAULT_MODEL);
-        assert_eq!(system_one_model("typesafe/jev"), rift_typesafe::DEFAULT_MODEL);
+        assert_eq!(
+            system_one_model("typesafe/jev"),
+            rift_typesafe::DEFAULT_MODEL
+        );
         assert_eq!(system_one_model("typesafe/jev-1.13.0"), "jev-1.13.0");
         assert_eq!(system_one_model("jev-1.13.0"), "jev-1.13.0");
     }
@@ -808,7 +960,10 @@ mod tests {
         let mut errored = outcome("c", true);
         errored.error = Some("boom".into());
         let outs = vec![outcome("a", true), outcome("b", false), errored];
-        let names: Vec<&str> = eligible(&outs).iter().map(|o| o.candidate.name.as_str()).collect();
+        let names: Vec<&str> = eligible(&outs)
+            .iter()
+            .map(|o| o.candidate.name.as_str())
+            .collect();
         assert_eq!(names, ["a"]);
     }
 
@@ -822,10 +977,16 @@ mod tests {
         assert_eq!(st["candidates"][0]["name"], "a");
         assert_eq!(st["candidates"][0]["status"], "changed");
         // A self-summary must travel labelled as a claim, not as evidence.
-        assert_eq!(st["candidates"][0]["self_reported_summary"], "fixed the parser");
+        assert_eq!(
+            st["candidates"][0]["self_reported_summary"],
+            "fixed the parser"
+        );
         assert_eq!(st["candidates"][1]["status"], "no changes");
         // An unreadable patch degrades to a note instead of panicking.
-        assert!(st["candidates"][0]["patch"].as_str().unwrap().contains("unreadable"));
+        assert!(st["candidates"][0]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("unreadable"));
     }
 
     #[test]
@@ -890,7 +1051,9 @@ mod tests {
         let factory: ProviderFactory =
             std::sync::Arc::new(|_: &str| bail!("the chat judge must not be used here"));
         let outs = vec![outcome("a", true)];
-        let e = judge_race(None, &factory, "jev", 8192, "t", &outs).await.unwrap_err();
+        let e = judge_race(None, &factory, "jev", 8192, "t", &outs)
+            .await
+            .unwrap_err();
         let msg = format!("{e:#}");
         assert!(msg.contains("TYPESAFE_API_KEY"), "{msg}");
         assert!(msg.contains("no API key is configured"), "{msg}");
@@ -899,10 +1062,11 @@ mod tests {
     // A chat judge spec must still reach the chat path, key or no key.
     #[tokio::test]
     async fn chat_judge_spec_still_routes_to_the_chat_judge() {
-        let factory: ProviderFactory =
-            std::sync::Arc::new(|_: &str| bail!("chat judge reached"));
+        let factory: ProviderFactory = std::sync::Arc::new(|_: &str| bail!("chat judge reached"));
         let outs = vec![outcome("a", true)];
-        let e = judge_race(None, &factory, "gemma4:26b", 8192, "t", &outs).await.unwrap_err();
+        let e = judge_race(None, &factory, "gemma4:26b", 8192, "t", &outs)
+            .await
+            .unwrap_err();
         assert!(format!("{e:#}").contains("chat judge reached"));
     }
 

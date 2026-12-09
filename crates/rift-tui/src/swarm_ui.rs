@@ -10,10 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use rift_core::{
-    run_swarm, AgentConfig, AgentEvent, Candidate, CandidateOutcome, JudgeVerdict,
-    ProviderFactory, Swarm, TurnStats,
-};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
     MouseEventKind,
@@ -24,6 +20,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
+use rift_core::{
+    run_swarm, AgentConfig, AgentEvent, Candidate, CandidateOutcome, JudgeVerdict, ProviderFactory,
+    Swarm, TurnStats,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -64,7 +64,9 @@ struct SwarmApp {
 
 impl SwarmApp {
     fn handle_event(&mut self, idx: usize, ev: AgentEvent) {
-        let Some(c) = self.cands.get_mut(idx) else { return };
+        let Some(c) = self.cands.get_mut(idx) else {
+            return;
+        };
         match ev {
             AgentEvent::Iteration(i) => c.log.push_line(Kind::Info, format!("· step {i}")),
             AgentEvent::Thinking(t) => c.log.append_stream(Kind::Thinking, &t),
@@ -74,7 +76,8 @@ impl SwarmApp {
                 c.log.push_line(Kind::Tool, format!("→ {name} {args}"));
             }
             AgentEvent::EditDiff { path, diff } => {
-                c.log.push_line(Kind::Tool, format!("✎ {path} ({} diff lines)", diff.len()));
+                c.log
+                    .push_line(Kind::Tool, format!("✎ {path} ({} diff lines)", diff.len()));
             }
             AgentEvent::ToolResult { name, ok, preview } => {
                 let preview: String = preview.chars().take(120).collect();
@@ -85,32 +88,42 @@ impl SwarmApp {
             }
             AgentEvent::Info(i) => c.log.push_line(Kind::Info, format!("· {i}")),
             AgentEvent::SubAgentStarted { tag, model, label } => {
-                c.log.push_line(Kind::Info, format!("· ⧉ {tag} started ({model}): {label}"));
+                c.log
+                    .push_line(Kind::Info, format!("· ⧉ {tag} started ({model}): {label}"));
             }
             AgentEvent::SubAgentActivity { tag, text, .. } => {
                 c.log.push_line(Kind::Info, format!("· [{tag}] {text}"));
             }
             AgentEvent::SubAgentFinished { tag, steps } => {
-                c.log.push_line(Kind::Info, format!("· [{tag}] finished — {steps} step(s)"));
+                c.log
+                    .push_line(Kind::Info, format!("· [{tag}] finished — {steps} step(s)"));
             }
             AgentEvent::Plan(items) => {
                 let done = items.iter().filter(|p| p.done).count();
-                c.log.push_line(Kind::Info, format!("· plan updated ({done}/{} done)", items.len()));
+                c.log.push_line(
+                    Kind::Info,
+                    format!("· plan updated ({done}/{} done)", items.len()),
+                );
             }
             AgentEvent::Warning(w) => c.log.push_line(Kind::Warn, format!("! {w}")),
             AgentEvent::TaskStarted { id, label } => {
-                c.log.push_line(Kind::Info, format!("· bg #{id} started: {label}"));
+                c.log
+                    .push_line(Kind::Info, format!("· bg #{id} started: {label}"));
             }
             AgentEvent::TaskFinished { id, label, ok, .. } => {
                 c.log.push_line(
                     Kind::Info,
-                    format!("· bg #{id} {}: {label}", if ok { "finished" } else { "failed" }),
+                    format!(
+                        "· bg #{id} {}: {label}",
+                        if ok { "finished" } else { "failed" }
+                    ),
                 );
             }
             AgentEvent::Done(stats) => {
                 c.status = Status::Done;
                 c.stats = Some(stats);
-                c.log.push_line(Kind::Info, "· finished — capturing diff…".into());
+                c.log
+                    .push_line(Kind::Info, "· finished — capturing diff…".into());
             }
             // Candidates run one turn from empty history; a fill gauge says
             // nothing useful in the race view, and nobody queues input.
@@ -120,8 +133,14 @@ impl SwarmApp {
 
     fn load_outcomes(&mut self, outcomes: &[CandidateOutcome]) {
         for (i, o) in outcomes.iter().enumerate() {
-            let Some(c) = self.cands.get_mut(i) else { continue };
-            c.status = if o.error.is_some() { Status::Failed } else { Status::Done };
+            let Some(c) = self.cands.get_mut(i) else {
+                continue;
+            };
+            c.status = if o.error.is_some() {
+                Status::Failed
+            } else {
+                Status::Done
+            };
             c.has_patch = o.patch_path.is_some();
             if let Some(err) = &o.error {
                 c.log.push_block(Kind::Warn, format!("! {err}"));
@@ -165,7 +184,8 @@ impl SwarmApp {
             self.selected = target;
         }
         if let Some(c) = self.cands.get_mut(target) {
-            c.log.push_block(Kind::Info, format!("── judge verdict ──\n{}", v.text));
+            c.log
+                .push_block(Kind::Info, format!("── judge verdict ──\n{}", v.text));
         }
         self.message = match &v.winner {
             Some(w) => format!("judge recommends {w} — m merges it"),
@@ -183,7 +203,10 @@ fn draw(frame: &mut Frame, app: &mut SwarmApp, task: &str) {
     .areas(frame.area());
 
     // Tab bar.
-    let mut spans: Vec<Span> = vec![Span::styled(" WarpDrive ", Style::default().fg(Color::Black).bg(Color::Magenta))];
+    let mut spans: Vec<Span> = vec![Span::styled(
+        " WarpDrive ",
+        Style::default().fg(Color::Black).bg(Color::Magenta),
+    )];
     for (i, c) in app.cands.iter().enumerate() {
         let icon = match (c.status, c.merged) {
             (_, true) => "⇣",
@@ -193,7 +216,10 @@ fn draw(frame: &mut Frame, app: &mut SwarmApp, task: &str) {
         };
         let label = format!("  {} {} {}  ", i + 1, c.name, icon);
         let style = if i == app.selected {
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::DarkGray)
         };
@@ -203,14 +229,19 @@ fn draw(frame: &mut Frame, app: &mut SwarmApp, task: &str) {
 
     // Main: activity log | diff.
     let [log_area, diff_area] =
-        Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(main_area);
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .areas(main_area);
     let focused = Style::default().fg(Color::Cyan);
     let unfocused = Style::default().fg(Color::DarkGray);
     let c = &mut app.cands[app.selected];
 
     let log_block = Block::bordered()
         .title(format!(" activity — {} ", c.model))
-        .border_style(if app.focus == Focus::Log { focused } else { unfocused });
+        .border_style(if app.focus == Focus::Log {
+            focused
+        } else {
+            unfocused
+        });
     let inner = log_block.inner(log_area);
     c.log.area = inner;
     c.log.rebuild(inner.width, &crate::theme::DARK);
@@ -226,16 +257,25 @@ fn draw(frame: &mut Frame, app: &mut SwarmApp, task: &str) {
     } else {
         " diff "
     };
-    let diff_block = Block::bordered()
-        .title(diff_title)
-        .border_style(if app.focus == Focus::Diff { focused } else { unfocused });
+    let diff_block =
+        Block::bordered()
+            .title(diff_title)
+            .border_style(if app.focus == Focus::Diff {
+                focused
+            } else {
+                unfocused
+            });
     let inner = diff_block.inner(diff_area);
     c.diff.area = inner;
     c.diff.rebuild(inner.width, &crate::theme::DARK);
     c.diff.view_height = inner.height as usize;
     let lines = if c.diff.is_empty() {
         vec![Line::from(Span::styled(
-            if c.status == Status::Running { "…running…" } else { "(no diff)" },
+            if c.status == Status::Running {
+                "…running…"
+            } else {
+                "(no diff)"
+            },
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
@@ -247,7 +287,10 @@ fn draw(frame: &mut Frame, app: &mut SwarmApp, task: &str) {
     // Status line.
     let task_short: String = task.chars().take(60).collect();
     let status = Line::from(vec![
-        Span::styled(format!(" {task_short} "), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!(" {task_short} "),
+            Style::default().fg(Color::DarkGray),
+        ),
         Span::styled(
             " ←/→ candidate · Tab focus · ↑/↓ scroll · m merge · Esc cancel · q quit ",
             Style::default().fg(Color::DarkGray),
@@ -273,7 +316,10 @@ pub async fn run_swarm_tui(
     task: String,
     judge: JudgeSetup,
 ) -> Result<()> {
-    let JudgeSetup { model: judge, typesafe } = judge;
+    let JudgeSetup {
+        model: judge,
+        typesafe,
+    } = judge;
     let swarm = Arc::new(swarm);
     let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
     let cancel = CancellationToken::new();
@@ -305,7 +351,9 @@ pub async fn run_swarm_tui(
         let swarm = swarm.clone();
         let cancel = cancel.clone();
         let task = task.clone();
-        tokio::spawn(async move { run_swarm(&factory, &cfg, &swarm, candidates, &task, tx, &cancel).await })
+        tokio::spawn(async move {
+            run_swarm(&factory, &cfg, &swarm, candidates, &task, tx, &cancel).await
+        })
     };
     let mut race_handle = Some(race);
     let mut judge_handle: Option<tokio::task::JoinHandle<Result<JudgeVerdict>>> = None;
@@ -329,46 +377,40 @@ pub async fn run_swarm_tui(
         }
         // Race finished? Load outcomes exactly once; hand them to the judge
         // if one was requested (the TUI stays interactive while it thinks).
-        if let Some(handle) = &race_handle {
-            if handle.is_finished() {
-                let handle = race_handle.take().unwrap();
-                match handle.await {
-                    Ok(outcomes) => {
-                        app.load_outcomes(&outcomes);
-                        if let Some(judge_model) = judge.clone() {
-                            app.message = format!("judge ({judge_model}) is scoring the candidates…");
-                            let factory = factory.clone();
-                            let task = task.clone();
-                            let typesafe = typesafe.clone();
-                            judge_handle = Some(tokio::spawn(async move {
-                                rift_core::judge_race(
-                                    typesafe.as_deref(),
-                                    &factory,
-                                    &judge_model,
-                                    num_ctx,
-                                    &task,
-                                    &outcomes,
-                                )
-                                .await
-                            }));
-                        }
+        if let Some(handle) = race_handle.take_if(|h| h.is_finished()) {
+            match handle.await {
+                Ok(outcomes) => {
+                    app.load_outcomes(&outcomes);
+                    if let Some(judge_model) = judge.clone() {
+                        app.message = format!("judge ({judge_model}) is scoring the candidates…");
+                        let factory = factory.clone();
+                        let task = task.clone();
+                        let typesafe = typesafe.clone();
+                        judge_handle = Some(tokio::spawn(async move {
+                            rift_core::judge_race(
+                                typesafe.as_deref(),
+                                &factory,
+                                &judge_model,
+                                num_ctx,
+                                &task,
+                                &outcomes,
+                            )
+                            .await
+                        }));
                     }
-                    Err(e) => app.message = format!("race task failed: {e}"),
                 }
-                needs_redraw = true;
+                Err(e) => app.message = format!("race task failed: {e}"),
             }
+            needs_redraw = true;
         }
         // Judge finished? Surface the verdict once.
-        if let Some(handle) = &judge_handle {
-            if handle.is_finished() {
-                let handle = judge_handle.take().unwrap();
-                match handle.await {
-                    Ok(Ok(v)) => app.load_verdict(&v),
-                    Ok(Err(e)) => app.message = format!("judge failed: {e:#}"),
-                    Err(e) => app.message = format!("judge task failed: {e}"),
-                }
-                needs_redraw = true;
+        if let Some(handle) = judge_handle.take_if(|h| h.is_finished()) {
+            match handle.await {
+                Ok(Ok(v)) => app.load_verdict(&v),
+                Ok(Err(e)) => app.message = format!("judge failed: {e:#}"),
+                Err(e) => app.message = format!("judge task failed: {e}"),
             }
+            needs_redraw = true;
         }
 
         // While the race runs, keep the timed cadence (streaming logs +
@@ -388,59 +430,73 @@ pub async fn run_swarm_tui(
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 needs_redraw = true;
                 match key.code {
-                KeyCode::Char('q') => app.quit = true,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    cancel.cancel();
-                    app.quit = true;
-                }
-                KeyCode::Esc => {
-                    if !app.race_done {
+                    KeyCode::Char('q') => app.quit = true,
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         cancel.cancel();
-                        app.message = "cancelling all candidates…".into();
+                        app.quit = true;
                     }
-                }
-                KeyCode::Left => app.selected = app.selected.saturating_sub(1),
-                KeyCode::Right => app.selected = (app.selected + 1).min(app.cands.len() - 1),
-                KeyCode::Char(d @ '1'..='9') => {
-                    let i = (d as usize - '1' as usize).min(app.cands.len() - 1);
-                    app.selected = i;
-                }
-                KeyCode::Tab => {
-                    app.focus = if app.focus == Focus::Log { Focus::Diff } else { Focus::Log };
-                }
-                KeyCode::Char('m') => {
-                    let c = &mut app.cands[app.selected];
-                    if !app.race_done {
-                        app.message = "wait for the race to finish".into();
-                    } else if c.merged {
-                        app.message = format!("{} already merged", c.name);
-                    } else if !c.has_patch {
-                        app.message = format!("{} has no changes to merge", c.name);
-                    } else {
-                        match swarm.apply_patch(&c.name).await {
-                            Ok(()) => {
-                                c.merged = true;
-                                app.message = format!("merged {} into your working tree ⇣", c.name);
-                            }
-                            Err(e) => app.message = format!("merge failed: {e:#}"),
+                    KeyCode::Esc => {
+                        if !app.race_done {
+                            cancel.cancel();
+                            app.message = "cancelling all candidates…".into();
                         }
                     }
-                }
-                KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
-                    let c = &mut app.cands[app.selected];
-                    let pane = if app.focus == Focus::Log { &mut c.log } else { &mut c.diff };
-                    let page = pane.view_height.saturating_sub(1).max(1);
-                    match key.code {
-                        KeyCode::PageUp => pane.scroll_up(page),
-                        KeyCode::PageDown => pane.scroll_down(page),
-                        KeyCode::Up => pane.scroll_up(1),
-                        KeyCode::Down => pane.scroll_down(1),
-                        KeyCode::Home => pane.scroll_from_bottom = pane.max_scroll(),
-                        KeyCode::End => pane.scroll_from_bottom = 0,
-                        _ => {}
+                    KeyCode::Left => app.selected = app.selected.saturating_sub(1),
+                    KeyCode::Right => app.selected = (app.selected + 1).min(app.cands.len() - 1),
+                    KeyCode::Char(d @ '1'..='9') => {
+                        let i = (d as usize - '1' as usize).min(app.cands.len() - 1);
+                        app.selected = i;
                     }
-                }
-                _ => {}
+                    KeyCode::Tab => {
+                        app.focus = if app.focus == Focus::Log {
+                            Focus::Diff
+                        } else {
+                            Focus::Log
+                        };
+                    }
+                    KeyCode::Char('m') => {
+                        let c = &mut app.cands[app.selected];
+                        if !app.race_done {
+                            app.message = "wait for the race to finish".into();
+                        } else if c.merged {
+                            app.message = format!("{} already merged", c.name);
+                        } else if !c.has_patch {
+                            app.message = format!("{} has no changes to merge", c.name);
+                        } else {
+                            match swarm.apply_patch(&c.name).await {
+                                Ok(()) => {
+                                    c.merged = true;
+                                    app.message =
+                                        format!("merged {} into your working tree ⇣", c.name);
+                                }
+                                Err(e) => app.message = format!("merge failed: {e:#}"),
+                            }
+                        }
+                    }
+                    KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End => {
+                        let c = &mut app.cands[app.selected];
+                        let pane = if app.focus == Focus::Log {
+                            &mut c.log
+                        } else {
+                            &mut c.diff
+                        };
+                        let page = pane.view_height.saturating_sub(1).max(1);
+                        match key.code {
+                            KeyCode::PageUp => pane.scroll_up(page),
+                            KeyCode::PageDown => pane.scroll_down(page),
+                            KeyCode::Up => pane.scroll_up(1),
+                            KeyCode::Down => pane.scroll_down(1),
+                            KeyCode::Home => pane.scroll_from_bottom = pane.max_scroll(),
+                            KeyCode::End => pane.scroll_from_bottom = 0,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
             }
             Event::Mouse(mouse) => {

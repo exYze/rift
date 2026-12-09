@@ -13,7 +13,9 @@ use rift_typesafe::{Question, TypeSafeClient, DEFAULT_BASE_URL};
 use serde_json::json;
 
 fn live_client() -> Option<TypeSafeClient> {
-    let key = std::env::var("TYPESAFE_API_KEY").ok().filter(|k| !k.trim().is_empty())?;
+    let key = std::env::var("TYPESAFE_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty())?;
     let model =
         std::env::var("RIFT_LIVE_TYPESAFE_MODEL").unwrap_or_else(|_| "jev-latest".to_string());
     let base = std::env::var("RIFT_LIVE_TYPESAFE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into());
@@ -37,7 +39,10 @@ async fn live_model_listing() {
     let client = client_or_skip!();
     let models = client.models().await.expect("GET /v1/models");
     assert!(!models.is_empty(), "account lists no models");
-    eprintln!("models: {:?}", models.iter().map(|m| &m.name).collect::<Vec<_>>());
+    eprintln!(
+        "models: {:?}",
+        models.iter().map(|m| &m.name).collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]
@@ -48,15 +53,27 @@ async fn live_all_three_primitives_in_one_call() {
         "plan": "enterprise"
     });
     let questions = vec![
-        ("urgent".to_string(), Question::noul("Does this convey urgency?")),
+        (
+            "urgent".to_string(),
+            Question::noul("Does this convey urgency?"),
+        ),
         (
             "team".to_string(),
             Question::choice(
                 "Which team should handle this?",
                 vec![
-                    ("billing".to_string(), Some("Payments, invoicing, refunds".into())),
-                    ("technical".to_string(), Some("Bugs, outages, integrations".into())),
-                    ("sales".to_string(), Some("Pricing, upgrades, new accounts".into())),
+                    (
+                        "billing".to_string(),
+                        Some("Payments, invoicing, refunds".into()),
+                    ),
+                    (
+                        "technical".to_string(),
+                        Some("Bugs, outages, integrations".into()),
+                    ),
+                    (
+                        "sales".to_string(),
+                        Some("Pricing, upgrades, new accounts".into()),
+                    ),
                 ],
             ),
         ),
@@ -89,13 +106,22 @@ async fn live_all_three_primitives_in_one_call() {
         "choice returned an option that was never offered: {picked}"
     );
     let conf = team.confidence().expect("choice reports confidence");
-    assert!((0.0..=1.0).contains(&conf), "confidence out of range: {conf}");
+    assert!(
+        (0.0..=1.0).contains(&conf),
+        "confidence out of range: {conf}"
+    );
     let total: f64 = team.ranked().iter().map(|(_, p)| p).sum();
-    assert!((total - 1.0).abs() < 0.05, "probabilities should sum to ~1, got {total}");
+    assert!(
+        (total - 1.0).abs() < 0.05,
+        "probabilities should sum to ~1, got {total}"
+    );
 
     let frustration = ev.require("frustration").expect("score answer");
     let s = frustration.as_score().expect("score primitive");
-    assert!((0.0..=2.0).contains(&s), "score outside the level range: {s}");
+    assert!(
+        (0.0..=2.0).contains(&s),
+        "score outside the level range: {s}"
+    );
     assert!(frustration.confidence().is_some());
 
     assert!(ev.usage.input_tokens > 0, "input tokens should be reported");
@@ -130,7 +156,12 @@ async fn live_judge_shaped_call() {
         ),
     ];
     let ev = client.evaluate(&state, &questions).await.expect("evaluate");
-    let winner = ev.require("winner").unwrap().as_choice().unwrap().to_string();
+    let winner = ev
+        .require("winner")
+        .unwrap()
+        .as_choice()
+        .unwrap()
+        .to_string();
     assert!(["a", "b"].contains(&winner.as_str()));
     eprintln!(
         "winner={winner} confidence={:?} any_correct={:?}",
@@ -148,7 +179,11 @@ async fn live_bad_key_is_an_auth_error() {
         eprintln!("skipped: set TYPESAFE_API_KEY to run the live TypeSafe checks");
         return;
     }
-    let bad = TypeSafeClient::new(DEFAULT_BASE_URL, "sk-definitely-not-a-real-key", "jev-latest");
+    let bad = TypeSafeClient::new(
+        DEFAULT_BASE_URL,
+        "sk-definitely-not-a-real-key",
+        "jev-latest",
+    );
     let e = bad
         .ask(&json!("hello"), "q", Question::noul("Is this a test?"))
         .await

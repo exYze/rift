@@ -32,7 +32,11 @@ pub struct PickerItem {
 pub enum UiEffect {
     /// Open an interactive list; Enter runs `template` with `{}` replaced by
     /// the chosen item's value (e.g. "/model {}").
-    Picker { title: String, items: Vec<PickerItem>, template: String },
+    Picker {
+        title: String,
+        items: Vec<PickerItem>,
+        template: String,
+    },
     /// Styled block appended to the transcript pane.
     Out(Kind, String),
     /// Styled block appended to the activity-log pane.
@@ -65,7 +69,11 @@ pub enum UiEffect {
     TurnDiff(String),
     /// A /btw side question finished (UI-side task): render the answer and,
     /// on success, remember the exchange for follow-up side questions.
-    Btw { question: String, reply: String, ok: bool },
+    Btw {
+        question: String,
+        reply: String,
+        ok: bool,
+    },
     /// /paste grabbed a clipboard image (data URL, size KB): stage it for
     /// the next prompt.
     Pasted(String, u64),
@@ -147,7 +155,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
 fn help_text() -> String {
     let mut out = String::from("commands:\n");
     for (name, args, desc) in COMMANDS {
-        let left = if args.is_empty() { (*name).to_string() } else { format!("{name} {args}") };
+        let left = if args.is_empty() {
+            (*name).to_string()
+        } else {
+            format!("{name} {args}")
+        };
         out.push_str(&format!("  {left:<30}{desc}\n"));
     }
     out.push_str(
@@ -224,7 +236,9 @@ pub async fn run_command(
         "/goal" | "/loop" | "/btw" | "/bg" | "/theme" | "/deep-research" => {
             Err(anyhow!("{cmd} runs from the chat input directly"))
         }
-        other => Err(anyhow!("unknown command '{other}' — /help lists available commands")),
+        other => Err(anyhow!(
+            "unknown command '{other}' — /help lists available commands"
+        )),
     };
     let status = match result {
         Ok(s) => s,
@@ -245,7 +259,10 @@ fn cmd_tasks(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result
             .parse()
             .map_err(|_| anyhow!("usage: /tasks kill <id> (bare /tasks lists ids)"))?;
         let view = agent.ctx().bg().kill(id)?;
-        let _ = fx.send(UiEffect::Out(Kind::Info, format!("⚙ killed task #{id} ({})", view.label)));
+        let _ = fx.send(UiEffect::Out(
+            Kind::Info,
+            format!("⚙ killed task #{id} ({})", view.label),
+        ));
         return Ok(format!("task #{id} killed"));
     }
     if let Some(rest) = arg.strip_prefix("send") {
@@ -253,15 +270,26 @@ fn cmd_tasks(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result
             .trim()
             .split_once(char::is_whitespace)
             .ok_or_else(|| anyhow!("usage: /tasks send <id> <text>"))?;
-        let id: u64 = id.parse().map_err(|_| anyhow!("usage: /tasks send <id> <text>"))?;
+        let id: u64 = id
+            .parse()
+            .map_err(|_| anyhow!("usage: /tasks send <id> <text>"))?;
         agent.ctx().bg().send_input(id, line.trim())?;
-        let _ = fx.send(UiEffect::Out(Kind::Info, format!("⚙ sent to task #{id} stdin: {}", line.trim())));
+        let _ = fx.send(UiEffect::Out(
+            Kind::Info,
+            format!("⚙ sent to task #{id} stdin: {}", line.trim()),
+        ));
         return Ok(format!("input sent to task #{id}"));
     }
     if let Some(rest) = arg.strip_prefix("eof") {
-        let id: u64 = rest.trim().parse().map_err(|_| anyhow!("usage: /tasks eof <id>"))?;
+        let id: u64 = rest
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("usage: /tasks eof <id>"))?;
         agent.ctx().bg().close_input(id)?;
-        let _ = fx.send(UiEffect::Out(Kind::Info, format!("⚙ closed task #{id}'s stdin (EOF)")));
+        let _ = fx.send(UiEffect::Out(
+            Kind::Info,
+            format!("⚙ closed task #{id}'s stdin (EOF)"),
+        ));
         return Ok(format!("stdin closed for task #{id}"));
     }
     if !arg.is_empty() {
@@ -280,7 +308,10 @@ fn cmd_tasks(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result
         ));
         return Ok("no background tasks".into());
     }
-    let running = tasks.iter().filter(|t| t.status == rift_core::TaskStatus::Running).count();
+    let running = tasks
+        .iter()
+        .filter(|t| t.status == rift_core::TaskStatus::Running)
+        .count();
     let mut out = String::from("background tasks:\n");
     for t in &tasks {
         out.push_str(&format!(
@@ -364,7 +395,10 @@ async fn cmd_model(
         // reality); verify each role against its own provider's live list.
         let current_names: Vec<String> = models.iter().map(|m| m.name.clone()).collect();
         let mut served_by: std::collections::HashMap<String, Option<Vec<String>>> =
-            std::collections::HashMap::from([(agent.client().base_url().to_string(), Some(current_names))]);
+            std::collections::HashMap::from([(
+                agent.client().base_url().to_string(),
+                Some(current_names),
+            )]);
         let mut items: Vec<PickerItem> = vec![];
         let mut hidden_roles = 0usize;
         if let Some(h) = agent.ctx().subagent_handle() {
@@ -405,7 +439,11 @@ async fn cmd_model(
                 Some(p) => format!("{p}/{}", m.name),
                 None => m.name.clone(),
             };
-            PickerItem { value, label: m.name, detail }
+            PickerItem {
+                value,
+                label: m.name,
+                detail,
+            }
         }));
         let _ = fx.send(UiEffect::Picker {
             title: format!("select model — {}", agent.client().base_url()),
@@ -446,7 +484,10 @@ async fn cmd_model(
     // The UI carries the ADDRESSABLE name (provider prefix intact) — it's
     // what /restart relaunches with and what the status line shows.
     let _ = fx.send(UiEffect::Model(arg.to_string()));
-    let _ = fx.send(UiEffect::Out(Kind::Info, format!("switched to {arg}{note}")));
+    let _ = fx.send(UiEffect::Out(
+        Kind::Info,
+        format!("switched to {arg}{note}"),
+    ));
     // Save the addressable name: config `model` feeds the same resolver as
     // `--model`, so `provider/model` round-trips.
     persist_default(cx, "model", serde_json::Value::String(arg.to_string()), fx);
@@ -463,11 +504,19 @@ fn cmd_clear(agent: &mut Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiEffect>) 
 
 fn cmd_temp(arg: &str, agent: &mut Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
     if arg.is_empty() {
-        let cur = agent.cfg.temperature.map_or("model default".into(), |t| t.to_string());
-        let _ = fx.send(UiEffect::Out(Kind::Info, format!("temperature: {cur}  (set with /temp <0.0-2.0>)")));
+        let cur = agent
+            .cfg
+            .temperature
+            .map_or("model default".into(), |t| t.to_string());
+        let _ = fx.send(UiEffect::Out(
+            Kind::Info,
+            format!("temperature: {cur}  (set with /temp <0.0-2.0>)"),
+        ));
         return Ok("temperature shown".into());
     }
-    let t: f64 = arg.parse().map_err(|_| anyhow!("not a number: '{arg}' — usage: /temp <0.0-2.0>"))?;
+    let t: f64 = arg
+        .parse()
+        .map_err(|_| anyhow!("not a number: '{arg}' — usage: /temp <0.0-2.0>"))?;
     if !(0.0..=2.0).contains(&t) {
         bail!("temperature must be between 0.0 and 2.0 (low = more reliable tool calling)");
     }
@@ -483,10 +532,15 @@ fn cmd_ctx(
     fx: &UnboundedSender<UiEffect>,
 ) -> Result<String> {
     if arg.is_empty() {
-        let _ = fx.send(UiEffect::Out(Kind::Info, format!("num_ctx: {}  (set with /ctx <n>)", agent.cfg.num_ctx)));
+        let _ = fx.send(UiEffect::Out(
+            Kind::Info,
+            format!("num_ctx: {}  (set with /ctx <n>)", agent.cfg.num_ctx),
+        ));
         return Ok("num_ctx shown".into());
     }
-    let n: u64 = arg.parse().map_err(|_| anyhow!("not an integer: '{arg}' — usage: /ctx <n>"))?;
+    let n: u64 = arg
+        .parse()
+        .map_err(|_| anyhow!("not an integer: '{arg}' — usage: /ctx <n>"))?;
     if n < 512 {
         bail!("num_ctx too small (minimum 512)");
     }
@@ -518,7 +572,10 @@ fn cmd_system(
     };
     match sub {
         "" => {
-            let current = agent.messages.first().map_or_else(String::new, |m| m.content.clone());
+            let current = agent
+                .messages
+                .first()
+                .map_or_else(String::new, |m| m.content.clone());
             let note = match prompts::custom_prompt_path() {
                 Some(p) if p.exists() => format!(
                     "custom prompt active: {} — /system edit changes it, /system reset restores the built-in",
@@ -528,7 +585,10 @@ fn cmd_system(
                       and sessions (/system <text> is this-session-only)"
                     .into(),
             };
-            let _ = fx.send(UiEffect::Out(Kind::Info, format!("system prompt:\n{current}\n\n{note}")));
+            let _ = fx.send(UiEffect::Out(
+                Kind::Info,
+                format!("system prompt:\n{current}\n\n{note}"),
+            ));
             Ok("system prompt shown".into())
         }
         // Persist: the given text, or the session override set earlier with
@@ -537,8 +597,10 @@ fn cmd_system(
         // RIFT.md into a global prompt.
         "save" => {
             let body = if rest.is_empty() {
-                let current =
-                    agent.messages.first().map_or_else(String::new, |m| m.content.clone());
+                let current = agent
+                    .messages
+                    .first()
+                    .map_or_else(String::new, |m| m.content.clone());
                 let (composed, _) = rift_core::system_prompt_with_guide(&agent.cfg.model, &cx.cwd);
                 if current.trim().is_empty() || current == composed {
                     bail!(
@@ -611,7 +673,10 @@ fn cmd_system(
         }
         // Anything else is override text for this session only.
         _ => {
-            let has_system = agent.messages.first().is_some_and(|m| m.role == Role::System);
+            let has_system = agent
+                .messages
+                .first()
+                .is_some_and(|m| m.role == Role::System);
             let sys = Message::system(arg.to_string());
             if has_system {
                 agent.messages[0] = sys;
@@ -635,20 +700,35 @@ fn cmd_system(
 fn recompose_system_prompt(agent: &mut Agent, cx: &CmdCx) {
     let (prompt, _) = rift_core::system_prompt_with_guide(&agent.cfg.model, &cx.cwd);
     let sys = Message::system(prompt);
-    if agent.messages.first().is_some_and(|m| m.role == Role::System) {
+    if agent
+        .messages
+        .first()
+        .is_some_and(|m| m.role == Role::System)
+    {
         agent.messages[0] = sys;
     } else {
         agent.messages.insert(0, sys);
     }
 }
 
-fn cmd_save(arg: &str, agent: &Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
+fn cmd_save(
+    arg: &str,
+    agent: &Agent,
+    cx: &mut CmdCx,
+    fx: &UnboundedSender<UiEffect>,
+) -> Result<String> {
     if arg.is_empty() {
         bail!("usage: /save <name>");
     }
     let cwd = cx.cwd.display().to_string();
-    let path = cx.store.save_as(arg, &agent.cfg.model, &cwd, &agent.messages)?;
-    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or(arg).to_string();
+    let path = cx
+        .store
+        .save_as(arg, &agent.cfg.model, &cwd, &agent.messages)?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(arg)
+        .to_string();
     let _ = fx.send(UiEffect::Out(
         Kind::Info,
         format!("session named '{name}' — autosaving to {}", path.display()),
@@ -669,7 +749,10 @@ async fn cmd_worktrees(cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<Str
     }
     let mut out = String::new();
     if !worktrees.is_empty() {
-        out.push_str(&format!("worktrees ({}) under .rift/worktrees/:\n", worktrees.len()));
+        out.push_str(&format!(
+            "worktrees ({}) under .rift/worktrees/:\n",
+            worktrees.len()
+        ));
         for w in &worktrees {
             out.push_str(&format!("  {w}\n"));
         }
@@ -680,9 +763,15 @@ async fn cmd_worktrees(cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<Str
             out.push_str(&format!("  {name}\n"));
         }
     }
-    out.push_str("\napply a winner: /merge <name>   ·   add --cleanup to also remove all worktrees");
+    out.push_str(
+        "\napply a winner: /merge <name>   ·   add --cleanup to also remove all worktrees",
+    );
     let _ = fx.send(UiEffect::Out(Kind::Info, out.trim_end().to_string()));
-    Ok(format!("{} worktree(s), {} patch(es)", worktrees.len(), patches.len()))
+    Ok(format!(
+        "{} worktree(s), {} patch(es)",
+        worktrees.len(),
+        patches.len()
+    ))
 }
 
 async fn cmd_compact(
@@ -713,7 +802,10 @@ async fn cmd_compact(
     let after = compact::estimate_prompt_tokens(&agent.messages, overhead, cal);
     let _ = fx.send(UiEffect::Out(
         Kind::Info,
-        format!("compacted: ~{before} → ~{after} tok ({} messages)", agent.messages.len()),
+        format!(
+            "compacted: ~{before} → ~{after} tok ({} messages)",
+            agent.messages.len()
+        ),
     ));
     Ok(format!("compacted to ~{after} tok"))
 }
@@ -745,7 +837,10 @@ fn cmd_tokens(agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
 }
 
 fn fmt_age(saved_at: u64) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(saved_at);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(saved_at);
     let secs = now.saturating_sub(saved_at);
     match secs {
         0..=59 => format!("{secs}s ago"),
@@ -782,8 +877,17 @@ fn cmd_sessions(
                     };
                     PickerItem {
                         value: (i + 1).to_string(),
-                        label: format!("{name:<14} {:<9} {:<16} {:>3} msgs", fmt_age(s.saved_at), s.model, s.messages.len()),
-                        detail: if path == cx.store.path() { "current".into() } else { String::new() },
+                        label: format!(
+                            "{name:<14} {:<9} {:<16} {:>3} msgs",
+                            fmt_age(s.saved_at),
+                            s.model,
+                            s.messages.len()
+                        ),
+                        detail: if path == cx.store.path() {
+                            "current".into()
+                        } else {
+                            String::new()
+                        },
                     }
                 }
                 Err(_) => PickerItem {
@@ -799,11 +903,15 @@ fn cmd_sessions(
             items,
             template: "/sessions {}".into(),
         });
-        return Ok(format!("{count} session(s) — ↑↓ select, Enter resume, Esc cancel"));
+        return Ok(format!(
+            "{count} session(s) — ↑↓ select, Enter resume, Esc cancel"
+        ));
     }
 
     let n: usize = arg.parse().context("usage: /sessions <number>")?;
-    let path = paths.get(n.saturating_sub(1)).ok_or_else(|| anyhow!("no session #{n}"))?;
+    let path = paths
+        .get(n.saturating_sub(1))
+        .ok_or_else(|| anyhow!("no session #{n}"))?;
     let saved = SessionStore::load(path)?;
     let mut messages = saved.messages;
     // Keep the freshly composed system prompt (cwd may differ from then).
@@ -837,7 +945,10 @@ fn cmd_tools(agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
 /// registry covers and whether each server is running/available/missing.
 async fn cmd_lsp(agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
     let Some(mgr) = agent.ctx().lsp() else {
-        let _ = fx.send(UiEffect::Out(Kind::Info, "lsp disabled (\"lsp\": false in config)".into()));
+        let _ = fx.send(UiEffect::Out(
+            Kind::Info,
+            "lsp disabled (\"lsp\": false in config)".into(),
+        ));
         return Ok("lsp disabled".into());
     };
     let rows = mgr.status().await;
@@ -1040,7 +1151,8 @@ fn cmd_permissions(
         let path = match op {
             "add" => rift_core::config::append_user_permission_rule(&list, rule)?,
             "remove" => {
-                let (path, mut removed) = rift_core::config::remove_user_permission_rule(&list, rule)?;
+                let (path, mut removed) =
+                    rift_core::config::remove_user_permission_rule(&list, rule)?;
                 if !removed {
                     // Legacy bash_allow/bash_deny entries display as
                     // Bash(...) rules — removing that form should reach them.
@@ -1049,9 +1161,10 @@ fn cmd_permissions(
                         "deny" => Some("bash_deny"),
                         _ => None,
                     };
-                    if let (Some(legacy), Some(inner)) =
-                        (legacy, rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')))
-                    {
+                    if let (Some(legacy), Some(inner)) = (
+                        legacy,
+                        rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')),
+                    ) {
                         removed = rift_core::config::remove_user_permission_rule(legacy, inner)?.1;
                     }
                 }
@@ -1060,7 +1173,9 @@ fn cmd_permissions(
                 }
                 path
             }
-            other => bail!("usage: /permissions [add|remove <allow|ask|deny> <rule>] — got '{other}'"),
+            other => {
+                bail!("usage: /permissions [add|remove <allow|ask|deny> <rule>] — got '{other}'")
+            }
         };
         // Recompile from disk so the change (and any project tightening)
         // applies immediately.
@@ -1068,7 +1183,11 @@ fn cmd_permissions(
         for w in agent.ctx().set_permissions(&loaded.config.permissions) {
             let _ = fx.send(UiEffect::Out(Kind::Warn, format!("! {w}")));
         }
-        let msg = format!("{list} rule {op}{}: {rule} (saved to {})", if op == "add" { "ed" } else { "d" }, path.display());
+        let msg = format!(
+            "{list} rule {op}{}: {rule} (saved to {})",
+            if op == "add" { "ed" } else { "d" },
+            path.display()
+        );
         let _ = fx.send(UiEffect::Out(Kind::Info, msg.clone()));
         return Ok(msg);
     }
@@ -1144,10 +1263,18 @@ async fn cmd_swarm(
     while let Some(w) = words.next() {
         match w {
             "--models" => {
-                models = words.next().ok_or_else(|| anyhow!("--models needs a value"))?.to_string();
+                models = words
+                    .next()
+                    .ok_or_else(|| anyhow!("--models needs a value"))?
+                    .to_string();
             }
             "--judge" => {
-                judge = Some(words.next().ok_or_else(|| anyhow!("--judge needs a model"))?.to_string());
+                judge = Some(
+                    words
+                        .next()
+                        .ok_or_else(|| anyhow!("--judge needs a model"))?
+                        .to_string(),
+                );
             }
             "--explore" => explore = true,
             _ => task_words.push(w),
@@ -1180,7 +1307,11 @@ async fn cmd_swarm(
     let names: Vec<String> = candidates.iter().map(|c| c.name.clone()).collect();
     let _ = fx.send(UiEffect::Out(
         Kind::Info,
-        format!("WarpDrive: racing {} candidate(s) in isolated worktrees — Esc cancels\n  {}", names.len(), names.join("\n  ")),
+        format!(
+            "WarpDrive: racing {} candidate(s) in isolated worktrees — Esc cancels\n  {}",
+            names.len(),
+            names.join("\n  ")
+        ),
     ));
 
     // Forward race progress (not content streams) into the activity log.
@@ -1190,13 +1321,18 @@ async fn cmd_swarm(
         while let Some((idx, ev)) = erx.recv().await {
             let effect = match ev {
                 AgentEvent::Iteration(i) => Some((Kind::Info, format!("[{idx}] step {i}"))),
-                AgentEvent::ToolStart { name, .. } => Some((Kind::Tool, format!("[{idx}] → {name}"))),
+                AgentEvent::ToolStart { name, .. } => {
+                    Some((Kind::Tool, format!("[{idx}] → {name}")))
+                }
                 AgentEvent::ToolResult { name, ok, .. } => Some((
                     if ok { Kind::Tool } else { Kind::ToolErr },
                     format!("[{idx}] {} {name}", if ok { '✓' } else { '✗' }),
                 )),
                 AgentEvent::Warning(w) => Some((Kind::Warn, format!("[{idx}] ! {w}"))),
-                AgentEvent::Done(s) => Some((Kind::Info, format!("[{idx}] finished — {} steps", s.iterations))),
+                AgentEvent::Done(s) => Some((
+                    Kind::Info,
+                    format!("[{idx}] finished — {} steps", s.iterations),
+                )),
                 _ => None,
             };
             if let Some((kind, text)) = effect {
@@ -1213,14 +1349,20 @@ async fn cmd_swarm(
     let mut out = String::from("race results:\n");
     let mut mergeable = 0;
     for o in &outcomes {
-        out.push_str(&format!("\n● {} ({})\n", o.candidate.name, o.candidate.model));
+        out.push_str(&format!(
+            "\n● {} ({})\n",
+            o.candidate.name, o.candidate.model
+        ));
         if let Some(e) = &o.error {
             out.push_str(&format!("  failed: {e}\n"));
             continue;
         }
         if o.patch_path.is_some() {
             mergeable += 1;
-            out.push_str(&format!("  changes: {}\n", o.diff_stat.trim().replace('\n', "\n  ")));
+            out.push_str(&format!(
+                "  changes: {}\n",
+                o.diff_stat.trim().replace('\n', "\n  ")
+            ));
         } else {
             out.push_str(&format!("  {}\n", o.diff_stat.trim()));
         }
@@ -1255,7 +1397,9 @@ async fn cmd_swarm(
         out.push_str("\napply a winner with /merge <name> [--cleanup]");
     }
     let _ = fx.send(UiEffect::Out(Kind::Info, out.trim_end().into()));
-    Ok(format!("race done — {mergeable} candidate(s) produced changes{verdict_note}"))
+    Ok(format!(
+        "race done — {mergeable} candidate(s) produced changes{verdict_note}"
+    ))
 }
 
 async fn cmd_merge(rest: &str, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
@@ -1282,10 +1426,17 @@ async fn cmd_merge(rest: &str, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Re
 /// /rewind [n] — the checkpoint restore: files (via the edit journal) and
 /// conversation truncate together, then the transcript reseeds and the
 /// session file is rewritten so the rewind survives a /restart.
-fn cmd_rewind(arg: &str, agent: &mut Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
+fn cmd_rewind(
+    arg: &str,
+    agent: &mut Agent,
+    cx: &mut CmdCx,
+    fx: &UnboundedSender<UiEffect>,
+) -> Result<String> {
     let n: usize = match arg.trim() {
         "" => 1,
-        s => s.parse().map_err(|_| anyhow!("usage: /rewind [n] — got '{s}'"))?,
+        s => s
+            .parse()
+            .map_err(|_| anyhow!("usage: /rewind [n] — got '{s}'"))?,
     };
     let restored = agent.rewind(n)?;
     let cwd = cx.cwd.display().to_string();
@@ -1300,9 +1451,14 @@ fn cmd_rewind(arg: &str, agent: &mut Agent, cx: &mut CmdCx, fx: &UnboundedSender
             msg.push_str(&format!("\n  {}", p.display()));
         }
     }
-    msg.push_str("\n(bash-made changes are outside the journal — check /diff if the turn ran scripts)");
+    msg.push_str(
+        "\n(bash-made changes are outside the journal — check /diff if the turn ran scripts)",
+    );
     let _ = fx.send(UiEffect::Out(Kind::Info, msg.clone()));
-    Ok(format!("rewound {n} turn(s), {} file(s) restored", restored.len()))
+    Ok(format!(
+        "rewound {n} turn(s), {} file(s) restored",
+        restored.len()
+    ))
 }
 
 /// /remember — append a fact to project memory; bare shows the memory file.
@@ -1325,7 +1481,10 @@ fn cmd_remember(arg: &str, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result
         }
     } else {
         let path = rift_core::memory::append_memory(&cx.cwd, arg)?;
-        let msg = format!("🧠 remembered → {} (loads into the system prompt next session)", path.display());
+        let msg = format!(
+            "🧠 remembered → {} (loads into the system prompt next session)",
+            path.display()
+        );
         let _ = fx.send(UiEffect::Out(Kind::Info, msg));
         Ok("remembered".into())
     }
@@ -1407,7 +1566,12 @@ fn spawn_fork_window(
         let candidates: Vec<(String, Vec<String>)> = std::env::var("TERMINAL")
             .ok()
             .into_iter()
-            .map(|t| (t, vec!["-e".into(), "sh".into(), "-c".into(), inner.clone()]))
+            .map(|t| {
+                (
+                    t,
+                    vec!["-e".into(), "sh".into(), "-c".into(), inner.clone()],
+                )
+            })
             .chain(
                 [
                     ("x-terminal-emulator", vec!["-e", "sh", "-c"]),
@@ -1424,7 +1588,11 @@ fn spawn_fork_window(
             )
             .collect();
         for (term, args) in candidates {
-            if std::process::Command::new(&term).args(&args).spawn().is_ok() {
+            if std::process::Command::new(&term)
+                .args(&args)
+                .spawn()
+                .is_ok()
+            {
                 return Ok(());
             }
         }
@@ -1448,7 +1616,10 @@ change with /search <url>, disable with /search off"),
         "off" => {
             agent.ctx().set_search_url(None);
             let path = rift_core::config::set_user_search_url(None)?;
-            let _ = fx.send(UiEffect::Out(Kind::Info, format!("web search disabled (removed from {})", path.display())));
+            let _ = fx.send(UiEffect::Out(
+                Kind::Info,
+                format!("web search disabled (removed from {})", path.display()),
+            ));
             Ok("search off".into())
         }
         url => {
@@ -1460,7 +1631,10 @@ change with /search <url>, disable with /search off"),
             let client = reqwest::Client::new();
             let resp = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
-                client.get(format!("{base}/search")).query(&[("q", "test"), ("format", "json")]).send(),
+                client
+                    .get(format!("{base}/search"))
+                    .query(&[("q", "test"), ("format", "json")])
+                    .send(),
             )
             .await
             .map_err(|_| anyhow!("{base} did not answer within 15s"))?
@@ -1481,7 +1655,10 @@ change with /search <url>, disable with /search off"),
             let path = rift_core::config::set_user_search_url(Some(base))?;
             let _ = fx.send(UiEffect::Out(
                 Kind::Info,
-                format!("🔎 search endpoint set: {base} (probe returned {count} results) — saved to {}", path.display()),
+                format!(
+                    "🔎 search endpoint set: {base} (probe returned {count} results) — saved to {}",
+                    path.display()
+                ),
             ));
             Ok(format!("search: {base}"))
         }
@@ -1495,7 +1672,11 @@ fn cmd_approve(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Resu
         "" => {}
         other => bail!("usage: /approve [on|off] — got '{other}'"),
     }
-    let state = if agent.ctx().approval_enabled() { "ON — write/edit/bash ask first" } else { "off" };
+    let state = if agent.ctx().approval_enabled() {
+        "ON — write/edit/bash ask first"
+    } else {
+        "off"
+    };
     let _ = fx.send(UiEffect::Out(Kind::Info, format!("approval mode: {state}")));
     Ok(format!("approval: {state}"))
 }
@@ -1515,7 +1696,10 @@ fn cmd_yolo(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<
                         .into(),
                 ));
             } else {
-                let _ = fx.send(UiEffect::Out(Kind::Info, "already in YOLO mode — /yolo off restores approval prompts".into()));
+                let _ = fx.send(UiEffect::Out(
+                    Kind::Info,
+                    "already in YOLO mode — /yolo off restores approval prompts".into(),
+                ));
             }
             Ok("YOLO: on".into())
         }
@@ -1536,7 +1720,12 @@ fn cmd_yolo(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<
 
 const CONFIG_TEMPLATE: &str = "{\n  \"host\": \"http://localhost:11434\",\n  \"model\": \"gemma4:26b\",\n  \"mcp\": {},\n  \"permissions\": {\"allow\": [], \"ask\": [], \"deny\": []}\n}\n";
 
-fn cmd_config(arg: &str, agent: &Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
+fn cmd_config(
+    arg: &str,
+    agent: &Agent,
+    cx: &mut CmdCx,
+    fx: &UnboundedSender<UiEffect>,
+) -> Result<String> {
     match arg {
         "" => {
             let mut out = String::new();
@@ -1563,10 +1752,17 @@ fn cmd_config(arg: &str, agent: &Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiE
             Ok("config shown".into())
         }
         "edit" => {
-            let path = cx.config_path.clone().unwrap_or_else(|| cx.cwd.join(".rift.json"));
+            let path = cx
+                .config_path
+                .clone()
+                .unwrap_or_else(|| cx.cwd.join(".rift.json"));
             if !path.exists() {
-                std::fs::write(&path, CONFIG_TEMPLATE).with_context(|| format!("creating {}", path.display()))?;
-                let _ = fx.send(UiEffect::Out(Kind::Info, format!("created {}", path.display())));
+                std::fs::write(&path, CONFIG_TEMPLATE)
+                    .with_context(|| format!("creating {}", path.display()))?;
+                let _ = fx.send(UiEffect::Out(
+                    Kind::Info,
+                    format!("created {}", path.display()),
+                ));
             }
             let _ = fx.send(UiEffect::EditFile(path, "/config reload".into()));
             // Say what will actually open — the resolved editor is a
@@ -1605,10 +1801,14 @@ fn cmd_config(arg: &str, agent: &Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiE
             for w in agent.ctx().set_permissions(&config.permissions) {
                 let _ = fx.send(UiEffect::Out(Kind::Warn, format!("! {w}")));
             }
-            agent.ctx().set_bash_wrapper(config.permissions.bash_wrapper.clone());
+            agent
+                .ctx()
+                .set_bash_wrapper(config.permissions.bash_wrapper.clone());
             agent.ctx().set_search_url(config.search_url.clone());
             crate::app::set_config_editor(config.editor.clone());
-            agent.ctx().set_approval(config.permissions.approve_effective());
+            agent
+                .ctx()
+                .set_approval(config.permissions.approve_effective());
             // Hooks: only already-trusted project entries reload here (the
             // trust prompt is a startup interaction); new ones need /restart.
             let mut post_edit = config.hooks.post_edit.clone();
@@ -1654,7 +1854,11 @@ fn cmd_plan(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<
             let done = items.iter().filter(|i| i.done).count();
             let mut out = format!("plan ({done}/{} done):\n", items.len());
             for item in &items {
-                out.push_str(&format!("  {} {}\n", if item.done { "☑" } else { "☐" }, item.text));
+                out.push_str(&format!(
+                    "  {} {}\n",
+                    if item.done { "☑" } else { "☐" },
+                    item.text
+                ));
             }
             let _ = fx.send(UiEffect::Out(Kind::Info, out.trim_end().into()));
             Ok(format!("{done}/{} done", items.len()))
@@ -1706,7 +1910,10 @@ async fn cmd_copy(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> R
 }
 
 async fn cmd_update(fx: &UnboundedSender<UiEffect>, cancel: &CancellationToken) -> Result<String> {
-    let _ = fx.send(UiEffect::Out(Kind::Info, "checking for the latest release…".into()));
+    let _ = fx.send(UiEffect::Out(
+        Kind::Info,
+        "checking for the latest release…".into(),
+    ));
     let outcome = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("cancelled"),
@@ -1740,8 +1947,15 @@ async fn cmd_diff(cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> 
     let run = |args: &'static [&'static str]| {
         let cwd = cx.cwd.clone();
         async move {
-            let out = tokio::process::Command::new("git").args(args).current_dir(&cwd).output().await?;
-            anyhow::Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).to_string()))
+            let out = tokio::process::Command::new("git")
+                .args(args)
+                .current_dir(&cwd)
+                .output()
+                .await?;
+            anyhow::Ok((
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).to_string(),
+            ))
         }
     };
     // HEAD form shows staged + unstaged; fall back for repos with no commits.
@@ -1799,7 +2013,10 @@ async fn cmd_host(
         let models = match models {
             Ok(m) if !m.is_empty() => m,
             Ok(_) => {
-                errors.push(format!("{kind} at {}: reachable but lists no models", candidate.base_url()));
+                errors.push(format!(
+                    "{kind} at {}: reachable but lists no models",
+                    candidate.base_url()
+                ));
                 continue;
             }
             Err(e) => {
@@ -1823,11 +2040,17 @@ async fn cmd_host(
                 agent.cfg.model
             ));
         }
-        let _ = fx.send(UiEffect::Out(if has_model { Kind::Info } else { Kind::Warn }, msg));
+        let _ = fx.send(UiEffect::Out(
+            if has_model { Kind::Info } else { Kind::Warn },
+            msg,
+        ));
         persist_default(cx, "host", serde_json::Value::String(url.clone()), fx);
         return Ok(format!("host: {url}"));
     }
-    bail!("no model server answered at {arg}:\n  {}", errors.join("\n  "))
+    bail!(
+        "no model server answered at {arg}:\n  {}",
+        errors.join("\n  ")
+    )
 }
 
 async fn cmd_think(arg: &str, agent: &mut Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
@@ -1860,7 +2083,10 @@ async fn cmd_think(arg: &str, agent: &mut Agent, fx: &UnboundedSender<UiEffect>)
         "on" => {
             let show = agent.client().show(&agent.cfg.model).await?;
             if !show.supports("thinking") {
-                bail!("model '{}' does not have the 'thinking' capability", agent.cfg.model);
+                bail!(
+                    "model '{}' does not have the 'thinking' capability",
+                    agent.cfg.model
+                );
             }
             agent.cfg.think = Some(true);
             describe(&agent.cfg)
@@ -1872,14 +2098,21 @@ async fn cmd_think(arg: &str, agent: &mut Agent, fx: &UnboundedSender<UiEffect>)
         }
         "auto" => {
             let show = agent.client().show(&agent.cfg.model).await?;
-            agent.cfg.think = if show.supports("thinking") { None } else { Some(false) };
+            agent.cfg.think = if show.supports("thinking") {
+                None
+            } else {
+                Some(false)
+            };
             agent.cfg.effort = None;
             describe(&agent.cfg)
         }
         level if rift_core::EFFORT_LEVELS.contains(&level) => {
             let show = agent.client().show(&agent.cfg.model).await?;
             if !show.supports("thinking") {
-                bail!("model '{}' does not have the 'thinking' capability", agent.cfg.model);
+                bail!(
+                    "model '{}' does not have the 'thinking' capability",
+                    agent.cfg.model
+                );
             }
             agent.cfg.think = Some(true);
             agent.cfg.effort = Some(level.to_string());
@@ -1903,7 +2136,10 @@ fn cmd_export(agent: &Agent, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Resu
             Role::System => {}
             Role::User => {
                 if !m.content.starts_with("[system]") {
-                    out.push_str(&format!("\n## User\n\n{}\n", m.content));
+                    out.push_str(&format!(
+                        "\n## User\n\n{}\n",
+                        rift_core::user_sent_text(&m.content)
+                    ));
                 }
             }
             Role::Assistant => {
@@ -1921,12 +2157,18 @@ fn cmd_export(agent: &Agent, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Resu
             Role::Tool => {
                 let name = m.tool_name.as_deref().unwrap_or("?");
                 let preview: String = m.content.chars().take(600).collect();
-                out.push_str(&format!("\n> `{name}` returned:\n>\n> ```\n{}\n> ```\n", preview.trim_end()));
+                out.push_str(&format!(
+                    "\n> `{name}` returned:\n>\n> ```\n{}\n> ```\n",
+                    preview.trim_end()
+                ));
             }
         }
     }
     std::fs::write(&path, out).with_context(|| format!("writing {}", path.display()))?;
-    let _ = fx.send(UiEffect::Out(Kind::Info, format!("exported to {}", path.display())));
+    let _ = fx.send(UiEffect::Out(
+        Kind::Info,
+        format!("exported to {}", path.display()),
+    ));
     Ok(format!("exported {}", path.display()))
 }
 
@@ -1942,7 +2184,10 @@ fn cmd_share(agent: &Agent, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Resul
     // Never auto-upload — sharing a session is a deliberate act; just point
     // at the one-liner when gh is available.
     if gh_on_path() {
-        msg.push_str(&format!("\nupload it with: gh gist create {}", path.display()));
+        msg.push_str(&format!(
+            "\nupload it with: gh gist create {}",
+            path.display()
+        ));
     }
     let _ = fx.send(UiEffect::Out(Kind::Info, msg));
     Ok(format!("shared {}", path.display()))
@@ -1950,7 +2195,9 @@ fn cmd_share(agent: &Agent, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Resul
 
 /// True when the `gh` CLI is somewhere on PATH (checked without spawning).
 fn gh_on_path() -> bool {
-    let Some(paths) = std::env::var_os("PATH") else { return false };
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
     let exe = if cfg!(windows) { "gh.exe" } else { "gh" };
     std::env::split_paths(&paths).any(|dir| dir.join(exe).is_file())
 }
@@ -1975,7 +2222,10 @@ fn html_escape(s: &str) -> String {
 /// system prompt and hidden `[system]` context notes stay out — but
 /// nothing is capped: this is an export, not a preview.
 fn render_share_html(model: &str, messages: &[Message]) -> String {
-    let turns = messages.iter().filter(|m| m.role == Role::User && !m.content.starts_with("[system]")).count();
+    let turns = messages
+        .iter()
+        .filter(|m| m.role == Role::User && !m.content.starts_with("[system]"))
+        .count();
     let mut out = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -1991,7 +2241,10 @@ fn render_share_html(model: &str, messages: &[Message]) -> String {
             Role::System => {}
             Role::User => {
                 if !m.content.starts_with("[system]") {
-                    out.push_str(&format!("<div class=\"user\">{}</div>\n", html_escape(&m.content)));
+                    out.push_str(&format!(
+                        "<div class=\"user\">{}</div>\n",
+                        html_escape(rift_core::user_sent_text(&m.content))
+                    ));
                 }
             }
             Role::Assistant => {
@@ -2004,10 +2257,14 @@ fn render_share_html(model: &str, messages: &[Message]) -> String {
                     }
                 }
                 if !m.content.is_empty() {
-                    out.push_str(&format!("<div class=\"assistant\">{}</div>\n", html_escape(&m.content)));
+                    out.push_str(&format!(
+                        "<div class=\"assistant\">{}</div>\n",
+                        html_escape(&m.content)
+                    ));
                 }
                 for tc in &m.tool_calls {
-                    let args = serde_json::to_string_pretty(&tc.function.arguments).unwrap_or_default();
+                    let args =
+                        serde_json::to_string_pretty(&tc.function.arguments).unwrap_or_default();
                     out.push_str(&format!(
                         "<details class=\"tool\"><summary>→ {}</summary><pre>{}</pre></details>\n",
                         html_escape(&tc.function.name),
@@ -2056,12 +2313,22 @@ mod share_tests {
     fn tool_call(name: &str, key: &str, value: &str) -> ToolCall {
         let mut arguments = serde_json::Map::new();
         arguments.insert(key.into(), serde_json::Value::String(value.into()));
-        ToolCall { id: None, function: ToolCallFunction { index: None, name: name.into(), arguments } }
+        ToolCall {
+            id: None,
+            function: ToolCallFunction {
+                index: None,
+                name: name.into(),
+                arguments,
+            },
+        }
     }
 
     #[test]
     fn escapes_html_metacharacters() {
-        assert_eq!(html_escape("a < b && c > d"), "a &lt; b &amp;&amp; c &gt; d");
+        assert_eq!(
+            html_escape("a < b && c > d"),
+            "a &lt; b &amp;&amp; c &gt; d"
+        );
         assert_eq!(html_escape("plain"), "plain");
     }
 
@@ -2097,7 +2364,9 @@ mod share_tests {
         // as collapsed details; system prompt and [system] notes stay out.
         assert!(html.contains(r#"<div class="user">fix a &amp;"#));
         assert!(html.contains(r#"<div class="assistant">"#));
-        assert!(html.contains(r#"<details class="thinking"><summary>thinking</summary><pre>what if x &lt; 1?</pre>"#));
+        assert!(html.contains(
+            r#"<details class="thinking"><summary>thinking</summary><pre>what if x &lt; 1?</pre>"#
+        ));
         assert!(html.contains(r#"<details class="tool"><summary>→ read</summary>"#));
         assert!(html.contains(r#"<summary>read returned</summary>"#));
         assert!(!html.contains("system prompt — never rendered"));

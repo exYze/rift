@@ -16,7 +16,11 @@ fn chat_req(think: Option<bool>) -> ChatRequest {
         think,
         effort: None,
         keep_alive: None,
-        options: Some(ChatOptions { num_ctx: None, temperature: Some(0.0), num_predict: Some(500) }),
+        options: Some(ChatOptions {
+            num_ctx: None,
+            temperature: Some(0.0),
+            num_predict: Some(500),
+        }),
     }
 }
 
@@ -67,13 +71,31 @@ async fn request_carries_headers_system_and_max_tokens() {
     assert_eq!(requests.len(), 1);
     let raw = &requests[0];
     assert!(raw.contains("POST /v1/messages"), "wrong path: {raw}");
-    assert!(raw.to_lowercase().contains("x-api-key: sk-test-key"), "missing api key header");
-    assert!(raw.to_lowercase().contains("anthropic-version: 2023-06-01"), "missing version header");
+    assert!(
+        raw.to_lowercase().contains("x-api-key: sk-test-key"),
+        "missing api key header"
+    );
+    assert!(
+        raw.to_lowercase().contains("anthropic-version: 2023-06-01"),
+        "missing version header"
+    );
     // System lifts to a cache-marked content block (prompt caching).
-    assert!(raw.contains("\"text\":\"be brief\""), "system not lifted: {raw}");
-    assert!(raw.contains("\"cache_control\":{\"type\":\"ephemeral\"}"), "cache breakpoint missing: {raw}");
-    assert!(raw.contains("\"max_tokens\":500"), "max_tokens missing: {raw}");
-    assert!(!raw.contains("\"thinking\""), "thinking must be omitted when not requested");
+    assert!(
+        raw.contains("\"text\":\"be brief\""),
+        "system not lifted: {raw}"
+    );
+    assert!(
+        raw.contains("\"cache_control\":{\"type\":\"ephemeral\"}"),
+        "cache breakpoint missing: {raw}"
+    );
+    assert!(
+        raw.contains("\"max_tokens\":500"),
+        "max_tokens missing: {raw}"
+    );
+    assert!(
+        !raw.contains("\"thinking\""),
+        "thinking must be omitted when not requested"
+    );
 }
 
 // Tool use: id+name from content_block_start, arguments accumulated from
@@ -93,7 +115,10 @@ async fn tool_use_input_accumulates_from_json_deltas() {
     assert_eq!(message.tool_calls.len(), 1);
     assert_eq!(message.tool_calls[0].id.as_deref(), Some("toolu_abc"));
     assert_eq!(message.tool_calls[0].function.arguments["command"], "ls");
-    assert!(r.deltas.iter().any(|d| matches!(d, StreamDelta::ToolCall(_))));
+    assert!(r
+        .deltas
+        .iter()
+        .any(|d| matches!(d, StreamDelta::ToolCall(_))));
 }
 
 // Thinking blocks stream as Thinking deltas and round-trip their signature
@@ -112,7 +137,10 @@ async fn thinking_streams_and_signature_survives_in_provider_data() {
     let (message, ..) = r.outcome.expect("stream should succeed");
     assert_eq!(message.thinking.as_deref(), Some("pondering"));
     assert_eq!(message.content, "answer");
-    assert!(r.deltas.iter().any(|d| matches!(d, StreamDelta::Thinking(t) if t == "pondering")));
+    assert!(r
+        .deltas
+        .iter()
+        .any(|d| matches!(d, StreamDelta::Thinking(t) if t == "pondering")));
     let raw = message.provider_data.expect("raw blocks must be kept");
     let blocks = raw["content"].as_array().unwrap();
     assert_eq!(blocks[0]["type"], "thinking");
@@ -120,9 +148,18 @@ async fn thinking_streams_and_signature_survives_in_provider_data() {
     // And the request asked for adaptive thinking (never disabled/budget).
     // serde_json sorts object keys, so match fields independently.
     let requests = server.requests().await;
-    assert!(requests[0].contains("\"thinking\""), "thinking not requested");
-    assert!(requests[0].contains("\"type\":\"adaptive\""), "adaptive not requested");
-    assert!(!requests[0].contains("temperature"), "sampling params must drop with thinking on");
+    assert!(
+        requests[0].contains("\"thinking\""),
+        "thinking not requested"
+    );
+    assert!(
+        requests[0].contains("\"type\":\"adaptive\""),
+        "adaptive not requested"
+    );
+    assert!(
+        !requests[0].contains("temperature"),
+        "sampling params must drop with thinking on"
+    );
 }
 
 // Mid-stream `error` events (overloads) must fail the call loudly.
@@ -161,7 +198,10 @@ async fn missing_api_key_fails_with_guidance() {
         .chat_stream(&chat_req(None), &mut on_delta)
         .await
         .expect_err("no key must fail");
-    assert!(format!("{err:#}").contains("ANTHROPIC_API_KEY"), "got: {err:#}");
+    assert!(
+        format!("{err:#}").contains("ANTHROPIC_API_KEY"),
+        "got: {err:#}"
+    );
 }
 
 // GET /v1/models maps into neutral ModelEntry values.
@@ -206,9 +246,18 @@ async fn effort_maps_to_output_config_and_enables_thinking() {
     let r = run(&server, &req).await;
     r.outcome.expect("stream should succeed");
     let raw = &server.requests().await[0];
-    assert!(raw.contains("\"output_config\":{\"effort\":\"max\"}"), "missing output_config: {raw}");
-    assert!(raw.contains("\"thinking\":{"), "effort must imply thinking on: {raw}");
-    assert!(!raw.contains("\"temperature\""), "sampling params must drop with thinking: {raw}");
+    assert!(
+        raw.contains("\"output_config\":{\"effort\":\"max\"}"),
+        "missing output_config: {raw}"
+    );
+    assert!(
+        raw.contains("\"thinking\":{"),
+        "effort must imply thinking on: {raw}"
+    );
+    assert!(
+        !raw.contains("\"temperature\""),
+        "sampling params must drop with thinking: {raw}"
+    );
 }
 
 // Vision attachments: user messages with images become image source blocks
@@ -228,8 +277,13 @@ async fn image_attachments_become_source_blocks() {
     let raw = &server.requests().await[0];
     // serde_json sorts object keys alphabetically on the wire.
     assert!(
-        raw.contains("\"source\":{\"data\":\"AAAABBBB\",\"media_type\":\"image/jpeg\",\"type\":\"base64\"}"),
+        raw.contains(
+            "\"source\":{\"data\":\"AAAABBBB\",\"media_type\":\"image/jpeg\",\"type\":\"base64\"}"
+        ),
         "image source block missing: {raw}"
     );
-    assert!(raw.contains("\"type\":\"text\""), "text block missing: {raw}");
+    assert!(
+        raw.contains("\"type\":\"text\""),
+        "text block missing: {raw}"
+    );
 }

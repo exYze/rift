@@ -18,23 +18,28 @@ pub mod tasks;
 pub mod tools;
 pub mod trace;
 
-pub use agent::{Agent, AgentConfig, AgentEvent, InputQueue, TurnStats, EFFORT_LEVELS};
+pub use agent::{
+    user_sent_text, Agent, AgentConfig, AgentEvent, InputQueue, QueuedInput, TurnStats,
+    EFFORT_LEVELS,
+};
 pub use config::{
     mcp_entry_trusted, trust_mcp_entry, typesafe_client, untrust_mcp_entry, Config, LoadedConfig,
     ProviderConfig, TypeSafeConfig,
 };
 pub use lsp::{LspManager, LspSetting};
 pub use mcp::{McpClient, McpTool};
-pub use plugins::{commands_as_skills, load_plugins, register_tools as register_plugin_tools, Plugin};
+pub use permissions::{Decision, RuleSet};
+pub use plugins::{
+    commands_as_skills, load_plugins, register_tools as register_plugin_tools, Plugin,
+};
 pub use session::{SavedSession, SessionStore};
 pub use skills::{load_skills, skills_prompt_section, Skill, SkillTool};
 pub use subagent::{launch_background, AgentPersona, AgentTool, SubAgentHandle};
-pub use tasks::{BgTasks, TaskKind, TaskStatus, TaskView};
 pub use swarm::{
     is_system_one_judge, judge_race, judge_swarm, judge_swarm_system_one, run_swarm, Candidate,
     CandidateOutcome, JudgeVerdict, ProviderFactory, Swarm,
 };
-pub use permissions::{Decision, RuleSet};
+pub use tasks::{BgTasks, TaskKind, TaskStatus, TaskView};
 pub use tools::{
     builtin_bash_deny, diff_segments, AskRequest, AskUserTool, DiffSegment, EditRecord,
     EditReviewReply, EditReviewRequest, PlanItem, Tool, ToolCtx, ToolRegistry,
@@ -80,7 +85,9 @@ pub fn system_prompt_with_guide(model: &str, cwd: &std::path::Path) -> (String, 
         if remaining == 0 {
             break;
         }
-        let Ok(guide) = std::fs::read_to_string(cwd.join(file)) else { continue };
+        let Ok(guide) = std::fs::read_to_string(cwd.join(file)) else {
+            continue;
+        };
         let guide = guide.trim();
         if guide.is_empty() {
             continue;

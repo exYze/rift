@@ -104,12 +104,16 @@ pub struct PluginToolDef {
 }
 
 fn scan_dir(dir: &Path, project: bool, out: &mut Vec<Plugin>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
     for path in paths {
         let manifest = path.join("plugin.json");
-        let Ok(text) = std::fs::read_to_string(&manifest) else { continue };
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            continue;
+        };
         match serde_json::from_str::<Plugin>(&text) {
             Ok(mut p) => {
                 p.source = manifest;
@@ -208,10 +212,7 @@ pub fn tools_for(plugin: &Plugin) -> Vec<Box<dyn Tool>> {
 
 /// Project plugins whose tools were NOT registered at startup — the ones a
 /// serve consumer should be asked to trust.
-pub fn pending_project_tools(
-    plugins: &[Plugin],
-    trusted: &dyn Fn(&Plugin) -> bool,
-) -> Vec<Plugin> {
+pub fn pending_project_tools(plugins: &[Plugin], trusted: &dyn Fn(&Plugin) -> bool) -> Vec<Plugin> {
     plugins
         .iter()
         .filter(|p| p.project && !p.tools.is_empty() && !trusted(p))
@@ -246,7 +247,10 @@ impl Tool for PluginTool {
     }
 
     fn parameters(&self) -> Value {
-        self.def.parameters.clone().unwrap_or_else(|| serde_json::json!({"type": "object"}))
+        self.def
+            .parameters
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({"type": "object"}))
     }
 
     async fn execute(&self, args: &Map<String, Value>, ctx: &ToolCtx) -> Result<String> {
@@ -276,18 +280,33 @@ impl Tool for PluginTool {
             // A tool that exits without reading stdin EPIPEs this write —
             // that's fine; its exit status is the real signal. Drop closes
             // the pipe so tools that read stdin to EOF finish.
-            let _ = stdin.write_all(serde_json::to_string(args)?.as_bytes()).await;
+            let _ = stdin
+                .write_all(serde_json::to_string(args)?.as_bytes())
+                .await;
         }
-        let out = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
-            .await
-            .map_err(|_| anyhow!("plugin tool '{}' timed out after 60s", self.def.name))??;
+        let out =
+            tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
+                .await
+                .map_err(|_| anyhow!("plugin tool '{}' timed out after 60s", self.def.name))??;
         let stdout = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let detail = if stderr.trim().is_empty() { stdout.as_str() } else { stderr.trim() };
-            bail!("plugin tool '{}' failed ({}): {detail}", self.def.name, out.status);
+            let detail = if stderr.trim().is_empty() {
+                stdout.as_str()
+            } else {
+                stderr.trim()
+            };
+            bail!(
+                "plugin tool '{}' failed ({}): {detail}",
+                self.def.name,
+                out.status
+            );
         }
-        Ok(if stdout.is_empty() { "(no output)".into() } else { stdout })
+        Ok(if stdout.is_empty() {
+            "(no output)".into()
+        } else {
+            stdout
+        })
     }
 }
 
@@ -383,7 +402,11 @@ mod tests {
             },
             "test",
         );
-        let err = bad.execute(&Map::new(), &ctx).await.unwrap_err().to_string();
+        let err = bad
+            .execute(&Map::new(), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("nope"), "{err}");
     }
 }

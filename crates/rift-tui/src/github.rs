@@ -161,7 +161,10 @@ pub fn install() -> Result<()> {
 /// prompts in main.rs (this runs before any TUI exists).
 fn confirm_overwrite(path: &Path) -> bool {
     use std::io::Write;
-    eprint!("{} already exists. Overwrite it with the current template? [y/N] ", path.display());
+    eprint!(
+        "{} already exists. Overwrite it with the current template? [y/N] ",
+        path.display()
+    );
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     if std::io::stdin().read_line(&mut line).is_err() {
@@ -182,7 +185,10 @@ mod tests {
         assert!(WORKFLOW_YML.contains("startsWith(github.event.comment.body, '/rift')"));
         assert!(WORKFLOW_YML.contains("github.event.comment.author_association"));
         for assoc in ["OWNER", "MEMBER", "COLLABORATOR"] {
-            assert!(WORKFLOW_YML.contains(assoc), "missing {assoc} in the association gate");
+            assert!(
+                WORKFLOW_YML.contains(assoc),
+                "missing {assoc} in the association gate"
+            );
         }
         assert!(WORKFLOW_YML.contains("--output-format json --approve"));
         assert!(WORKFLOW_YML.contains("secrets.RIFT_HOST"));
