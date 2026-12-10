@@ -37,6 +37,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -714,26 +715,32 @@ struct NotesPopup {
     scroll: usize,
 }
 
-/// Hard-cut colored spans into visual lines of at most `width` chars, each
-/// prefixed with `indent`. The char under the cut keeps its color; span
-/// boundaries never shift.
+/// Hard-cut colored spans into visual lines of at most `width` display
+/// columns, each prefixed with `indent` (indent is not counted, matching the
+/// notes renderer). The char under the cut keeps its color; span boundaries
+/// never shift.
 fn cut_spans(spans: Vec<(Color, String)>, width: usize, indent: &str) -> Vec<Vec<(Color, String)>> {
+    let width = width.max(1);
     let mut out: Vec<Vec<(Color, String)>> = vec![];
     let mut cur: Vec<(Color, String)> = vec![(Color::Reset, indent.to_string())];
-    let mut cur_len = 0usize;
+    let mut cur_w = 0usize;
     for (color, text) in spans {
         let mut buf = String::new();
         for ch in text.chars() {
-            if cur_len >= width {
+            let cw = char_cells(ch);
+            // Flush when this char would overrun the line. A wide char that
+            // alone exceeds the width still gets placed (it can't be split).
+            let has_content = !buf.is_empty() || cur.len() > 1;
+            if has_content && cur_w + cw > width {
                 if !buf.is_empty() {
                     cur.push((color, std::mem::take(&mut buf)));
                 }
                 out.push(std::mem::take(&mut cur));
                 cur.push((Color::Reset, indent.to_string()));
-                cur_len = 0;
+                cur_w = 0;
             }
             buf.push(ch);
-            cur_len += 1;
+            cur_w += cw;
         }
         if !buf.is_empty() {
             cur.push((color, buf));
@@ -807,7 +814,7 @@ fn md_render_table(header: &str, body: &[&str], w: usize, t: &theme::Theme) -> V
         return vec![];
     }
     let mut widths: Vec<usize> = (0..cols)
-        .map(|i| rows.iter().map(|r| r.get(i).map_or(0, |c| c.chars().count())).max().unwrap_or(0).max(MIN_COL))
+        .map(|i| rows.iter().map(|r| r.get(i).map_or(0, |c| str_cells(c))).max().unwrap_or(0).max(MIN_COL))
         .collect();
     // Over-wide table: shave the widest column until it fits (or every
     // column is at the floor — then the pane hard-clips, which is fine).
@@ -823,12 +830,23 @@ fn md_render_table(header: &str, body: &[&str], w: usize, t: &theme::Theme) -> V
         let mut line = String::new();
         for (i, width) in widths.iter().enumerate() {
             let cell = cells.get(i).map(String::as_str).unwrap_or("");
-            let mut shown: String = cell.chars().take(*width).collect();
-            if shown.chars().count() < cell.chars().count() {
-                shown.pop();
-                shown.push('…');
+            let (mut shown, truncated) = trunc_cells(cell, *width);
+            if truncated {
+                // Leave a column for the ellipsis; never overrun the column.
+                let mut head = String::new();
+                let mut used = 0usize;
+                for ch in shown.chars() {
+                    let cw = char_cells(ch);
+                    if used + cw + 1 > *width {
+                        break;
+                    }
+                    head.push(ch);
+                    used += cw;
+                }
+                head.push('…');
+                shown = head;
             }
-            let pad = width.saturating_sub(shown.chars().count());
+            let pad = width.saturating_sub(str_cells(&shown));
             line.push_str(&shown);
             if i + 1 < cols {
                 line.push_str(&" ".repeat(pad + GAP));
@@ -928,9 +946,11 @@ fn md_inline_spans(line: &str, t: &theme::Theme) -> Vec<(Color, String)> {
     out
 }
 
-/// Word-wrap colored spans to `w` columns (greedy fill; a single word longer
-/// than the width is hard-cut). Space runs collapse at wrap points only.
+/// Word-wrap colored spans to `w` display columns (greedy fill; a single
+/// word longer than the width is hard-cut). Space runs collapse at wrap
+/// points only.
 fn wrap_spans(spans: &[(Color, String)], w: usize) -> Vec<Vec<(Color, String)>> {
+    let w = w.max(1);
     // Tokenize into (color, word) + implicit single-space separators.
     let mut words: Vec<(Color, String)> = Vec::new();
     for (color, text) in spans {
@@ -945,22 +965,23 @@ fn wrap_spans(spans: &[(Color, String)], w: usize) -> Vec<Vec<(Color, String)>> 
     let mut cur: Vec<(Color, String)> = Vec::new();
     let mut cur_w = 0usize;
     for (color, word) in words {
-        let wl = word.chars().count();
-        let sep = usize::from(!cur.is_empty());
-        if cur_w + sep + wl > w && !cur.is_empty() {
+        let wl = str_cells(&word);
+        if !cur.is_empty() && cur_w + 1 + wl > w {
             lines.push(std::mem::take(&mut cur));
             cur_w = 0;
         }
         if wl > w {
-            // Hard-cut an overlong word across lines.
+            // Hard-cut an overlong word across lines. This is the normal path
+            // for Chinese prose: CJK has no spaces, so a whole sentence is
+            // one "word".
             let mut restw = word.as_str();
-            while restw.chars().count() > w {
+            while str_cells(restw) > w {
                 let cut = floor_boundary(restw, w);
                 lines.push(vec![(color, restw[..cut].to_string())]);
                 restw = &restw[cut..];
             }
             cur.push((color, restw.to_string()));
-            cur_w = restw.chars().count();
+            cur_w = str_cells(restw);
             continue;
         }
         if !cur.is_empty() {
@@ -995,7 +1016,7 @@ fn wrap_spans(spans: &[(Color, String)], w: usize) -> Vec<Vec<(Color, String)>> 
 fn code_box_border(top: bool, label: &str, w: usize, border: Color) -> WrappedLine {
     let s = if top {
         let mut head = format!("╭─ {} ", if label.is_empty() { "code" } else { label });
-        let used = head.chars().count();
+        let used = str_cells(&head);
         if used < w {
             head.push_str(&"─".repeat(w - used));
         }
@@ -1015,15 +1036,47 @@ fn code_box_line(inner: Vec<(Color, String)>, border: Color) -> WrappedLine {
     WrappedLine { kind: Kind::Code, text, spans: Some(spans) }
 }
 
+/// Display columns a char occupies in the terminal grid (CJK/full-width and
+/// most emoji are 2, combining marks 0). Wrapping must use this, not
+/// `chars().count()`: prose is routinely Chinese.
+fn char_cells(c: char) -> usize {
+    UnicodeWidthChar::width(c).unwrap_or(0)
+}
+
+/// Display columns of a string.
+fn str_cells(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// Longest prefix of `s` no wider than `max` display columns, and whether
+/// anything was dropped.
+fn trunc_cells(s: &str, max: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = char_cells(ch);
+        if used + cw > max {
+            return (out, true);
+        }
+        out.push(ch);
+        used += cw;
+    }
+    (out, false)
+}
+
+/// Byte offset after the longest char prefix of `s` that fits in `max`
+/// display columns. Always consumes at least one char (hard-cut loops must
+/// make progress) and never splits a UTF-8 boundary.
 fn floor_boundary(s: &str, max: usize) -> usize {
-    if max >= s.len() {
-        return s.len();
+    let mut used = 0usize;
+    for (i, ch) in s.char_indices() {
+        let cw = char_cells(ch);
+        if i > 0 && used + cw > max {
+            return i;
+        }
+        used += cw;
     }
-    let mut i = max;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i.max(1) // always make progress even on a pathological boundary
+    s.len()
 }
 
 // ---- input cursor helpers (byte offsets, always on char boundaries) ----
@@ -1123,6 +1176,32 @@ mod tests {
         // Empty input is one row; height includes the two borders.
         assert_eq!(wrap_input("", 0, 4).0, vec![String::new()]);
         assert_eq!(input_height("", 0, 80), 3);
+    }
+
+    #[test]
+    fn sidebar_split_leaves_no_clipped_transcript_lines() {
+        // The real frame: right activity pane takes 36%, so the transcript
+        // wraps to the remaining inner width. With char-based measuring a
+        // CJK + inline-markup paragraph overflowed and the sidebar clipped
+        // it mid-character.
+        let mut app = App::new(String::new(), vec![], theme::DARK, std::path::PathBuf::from("."));
+        app.show_log = true;
+        app.transcript.push_block(
+            Kind::Assistant,
+            "VDO（dm-vdo）根本不是文件系统，它是 `device-mapper` 做的一个块层，插在块设备和文件系统之间。它上面可以随意叠加，而且现状并非\"都没实现\"。".into(),
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let pane_w = app.transcript.area.width as usize;
+        assert!(pane_w > 0 && pane_w < 120, "sidebar should shrink the pane");
+        for l in &app.transcript.wrapped {
+            assert!(
+                str_cells(&l.text) <= pane_w,
+                "line exceeds pane width {pane_w}: {:?} ({} cells)",
+                l.text,
+                str_cells(&l.text)
+            );
+        }
     }
 
     #[test]
@@ -1536,6 +1615,94 @@ mod tests {
         let spans = md_inline_spans("a `dangling and **half", &theme::DARK);
         let text: String = spans.iter().map(|(_, s)| s.as_str()).collect();
         assert_eq!(text, "a `dangling and **half");
+    }
+
+    #[test]
+    fn cjk_with_inline_markup_wraps_to_display_width() {
+        // Chinese prose is one long "word" (no spaces); with inline code or
+        // bold the span wrapper must count terminal cells (wide chars = 2),
+        // not chars — otherwise the line overruns the pane and gets clipped
+        // at the sidebar.
+        let spans = md_inline_spans(
+            "VDO（dm-vdo）根本不是文件系统，它是 `device-mapper` 模块，插在**块设备**和文件系统之间，上面可以随意叠加。",
+            &theme::DARK,
+        );
+        let w = 40;
+        let lines = wrap_spans(&spans, w);
+        assert!(lines.len() > 1, "long CJK prose must wrap");
+        for line in &lines {
+            let text: String = line.iter().map(|(_, s)| s.as_str()).collect();
+            assert!(
+                str_cells(&text) <= w,
+                "line exceeds {w} cells ({}): {text:?}",
+                str_cells(&text)
+            );
+        }
+        let joined: String =
+            lines.iter().flat_map(|l| l.iter().map(|(_, s)| s.as_str())).collect();
+        assert!(joined.contains("device-mapper") && joined.contains("块设备"));
+    }
+
+    #[test]
+    fn pane_wraps_cjk_assistant_text_to_pane_width() {
+        let mut p = Pane::new();
+        p.set_syntax(None);
+        p.push_block(
+            Kind::Assistant,
+            "结论：这不是\"文件系统 vs VDO\"的问题，而是**块层**与文件系统职责不同。VDO 维护自己独立的一套元数据（去重索引、压缩状态），对上层文件系统完全透明，还可以在块层自由做 CoW 和引用计数。".into(),
+        );
+        p.rebuild(40, &theme::DARK);
+        for l in &p.wrapped {
+            assert!(
+                str_cells(&l.text) <= 40,
+                "wrapped line exceeds pane: {:?} ({} cells)",
+                l.text,
+                str_cells(&l.text)
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_tables_fit_pane_width() {
+        let lines = md_render_table(
+            "| 方案 | 压缩 | 去重 |",
+            &["| VDO | ✅ | ✅ |", "| ZFS | ✅ | ✅ 块级（但 DDT 极耗内存） |"],
+            40,
+            &theme::DARK,
+        );
+        for l in &lines {
+            assert!(
+                str_cells(&l.text) <= 40,
+                "table line exceeds pane: {:?} ({} cells)",
+                l.text,
+                str_cells(&l.text)
+            );
+        }
+    }
+
+    #[test]
+    fn cut_spans_cuts_cjk_by_cells() {
+        let spans = vec![(Color::Green, "中文字符测试内容".to_string())];
+        let lines = cut_spans(spans, 5, "");
+        let text: String =
+            lines.iter().flat_map(|l| l.iter().map(|(_, s)| s.as_str())).collect();
+        assert_eq!(text, "中文字符测试内容");
+        for l in &lines {
+            let t: String = l.iter().map(|(_, s)| s.as_str()).collect();
+            assert!(str_cells(&t) <= 5, "{t:?} is {} cells", str_cells(&t));
+        }
+    }
+
+    #[test]
+    fn input_wraps_cjk_by_display_width() {
+        let (rows, cr, cc) = wrap_input("中文中文中文", 0, 5);
+        for r in &rows {
+            assert!(str_cells(r) <= 5, "{r:?} is {} cells", str_cells(r));
+        }
+        assert_eq!((cr, cc), (0, 0));
+        // Cursor after three chars lands on row 0's successor at column 2.
+        let (_, cr, cc) = wrap_input("中文中文中文", "中文中".len(), 5);
+        assert_eq!((cr, cc), (1, 2));
     }
 
     #[test]
@@ -2580,7 +2747,7 @@ fn input_content_width(term_width: u16) -> usize {
 fn wrap_input(input: &str, cursor_byte: usize, content_w: usize) -> (Vec<String>, usize, usize) {
     let w = content_w.max(1);
     let cursor = cursor_byte.min(input.len());
-    let cur_line = input[..cursor].matches('\n').count();
+    let cursor_line = input[..cursor].matches('\n').count();
     let line_start = input[..cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let cursor_char_col = input[line_start..cursor].chars().count();
 
@@ -2588,28 +2755,45 @@ fn wrap_input(input: &str, cursor_byte: usize, content_w: usize) -> (Vec<String>
     let mut cursor_row = 0;
     let mut cursor_col = 0;
     for (li, line) in input.split('\n').enumerate() {
-        let chars: Vec<char> = line.chars().collect();
         let base = rows.len();
-        let mut off = 0;
-        while off < chars.len() {
-            let end = (off + w).min(chars.len());
-            rows.push(chars[off..end].iter().collect());
-            off = end;
-        }
-        if chars.is_empty() {
-            rows.push(String::new());
-        }
-        if li == cur_line {
-            let seg = cursor_char_col / w;
-            if seg >= rows.len() - base {
-                // Cursor one past the last full-width segment — its own row.
-                rows.push(String::new());
-                cursor_row = rows.len() - 1;
-                cursor_col = 0;
-            } else {
-                cursor_row = base + seg;
-                cursor_col = cursor_char_col % w;
+        let mut row = String::new();
+        let mut used = 0usize;
+        let mut rel_row = 0usize;
+        let mut idx = 0usize;
+        let mut placed = false;
+        for ch in line.chars() {
+            if li == cursor_line && idx == cursor_char_col && !placed {
+                placed = true;
+                if used >= w && !row.is_empty() {
+                    // Cursor one past a full row — terminal-style wrap puts it
+                    // on a fresh row instead of past the edge.
+                    rows.push(std::mem::take(&mut row));
+                    rel_row += 1;
+                    used = 0;
+                }
+                cursor_row = base + rel_row;
+                cursor_col = used;
             }
+            let cw = char_cells(ch);
+            if used + cw > w && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                rel_row += 1;
+                used = 0;
+            }
+            row.push(ch);
+            used += cw;
+            idx += 1;
+        }
+        rows.push(std::mem::take(&mut row));
+        if !placed && li == cursor_line && idx == cursor_char_col {
+            // Cursor at end of line; a full row gets its own empty row.
+            if used >= w {
+                rows.push(String::new());
+                rel_row += 1;
+                used = 0;
+            }
+            cursor_row = base + rel_row;
+            cursor_col = used;
         }
     }
     if rows.is_empty() {
