@@ -599,8 +599,8 @@ impl Pane {
         // A streaming re-wrap can shrink the buffer under a live selection.
         let (l0, l1) = (l0.min(last), l1.min(last));
         let mut out = String::new();
-        for i in l0..=l1 {
-            let text = &self.wrapped[i].text;
+        for (i, wl) in self.wrapped.iter().enumerate().take(l1 + 1).skip(l0) {
+            let text = &wl.text;
             let n = text.chars().count();
             let from = if i == l0 { c0.min(n) } else { 0 };
             let to = if i == l1 { c1.min(n) } else { n };
