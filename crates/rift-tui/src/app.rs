@@ -543,8 +543,21 @@ impl Pane {
         }
         let rel = row.saturating_sub(self.area.y) as usize;
         let idx = (self.view_start() + rel).min(self.wrapped.len() - 1);
-        let len = self.wrapped[idx].text.chars().count();
-        (idx, (col.saturating_sub(self.area.x) as usize).min(len))
+        // The mouse reports terminal CELLS, but content positions are char
+        // indices: a CJK glyph takes two cells, so walking chars is required
+        // or the selection lands off by up to 2x on Chinese text.
+        let x = col.saturating_sub(self.area.x) as usize;
+        let mut used = 0usize;
+        let mut chars = 0usize;
+        for ch in self.wrapped[idx].text.chars() {
+            let cw = char_cells(ch);
+            if used + cw > x {
+                break;
+            }
+            used += cw;
+            chars += 1;
+        }
+        (idx, chars)
     }
 
     /// Start a selection at a screen cell (a bare click selects nothing).
@@ -1894,6 +1907,94 @@ mod tests {
     }
 
     #[test]
+    fn pane_pos_at_maps_cells_to_chars_for_cjk() {
+        let mut p = Pane::new();
+        p.set_syntax(None);
+        p.push_block(Kind::Assistant, "中文abc".into());
+        p.rebuild(40, &theme::DARK);
+        p.area = Rect { x: 0, y: 0, width: 40, height: 10 };
+        p.view_height = 10;
+        // Cells: 中 0-1, 文 2-3, a 4, b 5, c 6. A click inside a wide char
+        // snaps to its left edge instead of counting it as one column.
+        assert_eq!(p.pos_at(0, 0).1, 0);
+        assert_eq!(p.pos_at(1, 0).1, 0);
+        assert_eq!(p.pos_at(2, 0).1, 1);
+        assert_eq!(p.pos_at(4, 0).1, 2);
+        assert_eq!(p.pos_at(5, 0).1, 3);
+    }
+
+    #[test]
+    fn input_drag_selection_slices_bytes_without_soft_wrap_newlines() {
+        let mut app = App::new(String::new(), vec![], theme::DARK, std::path::PathBuf::from("."));
+        app.input = "abcdefghij".into();
+        app.cursor = app.input.len();
+        // Inner width 6 → content 4 → rows abcd | efgh | ij.
+        app.input_box = Rect { x: 0, y: 0, width: 6, height: 3 };
+        app.input_first_row = 0;
+        app.input_sel = Some((0, app.input.len()));
+        assert_eq!(app.input_selected_text().as_deref(), Some("abcdefghij"));
+        // The same selection mapped back from screen cells: row 1, after
+        // "efgh" (prefix cells + 4 content cells) → byte 8.
+        assert_eq!(app.input_offset_at(2 + 4, 1), 8);
+    }
+
+    #[test]
+    fn input_selection_maps_cells_to_bytes_for_cjk() {
+        let mut app = App::new(String::new(), vec![], theme::DARK, std::path::PathBuf::from("."));
+        app.input = "中文abc".into();
+        app.cursor = app.input.len();
+        app.input_box = Rect { x: 0, y: 0, width: 40, height: 3 };
+        app.input_first_row = 0;
+        // The row renders as "❯ 中文abc": 2 prefix cells, then wide chars.
+        assert_eq!(app.input_offset_at(2, 0), 0); // before 中
+        assert_eq!(app.input_offset_at(4, 0), 3); // after 中
+        assert_eq!(app.input_offset_at(6, 0), 6); // after 文
+        app.input_sel = Some((0, app.input.len()));
+        assert_eq!(app.input_selected_text().as_deref(), Some("中文abc"));
+        // Clearing drops it.
+        assert!(app.clear_selection());
+        assert!(app.input_sel.is_none());
+        assert!(app.input_selected_text().is_none());
+    }
+
+    #[test]
+    fn selection_text_prefers_the_pane_and_covers_the_input() {
+        let mut app = App::new(String::new(), vec![], theme::DARK, std::path::PathBuf::from("."));
+        // No pane selection → the input selection is what a copy takes.
+        app.input = "draft".into();
+        app.cursor = app.input.len();
+        app.input_sel = Some((0, 5));
+        assert_eq!(app.selection_text().as_deref(), Some("draft"));
+        // A pane selection wins (the sidebar panes are checked first).
+        app.transcript.push_block(Kind::Assistant, "pane text".into());
+        app.transcript.rebuild(40, &theme::DARK);
+        app.transcript.sel = Some(Sel { anchor: (0, 0), cursor: (0, 4) });
+        assert_eq!(app.selection_text().as_deref(), Some("pane"));
+    }
+
+    #[test]
+    fn input_selection_renders_reversed_cells() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = App::new(String::new(), vec![], theme::DARK, std::path::PathBuf::from("."));
+        app.input = "你好".into();
+        app.cursor = app.input.len();
+        app.input_sel = Some((0, app.input.len()));
+        let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let b = app.input_box;
+        assert!(b.width > 0 && b.height > 0, "input box geometry missing");
+        let buf = term.backend().buffer();
+        // Both wide chars sit after the 2-cell "❯ " prefix and are reversed.
+        for x in [b.x + 2, b.x + 4] {
+            assert!(
+                buf[(x, b.y)].modifier.contains(Modifier::REVERSED),
+                "cell {x} not highlighted"
+            );
+        }
+    }
+
+    #[test]
     fn cut_spans_preserves_text_and_colors_across_cuts() {
         let spans = vec![
             (Color::Red, "let x".to_string()),
@@ -1974,6 +2075,14 @@ enum PaneId {
     Diff,
 }
 
+/// What the in-flight left-button drag is selecting: a pane's text or the
+/// input box's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    Pane(PaneId),
+    Input,
+}
+
 /// What the right-hand pane shows: the activity log or the live working-tree
 /// diff (Ctrl+D toggles).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2033,7 +2142,14 @@ struct App {
     /// the terminal's own selection works instead (Ctrl+T toggles).
     mouse_capture: bool,
     /// Pane a left-button drag started in, while the button is still down.
-    drag: Option<PaneId>,
+    drag: Option<Drag>,
+    /// Live drag-selection in the input box, as BYTE offsets into `input`
+    /// (anchor, cursor — unordered until read).
+    input_sel: Option<(usize, usize)>,
+    /// Input content rect (inside the border) and the first wrapped row
+    /// shown, both captured at draw time for mouse hit-testing.
+    input_box: Rect,
+    input_first_row: usize,
     /// When the in-flight turn/command started (drives the spinner + elapsed
     /// time so long prompt-processing waits visibly aren't a hang).
     turn_started: Option<Instant>,
@@ -2117,7 +2233,7 @@ impl App {
             history: vec![],
             history_idx: None,
             busy: false,
-            status: "Enter send · /help commands · drag to select+copy · Ctrl+L log · Esc cancel · /quit exit".into(),
+            status: "Enter send · /help commands · drag to select (release copies) · right-click copy · Ctrl+L log · Esc cancel · /quit exit".into(),
             cancel: None,
             quit: false,
             restart: false,
@@ -2130,6 +2246,9 @@ impl App {
             palette_off: false,
             mouse_capture: true,
             drag: None,
+            input_sel: None,
+            input_box: Rect::default(),
+            input_first_row: 0,
             turn_started: None,
             picker: None,
             answering: None,
@@ -2299,12 +2418,73 @@ impl App {
 
     /// Drop any live text selection; true when there was one to drop.
     fn clear_selection(&mut self) -> bool {
-        let had = self.transcript.sel.is_some() || self.log.sel.is_some() || self.diff.sel.is_some();
+        let had = self.transcript.sel.is_some()
+            || self.log.sel.is_some()
+            || self.diff.sel.is_some()
+            || self.input_sel.is_some();
         self.transcript.sel = None;
         self.log.sel = None;
         self.diff.sel = None;
+        self.input_sel = None;
         self.drag = None;
         had
+    }
+
+    /// The byte offset in `input` under a screen cell of the input pane.
+    fn input_offset_at(&self, col: u16, row: u16) -> usize {
+        let inner = self.input_box;
+        if inner.width == 0 || inner.height == 0 {
+            return self.input.len();
+        }
+        let w = (inner.width as usize).saturating_sub(2).max(1);
+        let rows = input_rows(&self.input, w);
+        let vis = row.saturating_sub(inner.y).min(inner.height.saturating_sub(1)) as usize;
+        let Some((text, start, end)) = rows.get(self.input_first_row + vis) else {
+            return self.input.len();
+        };
+        // The row renders as `❯ text` / `… text`: drop the 2-cell prefix.
+        let x = (col.saturating_sub(inner.x) as usize).saturating_sub(2);
+        let mut used = 0usize;
+        for (bi, ch) in text.char_indices() {
+            let cw = char_cells(ch);
+            if used + cw > x {
+                return start + bi;
+            }
+            used += cw;
+        }
+        *end
+    }
+
+    fn input_select_from(&mut self, col: u16, row: u16) {
+        let at = self.input_offset_at(col, row);
+        self.input_sel = Some((at, at));
+    }
+
+    fn input_select_to(&mut self, col: u16, row: u16) {
+        let at = self.input_offset_at(col, row);
+        if let Some(sel) = &mut self.input_sel {
+            sel.1 = at;
+        }
+    }
+
+    fn input_selected_text(&self) -> Option<String> {
+        let (x, y) = self.input_sel?;
+        let (a, b) = (x.min(y), x.max(y));
+        let (a, b) = (a.min(self.input.len()), b.min(self.input.len()));
+        if a >= b || !self.input.is_char_boundary(a) || !self.input.is_char_boundary(b) {
+            return None;
+        }
+        Some(self.input[a..b].to_string())
+    }
+
+    /// Whatever a copy gesture should take: the pane selection if there is
+    /// one, else the input selection.
+    fn selection_text(&self) -> Option<String> {
+        self.transcript
+            .selected_text()
+            .or_else(|| self.log.selected_text())
+            .or_else(|| self.diff.selected_text())
+            .or_else(|| self.input_selected_text())
     }
 
     /// Whichever pane the right-hand slot currently displays.
@@ -2738,6 +2918,34 @@ fn input_content_width(term_width: u16) -> usize {
     (term_width as usize).saturating_sub(4).max(1)
 }
 
+/// The input's wrapped rows WITH their byte ranges in the original text
+/// (`start..end`, newlines excluded). Same wrapping as `wrap_input`, but in
+/// byte space so a mouse selection can slice the raw text without injecting
+/// newlines at soft wraps.
+fn input_rows(input: &str, w: usize) -> Vec<(String, usize, usize)> {
+    let w = w.max(1);
+    let mut rows: Vec<(String, usize, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    for line in input.split('\n') {
+        let mut row = String::new();
+        let mut start = line_start;
+        let mut used = 0usize;
+        for (bi, ch) in line.char_indices() {
+            let cw = char_cells(ch);
+            if used + cw > w && !row.is_empty() {
+                rows.push((std::mem::take(&mut row), start, line_start + bi));
+                start = line_start + bi;
+                used = 0;
+            }
+            row.push(ch);
+            used += cw;
+        }
+        rows.push((std::mem::take(&mut row), start, line_start + line.len()));
+        line_start += line.len() + 1;
+    }
+    rows
+}
+
 /// Wrap the input to `content_w` columns, returning the display rows (prefix
 /// excluded) plus the cursor's (row, column) among them. Every logical line
 /// (split on '\n') hard-wraps into chunks of `content_w`; a cursor sitting
@@ -3165,6 +3373,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let input_block = Block::bordered().title(input_title).border_style(unfocused_style);
     let input_inner = input_block.inner(input_area);
     frame.render_widget(input_block, input_area);
+    app.input_box = input_inner;
     app.cursor = app.cursor.min(app.input.len());
     // Wrap to the pane width so long lines fold instead of running off the
     // right edge; the visible window scrolls to keep the cursor in view.
@@ -3172,25 +3381,53 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let (rows, cursor_row, cursor_col) = wrap_input(&app.input, app.cursor, content_w);
     let visible = (input_inner.height as usize).max(1);
     let start = if cursor_row >= visible { cursor_row + 1 - visible } else { 0 };
+    app.input_first_row = start;
+    // Byte ranges per row, needed only to paint a live drag-selection.
+    let sel_rows = app.input_sel.map(|_| input_rows(&app.input, content_w));
+    let spand = |s: String, rev: bool| -> Span<'static> {
+        if rev {
+            Span::styled(s, Style::default().add_modifier(Modifier::REVERSED))
+        } else {
+            Span::raw(s)
+        }
+    };
     let mut lines: Vec<Line> = Vec::new();
     for (i, row) in rows.iter().enumerate().skip(start).take(visible) {
         // ❯ marks the very first row; every wrap/continuation row gets ….
         let prefix = if i == 0 { "❯ " } else { "… " };
         let mut spans = vec![Span::styled(prefix, Style::default().fg(t.accent))];
-        if i == cursor_row {
-            let chars: Vec<char> = row.chars().collect();
-            let split = cursor_col.min(chars.len());
-            let before: String = chars[..split].iter().collect();
-            let (under, after) = if split < chars.len() {
-                (chars[split].to_string(), chars[split + 1..].iter().collect::<String>())
-            } else {
-                (" ".to_string(), String::new())
-            };
-            spans.push(Span::raw(before));
-            spans.push(Span::styled(under, Style::default().add_modifier(Modifier::REVERSED)));
-            spans.push(Span::raw(after));
-        } else {
-            spans.push(Span::raw(row.clone()));
+        let n = row.chars().count();
+        // Selected char range within this row (byte range → char offsets).
+        let sel = sel_rows.as_ref().and_then(|sr| {
+            let (text, s, e) = sr.get(i)?;
+            let (x, y) = app.input_sel?;
+            let (a, b) = (x.min(y), x.max(y));
+            let lo = a.max(*s).min(*e);
+            let hi = b.max(*s).min(*e);
+            let from = text.get(..lo.checked_sub(*s)?)?.chars().count();
+            let to = text.get(..hi.saturating_sub(*s).min(text.len()))?.chars().count();
+            (from < to).then_some((from, to))
+        });
+        let cursor_at = (i == cursor_row).then_some(cursor_col.min(n));
+        let reversed = |ci: usize| {
+            sel.is_some_and(|(f, t)| ci >= f && ci < t) || cursor_at == Some(ci)
+        };
+        let mut run = String::new();
+        let mut run_rev = false;
+        for (ci, ch) in row.chars().enumerate() {
+            let rev = reversed(ci);
+            if rev != run_rev && !run.is_empty() {
+                spans.push(spand(std::mem::take(&mut run), run_rev));
+            }
+            run_rev = rev;
+            run.push(ch);
+        }
+        if !run.is_empty() {
+            spans.push(spand(run, run_rev));
+        }
+        if cursor_at == Some(n) {
+            // Cursor one past the last char: a reversed blank cell.
+            spans.push(spand(" ".to_string(), true));
         }
         lines.push(Line::from(spans));
     }
@@ -3542,6 +3779,26 @@ fn paste_clipboard(fx: &mpsc::UnboundedSender<UiEffect>) {
                 "no clipboard tool — install wl-clipboard, xclip, or xsel".to_string()
             },
         ));
+    });
+}
+
+/// Copy a finished selection off the UI thread (the helpers shell out) and
+/// report which clipboard it landed in. Both gestures — right-click and
+/// releasing a drag — go through here.
+fn copy_selection(fx: &mpsc::UnboundedSender<UiEffect>, text: String) {
+    let fx = fx.clone();
+    tokio::spawn(async move {
+        let chars = text.chars().count();
+        let msg = match crate::clipboard::copy_via_tool(&text).await {
+            Some(tool) => {
+                format!("copied {chars} chars (via {tool}) — Esc clears the selection")
+            }
+            None => {
+                let _ = fx.send(UiEffect::Osc52(text));
+                format!("sent {chars} chars to the terminal clipboard (OSC 52)")
+            }
+        };
+        let _ = fx.send(UiEffect::Status(msg));
     });
 }
 
@@ -4362,6 +4619,21 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
             match input_event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     needs_redraw = true;
+                    // Typing invalidates the byte offsets of an input
+                    // drag-selection — the text shifts under them.
+                    if app.input_sel.is_some()
+                        && !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(
+                            key.code,
+                            KeyCode::Char(_)
+                                | KeyCode::Backspace
+                                | KeyCode::Delete
+                                | KeyCode::Enter
+                                | KeyCode::Tab
+                        )
+                    {
+                        app.input_sel = None;
+                    }
                     // Is this key part of a paste rather than a keystroke?
                     // Windows has no bracketed paste (crossterm reads console
                     // records, not VT sequences), so a pasted block arrives as
@@ -5214,6 +5486,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                     // so embedded newlines never act as Enter presses mid-paste.
                     // Terminals encode paste newlines as \r — normalize to \n.
                     let data = data.replace("\r\n", "\n").replace('\r', "\n");
+                    app.input_sel = None;
                     app.input.insert_str(app.cursor, &data);
                     app.cursor += data.len();
                     app.palette_off = false;
@@ -5255,24 +5528,33 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                             }
                             needs_redraw = true;
                         }
-                        // Right-click pastes, the way a terminal's own context
-                        // menu does. Mouse capture takes the click away from the
-                        // terminal, so with capture on (the default) the TUI has
-                        // to answer it — otherwise the gesture just dies here.
+                        // Right-click copies the live selection, else pastes —
+                        // the terminal's own gesture, which the TUI must
+                        // answer while it holds mouse capture.
                         MouseEventKind::Down(MouseButton::Right) => {
-                            app.status = "reading clipboard…".into();
-                            paste_clipboard(&fx_ui);
+                            if let Some(text) = app.selection_text() {
+                                copy_selection(&fx_ui, text);
+                            } else {
+                                app.status = "nothing selected — drag to select, right-click to copy; pasting".into();
+                                paste_clipboard(&fx_ui);
+                            }
                             needs_redraw = true;
                         }
-                        // Drag to select text inside a pane, copied on release
-                        // — the panes sit side by side, so the terminal's own
+                        // Drag to select text inside a pane or the input box.
+                        // The panes sit side by side, so the terminal's own
                         // selection would splice both columns of every row
-                        // together. Selecting one pane's text needs the TUI's
-                        // help; Ctrl+T still hands selection back to the
-                        // terminal for anyone who prefers it.
+                        // together; selecting one region needs the TUI's help.
+                        // Ctrl+T still hands selection back to the terminal.
                         MouseEventKind::Down(MouseButton::Left) => {
                             app.clear_selection();
-                            if let Some(id) = app.pane_at(mouse.column, mouse.row) {
+                            let in_input = app.input_box.contains(Position {
+                                x: mouse.column,
+                                y: mouse.row,
+                            });
+                            if in_input {
+                                app.input_select_from(mouse.column, mouse.row);
+                                app.drag = Some(Drag::Input);
+                            } else if let Some(id) = app.pane_at(mouse.column, mouse.row) {
                                 // Clicking a pane focuses it, so the keyboard
                                 // (PageUp, End) follows the mouse.
                                 app.focus = match id {
@@ -5280,47 +5562,49 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                     PaneId::Log | PaneId::Diff => Focus::Log,
                                 };
                                 app.pane(id).select_from(mouse.column, mouse.row);
-                                app.drag = Some(id);
+                                app.drag = Some(Drag::Pane(id));
                             }
                             needs_redraw = true;
                         }
                         MouseEventKind::Drag(MouseButton::Left) => {
-                            if let Some(id) = app.drag {
-                                let pane = app.pane(id);
-                                // Dragging past an edge scrolls the pane, so a
-                                // selection can run past one screenful.
-                                // `.max(top)` keeps the clamp below well-formed
-                                // if the layout collapsed the pane mid-drag
-                                // (Ctrl+L, a resize) — an inverted range panics.
-                                let top = pane.area.y;
-                                let bottom = pane.area.bottom().saturating_sub(1).max(top);
-                                if mouse.row < top {
-                                    pane.scroll_up(1);
-                                } else if mouse.row > bottom {
-                                    pane.scroll_down(1);
+                            match app.drag {
+                                Some(Drag::Pane(id)) => {
+                                    let pane = app.pane(id);
+                                    // Dragging past an edge scrolls the pane, so a
+                                    // selection can run past one screenful.
+                                    // `.max(top)` keeps the clamp below well-formed
+                                    // if the layout collapsed the pane mid-drag
+                                    // (Ctrl+L, a resize) — an inverted range panics.
+                                    let top = pane.area.y;
+                                    let bottom = pane.area.bottom().saturating_sub(1).max(top);
+                                    if mouse.row < top {
+                                        pane.scroll_up(1);
+                                    } else if mouse.row > bottom {
+                                        pane.scroll_down(1);
+                                    }
+                                    pane.select_to(mouse.column, mouse.row.clamp(top, bottom));
+                                    needs_redraw = true;
                                 }
-                                pane.select_to(mouse.column, mouse.row.clamp(top, bottom));
-                                needs_redraw = true;
+                                Some(Drag::Input) => {
+                                    let b = app.input_box;
+                                    if b.width > 0 && b.height > 0 {
+                                        let col = mouse.column.clamp(b.x, b.right().saturating_sub(1));
+                                        let row = mouse.row.clamp(b.y, b.bottom().saturating_sub(1));
+                                        app.input_select_to(col, row);
+                                        needs_redraw = true;
+                                    }
+                                }
+                                None => {}
                             }
                         }
+                        // Releasing a drag copies it — the drag was deliberate
+                        // (the press cleared any old selection), so this can't
+                        // fire on a stale highlight. The highlight stays so a
+                        // right-click can copy again; Esc drops it.
                         MouseEventKind::Up(MouseButton::Left) => {
-                            if let Some(id) = app.drag.take() {
-                                if let Some(text) = app.pane(id).selected_text() {
-                                    let fx2 = fx_ui.clone();
-                                    tokio::spawn(async move {
-                                        let chars = text.chars().count();
-                                        let msg = match crate::clipboard::copy_via_tool(&text).await {
-                                            Some(tool) => format!("copied {chars} chars (via {tool}) — Esc clears the selection"),
-                                            None => {
-                                                let _ = fx2.send(UiEffect::Osc52(text));
-                                                format!("sent {chars} chars to the terminal clipboard (OSC 52)")
-                                            }
-                                        };
-                                        // Status only: a Done here would reset
-                                        // the busy state of a turn running
-                                        // while the user selects text.
-                                        let _ = fx2.send(UiEffect::Status(msg));
-                                    });
+                            if app.drag.take().is_some() {
+                                if let Some(text) = app.selection_text() {
+                                    copy_selection(&fx_ui, text);
                                 }
                                 needs_redraw = true;
                             }
