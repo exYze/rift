@@ -64,8 +64,16 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// consumers feature-detect instead of probing (an unknown command would
 /// land a user-visible warning in their chat).
 const COMMANDS: &[&str] = &[
-    "hello", "prompt", "answer", "edit_decision", "cancel", "undo", "list_sessions",
-    "list_models", "set_model", "set_approval",
+    "hello",
+    "prompt",
+    "answer",
+    "edit_decision",
+    "cancel",
+    "undo",
+    "list_sessions",
+    "list_models",
+    "set_model",
+    "set_approval",
 ];
 
 /// One event object per stdout line, flushed immediately — the consumer on
@@ -82,7 +90,9 @@ fn event_json(ev: &AgentEvent) -> Value {
         AgentEvent::Iteration(i) => json!({"event": "iteration", "n": i}),
         AgentEvent::Thinking(t) => json!({"event": "thinking", "text": t}),
         AgentEvent::Content(c) => json!({"event": "content", "text": c}),
-        AgentEvent::ToolStart { name, args } => json!({"event": "tool_start", "name": name, "args": args}),
+        AgentEvent::ToolStart { name, args } => {
+            json!({"event": "tool_start", "name": name, "args": args})
+        }
         AgentEvent::ToolResult { name, ok, preview } => {
             json!({"event": "tool_result", "name": name, "ok": ok, "preview": preview})
         }
@@ -101,8 +111,15 @@ fn event_json(ev: &AgentEvent) -> Value {
             "event": "plan",
             "items": items.iter().map(|p| json!({"text": p.text, "done": p.done})).collect::<Vec<_>>(),
         }),
-        AgentEvent::TaskStarted { id, label } => json!({"event": "task_started", "id": id, "label": label}),
-        AgentEvent::TaskFinished { id, label, ok, preview } => {
+        AgentEvent::TaskStarted { id, label } => {
+            json!({"event": "task_started", "id": id, "label": label})
+        }
+        AgentEvent::TaskFinished {
+            id,
+            label,
+            ok,
+            preview,
+        } => {
             json!({"event": "task_finished", "id": id, "label": label, "ok": ok, "preview": preview})
         }
         AgentEvent::Done(s) => json!({
@@ -118,6 +135,11 @@ fn event_json(ev: &AgentEvent) -> Value {
         }),
         AgentEvent::Context { used, limit } => {
             json!({"event": "context", "used": used, "limit": limit})
+        }
+        // --serve rejects prompts mid-turn, so nothing queues today; render
+        // as a plain info line should a consumer ever see one.
+        AgentEvent::QueuedDelivered { raw } => {
+            json!({"event": "info", "text": format!("delivered {} queued message(s) to the model", raw.len())})
         }
         // Additive (still protocol v1): consumers that don't know the event
         // ignore the line. added/removed are precomputed so slim renderers
@@ -181,7 +203,9 @@ fn session_list() -> Vec<Value> {
     let paths = SessionStore::list().unwrap_or_default();
     let mut out = Vec::new();
     for path in paths.into_iter().take(200) {
-        let Ok(saved) = SessionStore::load(&path) else { continue };
+        let Ok(saved) = SessionStore::load(&path) else {
+            continue;
+        };
         // Compaction summaries read as user messages but are not things the
         // user typed — they must not become titles or bump the turn count.
         let counts_as_user = |m: &&rift_ollama::Message| {
@@ -199,7 +223,15 @@ fn session_list() -> Vec<Value> {
             })
         });
         let title = titled
-            .map(|m| m.content.lines().next().unwrap_or("").chars().take(100).collect::<String>())
+            .map(|m| {
+                m.content
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(100)
+                    .collect::<String>()
+            })
             .unwrap_or_else(|| "(empty session)".into());
         let turns = saved.messages.iter().filter(counts_as_user).count();
         out.push(json!({
@@ -353,12 +385,17 @@ pub async fn run_serve(
                     })));
                     if let Err(e) = agent.run_turn(&prompt, &turn_ev, &cancel).await {
                         let _ = turn_ev.send(AgentEvent::Warning(format!("error: {e:#}")));
-                        let failed = TurnStats { ending: TurnEnding::Error, ..Default::default() };
+                        let failed = TurnStats {
+                            ending: TurnEnding::Error,
+                            ..Default::default()
+                        };
                         let _ = turn_ev.send(AgentEvent::Done(failed));
                     }
                     let plan = agent.ctx().plan_snapshot();
-                    if let Err(e) = store.save(&agent.cfg.model, &cwd_save, &agent.messages, &plan) {
-                        let _ = turn_ev.send(AgentEvent::Warning(format!("session save failed: {e:#}")));
+                    if let Err(e) = store.save(&agent.cfg.model, &cwd_save, &agent.messages, &plan)
+                    {
+                        let _ = turn_ev
+                            .send(AgentEvent::Warning(format!("session save failed: {e:#}")));
                     }
                     // Compact while the consumer renders the reply, not mid-turn.
                     agent.idle_compact(&turn_ev).await;
@@ -369,8 +406,9 @@ pub async fn run_serve(
                 ServeCmd::TrustPlugin(p) => {
                     let key = rift_core::plugins::trust_key(&p);
                     if let Err(e) = rift_core::config::trust_hook(&key) {
-                        let _ = turn_ev
-                            .send(AgentEvent::Warning(format!("could not persist plugin approval: {e:#}")));
+                        let _ = turn_ev.send(AgentEvent::Warning(format!(
+                            "could not persist plugin approval: {e:#}"
+                        )));
                     }
                     let names: Vec<&str> = p.tools.iter().map(|t| t.name.as_str()).collect();
                     for tool in rift_core::plugins::tools_for(&p) {
@@ -401,7 +439,9 @@ pub async fn run_serve(
                 // serialized after any in-flight turn, since it mutates the
                 // agent.
                 ServeCmd::SetModel(arg) => {
-                    match crate::switch_model(&mut agent, &arg, &switch_host, &switch_providers).await {
+                    match crate::switch_model(&mut agent, &arg, &switch_host, &switch_providers)
+                        .await
+                    {
                         Ok(note) => {
                             if let Ok(mut m) = switch_addr.lock() {
                                 *m = arg.clone();
@@ -418,7 +458,8 @@ pub async fn run_serve(
                             let _ = turn_ev.send(AgentEvent::Context { used, limit });
                         }
                         Err(e) => {
-                            let _ = turn_ev.send(AgentEvent::Warning(format!("model switch failed: {e:#}")));
+                            let _ = turn_ev
+                                .send(AgentEvent::Warning(format!("model switch failed: {e:#}")));
                         }
                     }
                 }
@@ -481,7 +522,9 @@ pub async fn run_serve(
                 rift_ollama::Role::User if !rift_core::compact::is_context_note(m) => {
                     Some(json!({"role": "user", "text": m.content}))
                 }
-                rift_ollama::Role::Assistant if !m.content.is_empty() && m.tool_calls.is_empty() => {
+                rift_ollama::Role::Assistant
+                    if !m.content.is_empty() && m.tool_calls.is_empty() =>
+                {
                     Some(json!({"role": "assistant", "text": m.content}))
                 }
                 _ => None,
@@ -779,44 +822,88 @@ mod tests {
         use rift_core::PlanItem;
         let cases: Vec<(AgentEvent, Value)> = vec![
             (AgentEvent::Iteration(3), json!({"event":"iteration","n":3})),
-            (AgentEvent::Thinking("hm".into()), json!({"event":"thinking","text":"hm"})),
-            (AgentEvent::Content("hi".into()), json!({"event":"content","text":"hi"})),
             (
-                AgentEvent::ToolStart { name: "read".into(), args: "{\"path\":\"x\"}".into() },
+                AgentEvent::Thinking("hm".into()),
+                json!({"event":"thinking","text":"hm"}),
+            ),
+            (
+                AgentEvent::Content("hi".into()),
+                json!({"event":"content","text":"hi"}),
+            ),
+            (
+                AgentEvent::ToolStart {
+                    name: "read".into(),
+                    args: "{\"path\":\"x\"}".into(),
+                },
                 json!({"event":"tool_start","name":"read","args":"{\"path\":\"x\"}"}),
             ),
             (
-                AgentEvent::ToolResult { name: "read".into(), ok: true, preview: "…".into() },
+                AgentEvent::ToolResult {
+                    name: "read".into(),
+                    ok: true,
+                    preview: "…".into(),
+                },
                 json!({"event":"tool_result","name":"read","ok":true,"preview":"…"}),
             ),
-            (AgentEvent::Info("i".into()), json!({"event":"info","text":"i"})),
-            (AgentEvent::Warning("w".into()), json!({"event":"warning","text":"w"})),
             (
-                AgentEvent::Plan(vec![PlanItem { text: "step".into(), done: false }]),
+                AgentEvent::Info("i".into()),
+                json!({"event":"info","text":"i"}),
+            ),
+            (
+                AgentEvent::Warning("w".into()),
+                json!({"event":"warning","text":"w"}),
+            ),
+            (
+                AgentEvent::Plan(vec![PlanItem {
+                    text: "step".into(),
+                    done: false,
+                }]),
                 json!({"event":"plan","items":[{"text":"step","done":false}]}),
             ),
             (
-                AgentEvent::SubAgentStarted { tag: "a1".into(), model: "m".into(), label: "l".into() },
+                AgentEvent::SubAgentStarted {
+                    tag: "a1".into(),
+                    model: "m".into(),
+                    label: "l".into(),
+                },
                 json!({"event":"subagent_started","tag":"a1","model":"m","label":"l"}),
             ),
             (
-                AgentEvent::SubAgentActivity { tag: "a1".into(), text: "t".into(), warn: false },
+                AgentEvent::SubAgentActivity {
+                    tag: "a1".into(),
+                    text: "t".into(),
+                    warn: false,
+                },
                 json!({"event":"subagent","tag":"a1","text":"t","warn":false}),
             ),
             (
-                AgentEvent::SubAgentFinished { tag: "a1".into(), steps: 4 },
+                AgentEvent::SubAgentFinished {
+                    tag: "a1".into(),
+                    steps: 4,
+                },
                 json!({"event":"subagent_finished","tag":"a1","steps":4}),
             ),
             (
-                AgentEvent::TaskStarted { id: 1, label: "cargo test".into() },
+                AgentEvent::TaskStarted {
+                    id: 1,
+                    label: "cargo test".into(),
+                },
                 json!({"event":"task_started","id":1,"label":"cargo test"}),
             ),
             (
-                AgentEvent::TaskFinished { id: 1, label: "cargo test".into(), ok: true, preview: "ok".into() },
+                AgentEvent::TaskFinished {
+                    id: 1,
+                    label: "cargo test".into(),
+                    ok: true,
+                    preview: "ok".into(),
+                },
                 json!({"event":"task_finished","id":1,"label":"cargo test","ok":true,"preview":"ok"}),
             ),
             (
-                AgentEvent::Context { used: 10, limit: 100 },
+                AgentEvent::Context {
+                    used: 10,
+                    limit: 100,
+                },
                 json!({"event":"context","used":10,"limit":100}),
             ),
             (
@@ -857,9 +944,22 @@ mod tests {
     /// entries may be added within v1, never removed or renamed.
     #[test]
     fn ready_commands_cover_the_v1_set() {
-        for cmd in ["hello", "prompt", "answer", "edit_decision", "cancel", "undo",
-                    "list_sessions", "list_models", "set_model", "set_approval"] {
-            assert!(COMMANDS.contains(&cmd), "command '{cmd}' missing from ready.commands");
+        for cmd in [
+            "hello",
+            "prompt",
+            "answer",
+            "edit_decision",
+            "cancel",
+            "undo",
+            "list_sessions",
+            "list_models",
+            "set_model",
+            "set_approval",
+        ] {
+            assert!(
+                COMMANDS.contains(&cmd),
+                "command '{cmd}' missing from ready.commands"
+            );
         }
     }
 

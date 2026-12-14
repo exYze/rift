@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use rift_provider::{
-    extract_textual_tool_calls, is_transport_error, ChatOptions, ChatRequest, Message, Provider, Role,
-    StreamDelta,
+    extract_textual_tool_calls, is_transport_error, ChatOptions, ChatRequest, Message, Provider,
+    Role, StreamDelta,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -164,8 +164,15 @@ pub enum AgentEvent {
     Iteration(usize),
     Thinking(String),
     Content(String),
-    ToolStart { name: String, args: String },
-    ToolResult { name: String, ok: bool, preview: String },
+    ToolStart {
+        name: String,
+        args: String,
+    },
+    ToolResult {
+        name: String,
+        ok: bool,
+        preview: String,
+    },
     /// Informational note (compaction activity, budget state) — not a problem.
     Info(String),
     Warning(String),
@@ -173,25 +180,53 @@ pub enum AgentEvent {
     Plan(Vec<crate::tools::PlanItem>),
     /// A write/edit was applied: the file and a capped ± preview of the
     /// change, so frontends can render a red/green diff in the transcript.
-    EditDiff { path: String, diff: Vec<String> },
+    EditDiff {
+        path: String,
+        diff: Vec<String>,
+    },
     /// A delegated sub-agent (the `task` tool) started. `tag` names its
     /// lane for frontends that group per-agent activity ("agent 1" for
     /// foreground fan-outs; background agents announce via TaskStarted and
     /// carry a "task #id" tag on their activity instead).
-    SubAgentStarted { tag: String, model: String, label: String },
+    SubAgentStarted {
+        tag: String,
+        model: String,
+        label: String,
+    },
     /// One preformatted line of a sub-agent's activity (tool calls,
     /// warnings) — content/thinking streams are not forwarded.
-    SubAgentActivity { tag: String, text: String, warn: bool },
+    SubAgentActivity {
+        tag: String,
+        text: String,
+        warn: bool,
+    },
     /// A sub-agent's turn ended; its report goes to the parent agent (or
     /// the task output buffer), not through this event.
-    SubAgentFinished { tag: String, steps: usize },
+    SubAgentFinished {
+        tag: String,
+        steps: usize,
+    },
     /// A background task (bash run_in_background / background sub-agent)
     /// started. Flows through the session-wide notify channel, so it can
     /// arrive outside any turn.
-    TaskStarted { id: u64, label: String },
+    TaskStarted {
+        id: u64,
+        label: String,
+    },
     /// A background task finished on its own (kills are silent). `preview`
     /// is the output tail (shell) or final report (agent), capped ~1KB.
-    TaskFinished { id: u64, label: String, ok: bool, preview: String },
+    TaskFinished {
+        id: u64,
+        label: String,
+        ok: bool,
+        preview: String,
+    },
+    /// Messages the user typed while the turn was running were handed to
+    /// the model at a tool-call boundary (see InputQueue). `raw` is what
+    /// the user typed for each delivered entry, oldest first.
+    QueuedDelivered {
+        raw: Vec<String>,
+    },
     /// Turn finished (success or abort); always the final event of a turn.
     Done(TurnStats),
     /// Context-window occupancy: estimated tokens the conversation holds
@@ -200,7 +235,86 @@ pub enum AgentEvent {
     /// once at startup so resumed sessions show their fill level, and by
     /// the agent itself right after a mid-turn compaction, so the gauge
     /// drops then instead of at the next turn end.
-    Context { used: u64, limit: u64 },
+    Context {
+        used: u64,
+        limit: u64,
+    },
+}
+
+/// One message the user typed while a turn was running.
+#[derive(Clone, Debug, Default)]
+pub struct QueuedInput {
+    /// What the model receives (@-mentions expanded).
+    pub text: String,
+    /// What the user typed — echoed when delivered, restored on Esc.
+    pub raw: String,
+    /// Images attached to this message (data URLs); they travel with it.
+    pub images: Vec<String>,
+}
+
+/// Messages the user sends while a turn is running. The frontend pushes;
+/// the agent drains the queue at the next tool-call boundary and hands the
+/// messages to the model mid-turn. Whatever is still queued when the turn
+/// ends is the frontend's to send as the next turn (drain it after Done).
+#[derive(Clone, Default)]
+pub struct InputQueue(Arc<std::sync::Mutex<Vec<QueuedInput>>>);
+
+impl InputQueue {
+    pub fn push(&self, input: QueuedInput) {
+        if let Ok(mut q) = self.0.lock() {
+            q.push(input);
+        }
+    }
+
+    pub fn take_all(&self) -> Vec<QueuedInput> {
+        self.0
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Prefix of the user-role message a batch of queued input becomes mid-turn.
+const QUEUED_NOTE: &str =
+    "[the user sent this while you were working — take it into account now; it may \
+                           redirect, refine, or add to the current task]";
+
+/// Prefix of the note an Esc-cancelled turn adds to the next user message.
+const ESC_NOTE: &str = "[note: the user pressed Esc";
+
+/// The user-role message a batch of queued input becomes mid-turn.
+fn queued_message(queued: &[QueuedInput]) -> Message {
+    let texts: Vec<&str> = queued.iter().map(|q| q.text.as_str()).collect();
+    let mut msg = Message::user(format!("{QUEUED_NOTE}\n\n{}", texts.join("\n\n")));
+    msg.images = queued
+        .iter()
+        .flat_map(|q| q.images.iter().cloned())
+        .collect();
+    msg
+}
+
+/// A stored user message without the bookkeeping note the agent prefixed
+/// (Esc interrupt, mid-turn delivery) — the text the user actually sent,
+/// for resumed transcripts and exports.
+pub fn user_sent_text(content: &str) -> &str {
+    if let Some(rest) = content.strip_prefix(QUEUED_NOTE) {
+        return rest.trim_start_matches('\n');
+    }
+    match content.strip_prefix(ESC_NOTE) {
+        Some(rest) => rest
+            .split_once("]\n\n")
+            .map(|(_, real)| real)
+            .unwrap_or(content),
+        None => content,
+    }
 }
 
 pub struct Agent {
@@ -233,10 +347,18 @@ pub struct Agent {
     /// automatic compaction stops attempting summaries (earlier stages still
     /// run, so the budget stays enforced); a success or `/compact` resets it.
     compact_failures: u32,
+    /// Mid-turn user input (see InputQueue); shared with the frontend.
+    queue: InputQueue,
 }
 
 impl Agent {
-    pub fn new(client: Arc<dyn Provider>, cfg: AgentConfig, registry: ToolRegistry, ctx: ToolCtx, system_prompt: String) -> Self {
+    pub fn new(
+        client: Arc<dyn Provider>,
+        cfg: AgentConfig,
+        registry: ToolRegistry,
+        ctx: ToolCtx,
+        system_prompt: String,
+    ) -> Self {
         Self {
             client,
             cfg,
@@ -250,6 +372,7 @@ impl Agent {
             turn_marks: vec![],
             pre_compact: None,
             compact_failures: 0,
+            queue: InputQueue::default(),
         }
     }
 
@@ -264,6 +387,12 @@ impl Agent {
     /// Re-arms automatic summarization after a run of failures.
     pub fn note_compact_success(&mut self) {
         self.compact_failures = 0;
+    }
+
+    /// Handle for queueing user input while a turn runs (frontends clone
+    /// it before the agent moves onto its task).
+    pub fn input_queue(&self) -> InputQueue {
+        self.queue.clone()
     }
 
     /// How many turns /rewind can currently reach back.
@@ -375,9 +504,11 @@ impl Agent {
         if !fits {
             return est;
         }
-        let Some(at) = self.messages.iter().position(|m| {
-            m.role == Role::User && m.content.starts_with(compact::SUMMARY_PREFIX)
-        }) else {
+        let Some(at) = self
+            .messages
+            .iter()
+            .position(|m| m.role == Role::User && m.content.starts_with(compact::SUMMARY_PREFIX))
+        else {
             return est;
         };
         let files = msg.content.matches("\n### ").count();
@@ -410,7 +541,8 @@ impl Agent {
             return true;
         }
         let touched = compact::prune_old_turns(&mut self.messages);
-        let est2 = compact::estimate_prompt_tokens(&self.messages, tools_overhead, self.calibration);
+        let est2 =
+            compact::estimate_prompt_tokens(&self.messages, tools_overhead, self.calibration);
         if touched > 0 {
             counters.compact_prunes += 1;
             let _ = tx.send(AgentEvent::Info(format!(
@@ -421,7 +553,10 @@ impl Agent {
         }
         if !compact::compact_due(est2, self.cfg.num_ctx) {
             // Pruning alone brought it back under the line — show the drop.
-            let _ = tx.send(AgentEvent::Context { used: est2, limit: self.cfg.num_ctx });
+            let _ = tx.send(AgentEvent::Context {
+                used: est2,
+                limit: self.cfg.num_ctx,
+            });
             return true;
         }
         let plan = self.ctx.plan_snapshot();
@@ -470,7 +605,8 @@ impl Agent {
                     self.compact_failures += 1;
                     let _ = tx.send(AgentEvent::Warning(format!(
                         "summarization failed ({e}); continuing pruned ({}/{})",
-                        self.compact_failures, compact::MAX_SUMMARY_FAILURES
+                        self.compact_failures,
+                        compact::MAX_SUMMARY_FAILURES
                     )));
                 }
             }
@@ -478,13 +614,18 @@ impl Agent {
         // The rebuild keeps the current turn verbatim — if that alone keeps
         // the prompt over the line, the turn's earlier tool outputs are the
         // only bulk left to give back.
-        let mut est3 = compact::estimate_prompt_tokens(&self.messages, tools_overhead, self.calibration);
+        let mut est3 =
+            compact::estimate_prompt_tokens(&self.messages, tools_overhead, self.calibration);
         if compact::compact_due(est3, self.cfg.num_ctx) {
             let elided = compact::prune_current_turn_outputs(&mut self.messages);
             if elided > 0 {
                 counters.compact_prunes += 1;
                 let before = est3;
-                est3 = compact::estimate_prompt_tokens(&self.messages, tools_overhead, self.calibration);
+                est3 = compact::estimate_prompt_tokens(
+                    &self.messages,
+                    tools_overhead,
+                    self.calibration,
+                );
                 let _ = tx.send(AgentEvent::Info(format!(
                     "context ~{}% full even after compacting — elided {elided} output(s) of earlier rounds in this turn, now ~{est3} tok",
                     compact::usage_pct(before, self.cfg.num_ctx)
@@ -497,13 +638,20 @@ impl Agent {
         // if it would push the prompt back over the line it just dropped
         // below.
         est3 = self.reattach_files_in_play(&attach_targets, est3, tx);
-        let how = if summarized { "history summarized" } else { "running on pruned history" };
+        let how = if summarized {
+            "history summarized"
+        } else {
+            "running on pruned history"
+        };
         let _ = tx.send(AgentEvent::Info(format!(
             "compacted: {how} — now ~{est3} tok ({}% of num_ctx)",
             compact::usage_pct(est3, self.cfg.num_ctx)
         )));
         // The gauge drops now, not at the next turn end.
-        let _ = tx.send(AgentEvent::Context { used: est3, limit: self.cfg.num_ctx });
+        let _ = tx.send(AgentEvent::Context {
+            used: est3,
+            limit: self.cfg.num_ctx,
+        });
         // A prompt can survive every stage still over the window (one huge
         // turn the rebuild keeps verbatim; a giant paste). Sending it would
         // only earn a provider-side rejection — stop the turn instead; the
@@ -526,8 +674,7 @@ impl Agent {
     /// finds the history already inside budget.
     pub async fn idle_compact(&mut self, tx: &UnboundedSender<AgentEvent>) {
         let tools = self.registry.tool_defs();
-        let overhead =
-            compact::estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default());
+        let overhead = compact::estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default());
         // Idle compaction is bookkeeping between turns; its compaction
         // counters aren't attributed to any turn's trace.
         let mut counters = FailureCounters::default();
@@ -605,8 +752,8 @@ impl Agent {
         // deliberate — the abandoned task must not be resumed on its own.
         let user_input: String = if std::mem::take(&mut self.interrupted) {
             format!(
-                "[note: the user pressed Esc to CANCEL your previous, incomplete turn. Treat that \
-                 interrupted task as abandoned — do NOT resume it unless this message asks you to.]\n\n{user_input}"
+                "{ESC_NOTE} to CANCEL your previous, incomplete turn. Treat that interrupted task as \
+                 abandoned — do NOT resume it unless this message asks you to.]\n\n{user_input}"
             )
         } else {
             user_input.to_string()
@@ -629,7 +776,8 @@ impl Agent {
         // /model and /host switches carry over to delegated agents. Only
         // refreshes where a frontend installed one — child agents and swarm
         // candidates stay without (no nested delegation).
-        self.ctx.refresh_subagent(self.client.clone(), self.cfg.clone());
+        self.ctx
+            .refresh_subagent(self.client.clone(), self.cfg.clone());
 
         let tools = self.registry.tool_defs();
         let known = self.registry.names();
@@ -666,8 +814,8 @@ impl Agent {
         // An explicit content request ("...in a code block", "do not use any
         // tools") disables the chat-only recovery machinery entirely — even
         // for headless work items, an answer in chat IS the deliverable.
-        let chat_output = prompt_wants_chat_output(user_input);
-        let actionable_prompt =
+        let mut chat_output = prompt_wants_chat_output(user_input);
+        let mut actionable_prompt =
             !chat_output && (self.cfg.always_task || prompt_looks_actionable(user_input));
 
         let tools_overhead =
@@ -709,7 +857,10 @@ impl Agent {
                 ));
             }
 
-            if !self.enforce_budget(tools_overhead, tx, &mut stats.failures).await {
+            if !self
+                .enforce_budget(tools_overhead, tx, &mut stats.failures)
+                .await
+            {
                 // Every compaction stage ran and the prompt still would not
                 // fit the window (the warning already told the user why).
                 stats.duration_ms = start.elapsed().as_millis();
@@ -719,9 +870,27 @@ impl Agent {
                 return Ok(stats);
             }
 
-            // The message view the request sends IS the stored history:
-            // obsolete reasoning was already dropped by the budget check.
-            let request_messages = self.messages.clone();
+            // Old turns' reasoning isn't needed for continuity — strip it
+            // from the request (not from stored history) to save context.
+            let last_user = self
+                .messages
+                .iter()
+                .rposition(|m| m.role == Role::User)
+                .unwrap_or(0);
+            let request_messages: Vec<Message> = self
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    if i < last_user && m.role == Role::Assistant && m.thinking.is_some() {
+                        let mut m = m.clone();
+                        m.thinking = None;
+                        m
+                    } else {
+                        m.clone()
+                    }
+                })
+                .collect();
             let unscaled_estimate =
                 compact::estimate_prompt_tokens(&request_messages, tools_overhead, 1.0);
 
@@ -730,13 +899,25 @@ impl Agent {
                 messages: request_messages,
                 // Final round: no tools, so the model can only answer in
                 // text (providers omit an empty list from the request).
-                tools: if final_iteration { vec![] } else { tools.clone() },
+                tools: if final_iteration {
+                    vec![]
+                } else {
+                    tools.clone()
+                },
                 stream: true,
                 // An empty-reply retry runs with reasoning off: the model
                 // just proved the thinking block will eat the whole output
                 // budget. A set effort implies thinking on — drop it too.
-                think: if think_off { Some(false) } else { self.cfg.think },
-                effort: if think_off { None } else { self.cfg.effort.clone() },
+                think: if think_off {
+                    Some(false)
+                } else {
+                    self.cfg.think
+                },
+                effort: if think_off {
+                    None
+                } else {
+                    self.cfg.effort.clone()
+                },
                 keep_alive: Some("10m".into()),
                 options: Some(ChatOptions {
                     num_ctx: Some(self.cfg.num_ctx),
@@ -793,16 +974,20 @@ impl Agent {
                         let _ = tx.send(AgentEvent::Warning(format!(
                             "connection lost before any output — retrying ({attempt}/{STREAM_ATTEMPTS})…"
                         )));
-                        let delay =
-                            Duration::from_millis(STREAM_RETRY_DELAY_MS << (attempt - 2));
+                        let delay = Duration::from_millis(STREAM_RETRY_DELAY_MS << (attempt - 2));
                         let backoff = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => false,
                             _ = tokio::time::sleep(delay) => true,
                         };
                         if !backoff {
-                            return Ok(self
-                                .finish_cancelled(stats, start, user_input, &tool_records, tx));
+                            return Ok(self.finish_cancelled(
+                                stats,
+                                start,
+                                user_input,
+                                &tool_records,
+                                tx,
+                            ));
                         }
                     }
                     Err(e) => {
@@ -838,7 +1023,9 @@ impl Agent {
             let cleaned = strip_template_tokens(&msg.content);
             if cleaned != msg.content.trim() {
                 stats.failures.template_strips += 1;
-                let _ = tx.send(AgentEvent::Warning("stripped leaked template tokens from output".into()));
+                let _ = tx.send(AgentEvent::Warning(
+                    "stripped leaked template tokens from output".into(),
+                ));
                 msg.content = cleaned;
             }
 
@@ -902,7 +1089,12 @@ impl Agent {
                 // code) — either pure chat, or it explored with read-only
                 // tools and then "fixed" the task in its reply. Nudge once to
                 // apply for real.
-                if !final_iteration && !used_mutating && !nudged_apply && !chat_output && (content_has_code || actionable_prompt) {
+                if !final_iteration
+                    && !used_mutating
+                    && !nudged_apply
+                    && !chat_output
+                    && (content_has_code || actionable_prompt)
+                {
                     nudged_apply = true;
                     stats.failures.apply_nudges += 1;
                     let _ = tx.send(AgentEvent::Warning(
@@ -920,7 +1112,12 @@ impl Agent {
                 // the chat-only attempt entirely and retry greedily — at
                 // temperature 0 the model reliably follows the tool-calling
                 // instructions. Headless/swarm only (no human to confuse).
-                if !final_iteration && !used_tools && !retried_greedy && self.cfg.always_task && !chat_output {
+                if !final_iteration
+                    && !used_tools
+                    && !retried_greedy
+                    && self.cfg.always_task
+                    && !chat_output
+                {
                     retried_greedy = true;
                     nudged_apply = false;
                     stats.failures.greedy_retries += 1;
@@ -939,7 +1136,8 @@ impl Agent {
                         .unwrap_or(self.messages.len());
                     self.messages.truncate(cut);
                     let _ = tx.send(AgentEvent::Warning(
-                        "model never used tools on a work item; retrying the turn at temperature 0".into(),
+                        "model never used tools on a work item; retrying the turn at temperature 0"
+                            .into(),
                     ));
                     continue;
                 }
@@ -1008,13 +1206,18 @@ impl Agent {
                     continue;
                 }
 
-                let _ = tx.send(AgentEvent::ToolStart { name: canonical.clone(), args: args_json });
+                let _ = tx.send(AgentEvent::ToolStart {
+                    name: canonical.clone(),
+                    args: args_json,
+                });
 
                 let (ok, result) = match self.registry.get(&canonical) {
                     // Once cancelled, every remaining call gets a "cancelled"
                     // result so the assistant message's tool_calls all stay
                     // answered and the history remains valid.
-                    Some(_) if cancel.is_cancelled() => (false, "ERROR: cancelled by user".to_string()),
+                    Some(_) if cancel.is_cancelled() => {
+                        (false, "ERROR: cancelled by user".to_string())
+                    }
                     Some(tool) => {
                         tokio::select! {
                             biased;
@@ -1089,7 +1292,8 @@ impl Agent {
                 // `read` on an image succeeded — queue the bytes for a
                 // user-role note after this round so vision models can look.
                 if ok && canonical == "read" {
-                    if let Some(rel) = call.function.arguments.get("path").and_then(|v| v.as_str()) {
+                    if let Some(rel) = call.function.arguments.get("path").and_then(|v| v.as_str())
+                    {
                         let path = self.ctx.resolve(rel);
                         if let Some(mime) = crate::images::media_type(&path) {
                             if let Ok((url, kb)) = crate::images::data_url(&path) {
@@ -1154,6 +1358,40 @@ impl Agent {
                     plan_ping_in = PLAN_PING_EVERY;
                 }
             }
+
+            // Tool-call boundary: every call of this round has its result,
+            // so a user message can follow without breaking the sequence.
+            // Hand over what the user typed meanwhile — unless no round with
+            // tools is left to act on it (the budget-wrap final round has
+            // none); it then goes out as the next turn instead.
+            let last_tool_round = if budget_wrap {
+                self.cfg.max_iterations - 1
+            } else {
+                self.cfg.max_iterations
+            };
+            if iteration < last_tool_round {
+                let queued = self.queue.take_all();
+                if !queued.is_empty() {
+                    // The newest instruction decides how the reply should
+                    // land: a redirect to real work re-arms the apply nudge,
+                    // "just answer in chat" disarms it.
+                    for q in &queued {
+                        if prompt_wants_chat_output(&q.text) {
+                            chat_output = true;
+                            actionable_prompt = false;
+                        } else if prompt_looks_actionable(&q.text) {
+                            chat_output = false;
+                            actionable_prompt = true;
+                        }
+                    }
+                    // New direction from the user: the failure streak so far
+                    // says nothing about the redirected work.
+                    consecutive_fail = 0;
+                    self.messages.push(queued_message(&queued));
+                    let raw = queued.into_iter().map(|q| q.raw).collect();
+                    let _ = tx.send(AgentEvent::QueuedDelivered { raw });
+                }
+            }
         }
 
         stats.duration_ms = start.elapsed().as_millis();
@@ -1196,7 +1434,12 @@ fn plan_reminder(plan: &[PlanItem]) -> Option<String> {
     }
     if shown == 0 {
         // A single giant item: clip it rather than dropping the reminder.
-        let head: String = open[0].text.trim().chars().take(PLAN_REMINDER_MAX_CHARS / 2).collect();
+        let head: String = open[0]
+            .text
+            .trim()
+            .chars()
+            .take(PLAN_REMINDER_MAX_CHARS / 2)
+            .collect();
         text.push_str(&format!("- 1. {head}…\n"));
     } else if shown < open.len() {
         text.push_str(&format!("… (+{} more open item(s))\n", open.len() - shown));
@@ -1244,8 +1487,21 @@ fn prompt_looks_actionable(prompt: &str) -> bool {
     }
     let p = prompt.to_lowercase();
     const VERBS: &[&str] = &[
-        "fix", "implement", "add ", "refactor", "rename", "create", "write ", "update",
-        "change", "make ", "remove", "delete", "extend", "convert", "build ",
+        "fix",
+        "implement",
+        "add ",
+        "refactor",
+        "rename",
+        "create",
+        "write ",
+        "update",
+        "change",
+        "make ",
+        "remove",
+        "delete",
+        "extend",
+        "convert",
+        "build ",
     ];
     VERBS.iter().any(|v| p.contains(v))
 }
@@ -1254,7 +1510,9 @@ fn prompt_looks_actionable(prompt: &str) -> bool {
 /// `<|tool_response>`, `<|eot_id|>`) into their text. Strip them.
 fn strip_template_tokens(s: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"<\|[^<>]{0,48}>").unwrap());
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"<\|[^<>]{0,48}>").expect("static template-token regex")
+    });
     re.replace_all(s, "").trim().to_string()
 }
 
@@ -1335,7 +1593,9 @@ mod tests {
             let mark_index = agent.messages.len();
             agent.messages.push(Message::user(format!("turn {i}")));
             agent.ctx.begin_turn();
-            agent.turn_marks.push((agent.ctx.current_turn(), mark_index));
+            agent
+                .turn_marks
+                .push((agent.ctx.current_turn(), mark_index));
             agent.messages.push(Message {
                 role: Role::Assistant,
                 content: format!("reply {i}"),
@@ -1393,7 +1653,8 @@ mod tests {
                 images: vec![],
             };
             if req.tools.is_empty() {
-                message.content = "wrap-up: listed the directory repeatedly; nothing remains".into();
+                message.content =
+                    "wrap-up: listed the directory repeatedly; nothing remains".into();
             } else {
                 let mut args = serde_json::Map::new();
                 args.insert("path".into(), serde_json::Value::String(".".into()));
@@ -1421,7 +1682,10 @@ mod tests {
     async fn budget_exhaustion_wraps_up_with_a_text_answer() {
         // A model that would happily call tools forever must end the turn
         // with a text answer, not "stopped without a final answer".
-        let cfg = AgentConfig { max_iterations: 6, ..Default::default() };
+        let cfg = AgentConfig {
+            max_iterations: 6,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(BusyProvider { calls: 0.into() }),
             cfg,
@@ -1431,11 +1695,18 @@ mod tests {
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let stats = agent.run_turn("poke around the directory", &tx, &cancel).await.unwrap();
+        let stats = agent
+            .run_turn("poke around the directory", &tx, &cancel)
+            .await
+            .unwrap();
 
         assert_eq!(stats.iterations, 6, "must run to the budget, not past it");
         assert_eq!(stats.failures.wrap_ups, 1);
-        assert_eq!(stats.ending, TurnEnding::Wrapped, "a wrap-up answer is a distinct ending");
+        assert_eq!(
+            stats.ending,
+            TurnEnding::Wrapped,
+            "a wrap-up answer is a distinct ending"
+        );
         // The wrap-up nudge landed in history before the final round…
         assert!(agent
             .messages
@@ -1451,7 +1722,10 @@ mod tests {
             match ev {
                 AgentEvent::Done(_) => saw_done = true,
                 AgentEvent::Warning(w) => {
-                    assert!(!w.contains("without a final answer"), "budget death still fired: {w}")
+                    assert!(
+                        !w.contains("without a final answer"),
+                        "budget death still fired: {w}"
+                    )
                 }
                 _ => {}
             }
@@ -1507,7 +1781,10 @@ mod tests {
     async fn stuck_and_iteration_death_report_distinct_endings() {
         // A model repeating a failing call trips the stuck guard: the ending
         // must say the turn died stuck, not "answered".
-        let cfg = AgentConfig { max_iterations: 20, ..Default::default() };
+        let cfg = AgentConfig {
+            max_iterations: 20,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(FailingToolProvider),
             cfg,
@@ -1517,12 +1794,18 @@ mod tests {
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let stats = agent.run_turn("do the impossible", &tx, &cancel).await.unwrap();
+        let stats = agent
+            .run_turn("do the impossible", &tx, &cancel)
+            .await
+            .unwrap();
         assert_eq!(stats.ending, TurnEnding::Stuck);
 
         // Tiny budgets skip the wrap-up round entirely, so running out of
         // iterations is a death of its own kind.
-        let cfg = AgentConfig { max_iterations: 3, ..Default::default() };
+        let cfg = AgentConfig {
+            max_iterations: 3,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(FailingToolProvider),
             cfg,
@@ -1530,7 +1813,10 @@ mod tests {
             ToolCtx::new(std::env::temp_dir()),
             "system".into(),
         );
-        let stats = agent.run_turn("do the impossible", &tx, &cancel).await.unwrap();
+        let stats = agent
+            .run_turn("do the impossible", &tx, &cancel)
+            .await
+            .unwrap();
         assert_eq!(stats.ending, TurnEnding::MaxIterations);
     }
 
@@ -1621,13 +1907,20 @@ mod tests {
         ) -> Result<rift_provider::ChatOutcome> {
             let empty = {
                 let mut calls = self.calls.lock().unwrap();
-                calls.push(ThinkCall { think: req.think, effort: req.effort.clone() });
+                calls.push(ThinkCall {
+                    think: req.think,
+                    effort: req.effort.clone(),
+                });
                 calls.len() == 1
             };
             Ok(rift_provider::ChatOutcome {
                 message: Message {
                     role: Role::Assistant,
-                    content: if empty { String::new() } else { "answer".into() },
+                    content: if empty {
+                        String::new()
+                    } else {
+                        "answer".into()
+                    },
                     thinking: empty.then(|| "spent everything thinking".to_string()),
                     tool_calls: vec![],
                     tool_name: None,
@@ -1653,7 +1946,9 @@ mod tests {
             ..Default::default()
         };
         let mut agent = Agent::new(
-            Arc::new(EmptyThenAnswerProvider { calls: calls.clone() }),
+            Arc::new(EmptyThenAnswerProvider {
+                calls: calls.clone(),
+            }),
             cfg,
             ToolRegistry::standard(),
             ToolCtx::new(std::env::temp_dir()),
@@ -1670,8 +1965,20 @@ mod tests {
             assert_eq!(calls.len(), 2, "the empty reply must be re-asked");
             // The retry drops both the thinking toggle and the effort — a
             // set effort implies thinking on.
-            assert_eq!(calls[0], ThinkCall { think: Some(true), effort: Some("high".into()) });
-            assert_eq!(calls[1], ThinkCall { think: Some(false), effort: None });
+            assert_eq!(
+                calls[0],
+                ThinkCall {
+                    think: Some(true),
+                    effort: Some("high".into())
+                }
+            );
+            assert_eq!(
+                calls[1],
+                ThinkCall {
+                    think: Some(false),
+                    effort: None
+                }
+            );
         }
         let mut warned = false;
         while let Ok(ev) = rx.try_recv() {
@@ -1684,7 +1991,13 @@ mod tests {
         let roles: Vec<Role> = agent.messages.iter().map(|m| m.role).collect();
         assert_eq!(
             roles,
-            vec![Role::System, Role::User, Role::Assistant, Role::User, Role::Assistant]
+            vec![
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Assistant
+            ]
         );
     }
 
@@ -1732,9 +2045,10 @@ mod tests {
         let target = agent.cfg.num_ctx * compact::COMPACT_AT_PCT / 100 + 1;
         let (used, _) = agent.context_usage();
         let chars = target.saturating_sub(used) as usize * 4 + 256;
-        agent
-            .messages
-            .push(Message::user(format!("padding to cross the compaction line\n{}", "z".repeat(chars))));
+        agent.messages.push(Message::user(format!(
+            "padding to cross the compaction line\n{}",
+            "z".repeat(chars)
+        )));
     }
 
     #[tokio::test]
@@ -1744,7 +2058,11 @@ mod tests {
         // would bail out instead of running). The padding below puts the
         // first request over the line so the turn exercises the
         // summarization path.
-        let cfg = AgentConfig { num_ctx: 8192, max_iterations: 3, ..Default::default() };
+        let cfg = AgentConfig {
+            num_ctx: 8192,
+            max_iterations: 3,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(TextProvider),
             cfg,
@@ -1758,7 +2076,9 @@ mod tests {
         agent.messages.push(Message::user("renovate the README"));
         pad_over_compact_line(&mut agent);
         agent.ctx.begin_turn();
-        agent.turn_marks.push((agent.ctx.current_turn(), mark_index));
+        agent
+            .turn_marks
+            .push((agent.ctx.current_turn(), mark_index));
         agent.messages.push(Message {
             role: Role::Assistant,
             content: "noted".into(),
@@ -1773,7 +2093,10 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        agent.run_turn("now polish the changelog", &tx, &cancel).await.unwrap();
+        agent
+            .run_turn("now polish the changelog", &tx, &cancel)
+            .await
+            .unwrap();
 
         // The anchor pins the first user message verbatim — never the current
         // request, never a paraphrase.
@@ -1785,12 +2108,17 @@ mod tests {
         assert!(anchor.content.contains("renovate the README"));
         assert!(!anchor.content.contains("polish the changelog"));
         // The visible summary replaced the old history…
-        assert!(agent.messages.iter().any(|m| m.content.starts_with(compact::SUMMARY_PREFIX)));
+        assert!(agent
+            .messages
+            .iter()
+            .any(|m| m.content.starts_with(compact::SUMMARY_PREFIX)));
         // …the rebuild invalidated the rewind checkpoints…
         assert_eq!(agent.rewindable_turns(), 0);
         // …and the current turn survived verbatim, ending in the model's text.
-        assert!(agent.messages.iter().any(|m| m.role == Role::User
-            && m.content == "now polish the changelog"));
+        assert!(agent
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && m.content == "now polish the changelog"));
         assert_eq!(agent.messages.last().unwrap().role, Role::Assistant);
     }
 
@@ -1799,7 +2127,11 @@ mod tests {
         // A window big enough that one compaction brings the estimate back
         // under the line (with 2k windows the tool schemas alone can exceed
         // it, and every iteration would compact).
-        let cfg = AgentConfig { num_ctx: 8192, max_iterations: 3, ..Default::default() };
+        let cfg = AgentConfig {
+            num_ctx: 8192,
+            max_iterations: 3,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(TextProvider),
             cfg,
@@ -1823,7 +2155,10 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let stats = agent.run_turn("polish the changelog", &tx, &cancel).await.unwrap();
+        let stats = agent
+            .run_turn("polish the changelog", &tx, &cancel)
+            .await
+            .unwrap();
         assert_eq!(stats.failures.compact_summaries, 1);
 
         let hooked = seen.lock().unwrap().clone();
@@ -1832,7 +2167,9 @@ mod tests {
             "the hook must see the full history"
         );
         assert!(
-            !hooked.iter().any(|m| m.content.starts_with(compact::SUMMARY_PREFIX)),
+            !hooked
+                .iter()
+                .any(|m| m.content.starts_with(compact::SUMMARY_PREFIX)),
             "nothing may be summarized when the hook fires"
         );
         // The compaction emits the post-compaction fill itself, so the
@@ -1845,7 +2182,10 @@ mod tests {
         }
         let (used, limit) = last_ctx.expect("compaction must emit a Context event");
         assert_eq!(limit, 8192);
-        assert!(used < before, "gauge must drop after compaction: {used} vs {before}");
+        assert!(
+            used < before,
+            "gauge must drop after compaction: {used} vs {before}"
+        );
     }
 
     #[tokio::test]
@@ -1858,7 +2198,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("notes.md"), "hello from disk").unwrap();
 
-        let cfg = AgentConfig { num_ctx: 8192, max_iterations: 3, ..Default::default() };
+        let cfg = AgentConfig {
+            num_ctx: 8192,
+            max_iterations: 3,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(TextProvider),
             cfg,
@@ -1880,12 +2224,17 @@ mod tests {
             },
         }];
         agent.messages.push(read_call);
-        agent.messages.push(Message::tool_result("read", "hello from disk"));
+        agent
+            .messages
+            .push(Message::tool_result("read", "hello from disk"));
         pad_over_compact_line(&mut agent);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let stats = agent.run_turn("polish the changelog", &tx, &cancel).await.unwrap();
+        let stats = agent
+            .run_turn("polish the changelog", &tx, &cancel)
+            .await
+            .unwrap();
         assert_eq!(stats.failures.compact_summaries, 1);
 
         let attachment = agent
@@ -1918,7 +2267,10 @@ mod tests {
 
     #[tokio::test]
     async fn summarizing_falls_back_to_eliding_this_turns_outputs() {
-        let cfg = AgentConfig { num_ctx: 8192, ..Default::default() };
+        let cfg = AgentConfig {
+            num_ctx: 8192,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(TextProvider),
             cfg,
@@ -1941,14 +2293,20 @@ mod tests {
         // outputs keep the rebuilt prompt over the line: after the summary
         // the current turn is all that is left.
         agent.messages.push(Message::user("old question"));
-        agent.messages.push(Message::tool_result("read", "o".repeat(over * 2)));
+        agent
+            .messages
+            .push(Message::tool_result("read", "o".repeat(over * 2)));
         agent.messages.push(Message::user("current question"));
         for _ in 0..2 {
             agent.messages.push(asst());
-            agent.messages.push(Message::tool_result("read", "f".repeat(over * 3)));
+            agent
+                .messages
+                .push(Message::tool_result("read", "f".repeat(over * 3)));
         }
         agent.messages.push(asst());
-        agent.messages.push(Message::tool_result("read", "z".repeat(over * 2)));
+        agent
+            .messages
+            .push(Message::tool_result("read", "z".repeat(over * 2)));
 
         let overhead = compact::estimate_tokens(
             &serde_json::to_string(&agent.registry().tool_defs()).unwrap_or_default(),
@@ -1961,11 +2319,18 @@ mod tests {
         // protection, and the summary erases it anyway.
         assert_eq!(counters.compact_prunes, 1);
         let (used, limit) = agent.context_usage();
-        assert!(!compact::compact_due(used, limit), "still over the line: {used}/{limit}");
+        assert!(
+            !compact::compact_due(used, limit),
+            "still over the line: {used}/{limit}"
+        );
         // The in-flight round's data survives; the finished rounds' does not.
         assert_eq!(agent.messages.last().unwrap().content, "z".repeat(over * 2));
         assert_eq!(
-            agent.messages.iter().filter(|m| m.content.contains(compact::ELIDE_NOTE)).count(),
+            agent
+                .messages
+                .iter()
+                .filter(|m| m.content.contains(compact::ELIDE_NOTE))
+                .count(),
             2
         );
         let mut last_ctx = None;
@@ -2019,10 +2384,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_unfittable_prompt_ends_the_turn_without_sending_it() {
-        let cfg = AgentConfig { num_ctx: 4096, max_iterations: 2, ..Default::default() };
+        let cfg = AgentConfig {
+            num_ctx: 4096,
+            max_iterations: 2,
+            ..Default::default()
+        };
         let calls: Arc<std::sync::Mutex<Vec<usize>>> = Arc::new(std::sync::Mutex::new(vec![]));
         let mut agent = Agent::new(
-            Arc::new(RecordingProvider { calls: calls.clone() }),
+            Arc::new(RecordingProvider {
+                calls: calls.clone(),
+            }),
             cfg,
             ToolRegistry::standard(),
             ToolCtx::new(std::env::temp_dir()),
@@ -2073,7 +2444,11 @@ mod tests {
             let broken = *self.broken.lock().unwrap();
             let mut message = Message::user("");
             message.role = Role::Assistant;
-            message.content = if broken { "half a summary".into() } else { "## Goal\nship it".into() };
+            message.content = if broken {
+                "half a summary".into()
+            } else {
+                "## Goal\nship it".into()
+            };
             Ok(rift_provider::ChatOutcome {
                 message,
                 done_reason: broken.then(|| "length".to_string()),
@@ -2087,9 +2462,16 @@ mod tests {
     async fn summarization_backs_off_after_repeated_failures() {
         let calls = Arc::new(std::sync::Mutex::new(0));
         let broken = Arc::new(std::sync::Mutex::new(true));
-        let cfg = AgentConfig { num_ctx: 8192, max_iterations: 3, ..Default::default() };
+        let cfg = AgentConfig {
+            num_ctx: 8192,
+            max_iterations: 3,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
-            Arc::new(BreakableSummaryProvider { calls: calls.clone(), broken: broken.clone() }),
+            Arc::new(BreakableSummaryProvider {
+                calls: calls.clone(),
+                broken: broken.clone(),
+            }),
             cfg,
             ToolRegistry::standard(),
             ToolCtx::new(std::env::temp_dir()),
@@ -2138,17 +2520,29 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), compact::MAX_SUMMARY_FAILURES + 1);
         assert_eq!(counters.compact_summaries, 1);
         assert_eq!(agent.compact_failures, 0);
-        assert!(agent.messages.iter().any(|m| m.content.starts_with(compact::SUMMARY_PREFIX)));
+        assert!(agent
+            .messages
+            .iter()
+            .any(|m| m.content.starts_with(compact::SUMMARY_PREFIX)));
     }
 
     #[test]
     fn plan_reminder_lists_only_open_items() {
         assert_eq!(plan_reminder(&[]), None);
-        let all_done = vec![PlanItem { text: "a".into(), done: true }];
+        let all_done = vec![PlanItem {
+            text: "a".into(),
+            done: true,
+        }];
         assert_eq!(plan_reminder(&all_done), None);
         let mixed = vec![
-            PlanItem { text: "finished step".into(), done: true },
-            PlanItem { text: "open step".into(), done: false },
+            PlanItem {
+                text: "finished step".into(),
+                done: true,
+            },
+            PlanItem {
+                text: "open step".into(),
+                done: false,
+            },
         ];
         let note = plan_reminder(&mixed).unwrap();
         assert!(note.starts_with("[system]"));
@@ -2159,20 +2553,37 @@ mod tests {
     #[test]
     fn plan_reminder_stays_small_on_verbose_checklists() {
         let many: Vec<PlanItem> = (0..60)
-            .map(|i| PlanItem { text: format!("item {i} {}", "x".repeat(60)), done: false })
+            .map(|i| PlanItem {
+                text: format!("item {i} {}", "x".repeat(60)),
+                done: false,
+            })
             .collect();
         let note = plan_reminder(&many).unwrap();
-        assert!(note.chars().count() <= PLAN_REMINDER_MAX_CHARS + 100, "len {}", note.chars().count());
+        assert!(
+            note.chars().count() <= PLAN_REMINDER_MAX_CHARS + 100,
+            "len {}",
+            note.chars().count()
+        );
         assert!(note.contains("more open item(s)"), "{note}");
         // A single giant item is clipped, not dropped.
-        let giant = vec![PlanItem { text: "y".repeat(5000), done: false }];
+        let giant = vec![PlanItem {
+            text: "y".repeat(5000),
+            done: false,
+        }];
         let note = plan_reminder(&giant).unwrap();
-        assert!(note.chars().count() < PLAN_REMINDER_MAX_CHARS, "len {}", note.chars().count());
+        assert!(
+            note.chars().count() < PLAN_REMINDER_MAX_CHARS,
+            "len {}",
+            note.chars().count()
+        );
     }
 
     #[tokio::test]
     async fn unfinished_plan_items_are_reinjected_mid_turn() {
-        let cfg = AgentConfig { max_iterations: 4, ..Default::default() };
+        let cfg = AgentConfig {
+            max_iterations: 4,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(BusyProvider { calls: 0.into() }),
             cfg,
@@ -2181,8 +2592,14 @@ mod tests {
             "system".into(),
         );
         agent.ctx().set_plan(vec![
-            PlanItem { text: "wire the widget".into(), done: true },
-            PlanItem { text: "polish the widget".into(), done: false },
+            PlanItem {
+                text: "wire the widget".into(),
+                done: true,
+            },
+            PlanItem {
+                text: "polish the widget".into(),
+                done: false,
+            },
         ]);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
@@ -2193,7 +2610,11 @@ mod tests {
             .iter()
             .filter(|m| m.content.starts_with("[system] Checklist reminder"))
             .collect();
-        assert_eq!(notes.len(), 1, "one reminder per quiet cadence in a 4-round turn");
+        assert_eq!(
+            notes.len(),
+            1,
+            "one reminder per quiet cadence in a 4-round turn"
+        );
         assert!(notes[0].content.contains("polish the widget"));
         assert!(!notes[0].content.contains("wire the widget"));
         let mut announced = false;
@@ -2256,7 +2677,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_plan_call_restarts_the_reminder_cadence() {
-        let cfg = AgentConfig { max_iterations: 4, ..Default::default() };
+        let cfg = AgentConfig {
+            max_iterations: 4,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(PlanThenListProvider { calls: 0.into() }),
             cfg,
@@ -2268,12 +2692,21 @@ mod tests {
         let cancel = CancellationToken::new();
         agent.run_turn("poke around", &tx, &cancel).await.unwrap();
 
-        assert!(agent.messages.iter().any(|m| m.content.contains("[ ] 1. alpha")), "the plan tool ran");
+        assert!(
+            agent
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[ ] 1. alpha")),
+            "the plan tool ran"
+        );
         // Rounds 1 (quiet), 2 (plan call resets the countdown), 3, 4: the
         // cadence never reaches zero, so no reminder lands even though items
         // are open.
         assert!(
-            !agent.messages.iter().any(|m| m.content.starts_with("[system] Checklist reminder")),
+            !agent
+                .messages
+                .iter()
+                .any(|m| m.content.starts_with("[system] Checklist reminder")),
             "the model's own plan call must restart the cadence"
         );
     }
@@ -2315,8 +2748,11 @@ mod tests {
                 }
                 if self.transport {
                     // A reqwest-level error with no network IO involved.
-                    let http =
-                        reqwest::Client::new().get("not-a-url").send().await.unwrap_err();
+                    let http = reqwest::Client::new()
+                        .get("not-a-url")
+                        .send()
+                        .await
+                        .unwrap_err();
                     return Err(http.into());
                 }
                 anyhow::bail!("openai api error (400 Bad Request): nope");
@@ -2342,7 +2778,11 @@ mod tests {
     #[tokio::test]
     async fn a_transport_drop_before_any_output_is_replayed() {
         let calls = Arc::new(std::sync::Mutex::new(0));
-        let cfg = AgentConfig { num_ctx: 8192, max_iterations: 2, ..Default::default() };
+        let cfg = AgentConfig {
+            num_ctx: 8192,
+            max_iterations: 2,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(FlakyProvider {
                 calls: calls.clone(),
@@ -2361,7 +2801,11 @@ mod tests {
         let stats = agent.run_turn("hello there", &tx, &cancel).await.unwrap();
         assert_eq!(stats.ending, TurnEnding::Answered);
         assert_eq!(stats.failures.transport_retries, 1);
-        assert_eq!(*calls.lock().unwrap(), 2, "the dropped request must be replayed");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            2,
+            "the dropped request must be replayed"
+        );
         let mut announced = false;
         while let Ok(ev) = rx.try_recv() {
             if let AgentEvent::Warning(w) = ev {
@@ -2370,15 +2814,27 @@ mod tests {
         }
         assert!(announced, "the replay must be announced");
         // The replay is a resend, not a new turn: one user message, one reply.
-        let users = agent.messages.iter().filter(|m| m.role == Role::User).count();
-        let replies = agent.messages.iter().filter(|m| m.role == Role::Assistant).count();
+        let users = agent
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .count();
+        let replies = agent
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .count();
         assert_eq!((users, replies), (1, 1));
     }
 
     #[tokio::test]
     async fn a_transport_drop_after_output_is_not_replayed() {
         let calls = Arc::new(std::sync::Mutex::new(0));
-        let cfg = AgentConfig { num_ctx: 8192, max_iterations: 2, ..Default::default() };
+        let cfg = AgentConfig {
+            num_ctx: 8192,
+            max_iterations: 2,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(FlakyProvider {
                 calls: calls.clone(),
@@ -2393,7 +2849,10 @@ mod tests {
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let err = agent.run_turn("hello there", &tx, &cancel).await.unwrap_err();
+        let err = agent
+            .run_turn("hello there", &tx, &cancel)
+            .await
+            .unwrap_err();
         assert!(is_transport_error(&err));
         // The partial reply is already on screen; a replay would double it.
         assert_eq!(*calls.lock().unwrap(), 1);
@@ -2402,7 +2861,11 @@ mod tests {
     #[tokio::test]
     async fn an_api_rejection_is_not_replayed() {
         let calls = Arc::new(std::sync::Mutex::new(0));
-        let cfg = AgentConfig { num_ctx: 8192, max_iterations: 2, ..Default::default() };
+        let cfg = AgentConfig {
+            num_ctx: 8192,
+            max_iterations: 2,
+            ..Default::default()
+        };
         let mut agent = Agent::new(
             Arc::new(FlakyProvider {
                 calls: calls.clone(),
@@ -2417,7 +2880,10 @@ mod tests {
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let err = agent.run_turn("hello there", &tx, &cancel).await.unwrap_err();
+        let err = agent
+            .run_turn("hello there", &tx, &cancel)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("400 Bad Request"));
         assert_eq!(*calls.lock().unwrap(), 1, "API rejections are final");
     }
@@ -2440,7 +2906,234 @@ mod tests {
     fn strips_leaked_template_tokens() {
         assert_eq!(strip_template_tokens("<|tool_response>"), "");
         assert_eq!(strip_template_tokens("done <|eot_id|> now"), "done  now");
-        assert_eq!(strip_template_tokens("x < y and a |> b"), "x < y and a |> b");
+        assert_eq!(
+            strip_template_tokens("x < y and a |> b"),
+            "x < y and a |> b"
+        );
         assert_eq!(strip_template_tokens("plain answer"), "plain answer");
+    }
+    /// Calls `ls` for the first `tool_rounds` calls (while tools are
+    /// offered), then answers. "Types" into the queue while call `typed_at`
+    /// is in flight; records whether a later round saw the message.
+    struct SteeredProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        queue: InputQueue,
+        typed_at: usize,
+        tool_rounds: usize,
+        saw_queued: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl Provider for SteeredProvider {
+        fn base_url(&self) -> &str {
+            "stub"
+        }
+        async fn tags(&self) -> Result<Vec<rift_provider::ModelEntry>> {
+            Ok(vec![])
+        }
+        async fn show(&self, _m: &str) -> Result<rift_provider::ModelCapabilities> {
+            Ok(rift_provider::ModelCapabilities::default())
+        }
+        async fn chat_stream(
+            &self,
+            req: &ChatRequest,
+            _on_delta: &mut (dyn FnMut(StreamDelta) + Send),
+        ) -> Result<rift_provider::ChatOutcome> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == self.typed_at {
+                self.queue.push(QueuedInput {
+                    text: "also check the README".into(),
+                    raw: "also check the README".into(),
+                    images: vec![],
+                });
+            }
+            let mut message = Message {
+                role: Role::Assistant,
+                content: String::new(),
+                thinking: None,
+                tool_calls: vec![],
+                tool_name: None,
+                tool_call_id: None,
+                provider_data: None,
+                images: vec![],
+            };
+            if n < self.tool_rounds && !req.tools.is_empty() {
+                let mut args = serde_json::Map::new();
+                args.insert("path".into(), serde_json::Value::String(".".into()));
+                message.tool_calls = vec![rift_provider::ToolCall {
+                    id: Some(format!("c{n}")),
+                    function: rift_provider::ToolCallFunction {
+                        index: None,
+                        name: "ls".into(),
+                        arguments: args,
+                    },
+                }];
+            } else {
+                message.content = "done".into();
+            }
+            if req
+                .messages
+                .iter()
+                .any(|m| m.role == Role::User && m.content.contains("also check the README"))
+            {
+                self.saw_queued
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(rift_provider::ChatOutcome {
+                message,
+                done_reason: None,
+                stats: rift_provider::ChatStats::default(),
+                truncation_suspected: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_input_lands_at_the_next_tool_call_boundary() {
+        let queue = InputQueue::default();
+        let provider = Arc::new(SteeredProvider {
+            calls: 0.into(),
+            queue: queue.clone(),
+            typed_at: 0,
+            tool_rounds: 1,
+            saw_queued: false.into(),
+        });
+        let mut agent = Agent::new(
+            provider.clone(),
+            AgentConfig::default(),
+            ToolRegistry::standard(),
+            ToolCtx::new(std::env::temp_dir()),
+            "system".into(),
+        );
+        agent.queue = queue.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .run_turn("what files are here?", &tx, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            provider
+                .saw_queued
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "round 2 never saw the queued text"
+        );
+        assert!(queue.is_empty(), "delivered input must leave the queue");
+        // It follows the tool result, so the call/result pairing stays intact.
+        let i = agent
+            .messages
+            .iter()
+            .position(|m| m.content.contains("also check the README"))
+            .unwrap();
+        assert_eq!(agent.messages[i - 1].role, Role::Tool);
+        let mut delivered = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::QueuedDelivered { raw } = ev {
+                delivered += raw.len();
+            }
+        }
+        assert_eq!(delivered, 1);
+    }
+
+    #[tokio::test]
+    async fn input_queued_after_the_last_tool_call_is_left_for_the_next_turn() {
+        // Typed while the final (text-only) round runs: no boundary follows,
+        // so the frontend must find it still queued after Done.
+        let queue = InputQueue::default();
+        let provider = Arc::new(SteeredProvider {
+            calls: 0.into(),
+            queue: queue.clone(),
+            typed_at: 1,
+            tool_rounds: 1,
+            saw_queued: false.into(),
+        });
+        let mut agent = Agent::new(
+            provider,
+            AgentConfig::default(),
+            ToolRegistry::standard(),
+            ToolCtx::new(std::env::temp_dir()),
+            "system".into(),
+        );
+        agent.queue = queue.clone();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .run_turn("what files are here?", &tx, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            queue
+                .take_all()
+                .into_iter()
+                .map(|q| q.text)
+                .collect::<Vec<_>>(),
+            vec!["also check the README"]
+        );
+        assert!(!agent
+            .messages
+            .iter()
+            .any(|m| m.content.contains("also check the README")));
+    }
+
+    #[tokio::test]
+    async fn queued_input_skips_the_tool_less_final_round() {
+        // Budget wrap: round 5 of 5 runs without tools, so input typed
+        // during round 4 can't be acted on this turn — it must stay queued
+        // for the next one instead of being swallowed.
+        let queue = InputQueue::default();
+        let provider = Arc::new(SteeredProvider {
+            calls: 0.into(),
+            queue: queue.clone(),
+            typed_at: 3,
+            tool_rounds: usize::MAX,
+            saw_queued: false.into(),
+        });
+        let cfg = AgentConfig {
+            max_iterations: 5,
+            ..AgentConfig::default()
+        };
+        let mut agent = Agent::new(
+            provider.clone(),
+            cfg,
+            ToolRegistry::standard(),
+            ToolCtx::new(std::env::temp_dir()),
+            "system".into(),
+        );
+        agent.queue = queue.clone();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .run_turn("list the files a few times", &tx, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!provider
+            .saw_queued
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            queue.len(),
+            1,
+            "input typed before the final round must be left for the next turn"
+        );
+    }
+
+    #[test]
+    fn user_sent_text_strips_bookkeeping_notes() {
+        let queued = queued_message(&[
+            QueuedInput {
+                text: "also check the README".into(),
+                raw: String::new(),
+                images: vec![],
+            },
+            QueuedInput {
+                text: "and the docs".into(),
+                raw: String::new(),
+                images: vec!["data:x".into()],
+            },
+        ]);
+        assert_eq!(queued.images, vec!["data:x".to_string()]);
+        assert_eq!(
+            user_sent_text(&queued.content),
+            "also check the README\n\nand the docs"
+        );
+        let esc = format!("{ESC_NOTE} to CANCEL your previous turn.]\n\nwhat is 2+2?");
+        assert_eq!(user_sent_text(&esc), "what is 2+2?");
+        assert_eq!(user_sent_text("plain"), "plain");
     }
 }

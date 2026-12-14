@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use rift_anthropic::AnthropicClient;
 use rift_core::{
     run_swarm, Agent, AgentConfig, AgentEvent, AskRequest, AskUserTool, Candidate, Config,
     McpClient, McpTool, ProviderConfig, SessionStore, Swarm, ToolCtx, ToolRegistry,
 };
-use rift_anthropic::AnthropicClient;
 use rift_ollama::{OllamaClient, Provider};
 use rift_openai::OpenAiClient;
 
@@ -47,11 +47,17 @@ pub(crate) fn build_provider(
         match name {
             "anthropic" => {
                 let key = std::env::var("ANTHROPIC_API_KEY").ok();
-                return (Arc::new(AnthropicClient::new("https://api.anthropic.com", key)), rest.to_string());
+                return (
+                    Arc::new(AnthropicClient::new("https://api.anthropic.com", key)),
+                    rest.to_string(),
+                );
             }
             "openai" => {
                 let key = std::env::var("OPENAI_API_KEY").ok();
-                return (Arc::new(OpenAiClient::new("https://api.openai.com/v1", key)), rest.to_string());
+                return (
+                    Arc::new(OpenAiClient::new("https://api.openai.com/v1", key)),
+                    rest.to_string(),
+                );
             }
             _ => {}
         }
@@ -75,15 +81,27 @@ mod provider_tests {
         let providers = HashMap::new();
         // Ollama host: bare names go native (no /v1 on the base URL).
         let (client, name) = build_provider("gemma4:26b", "http://box:11434", &providers);
-        assert!(!client.base_url().ends_with("/v1"), "got {}", client.base_url());
+        assert!(
+            !client.base_url().ends_with("/v1"),
+            "got {}",
+            client.base_url()
+        );
         assert_eq!(name, "gemma4:26b");
         // OpenAI-style host: bare names ride the OpenAI-compat client.
         let (client, name) = build_provider("some-model", "http://box:8000/v1", &providers);
-        assert!(client.base_url().ends_with("/v1"), "got {}", client.base_url());
+        assert!(
+            client.base_url().ends_with("/v1"),
+            "got {}",
+            client.base_url()
+        );
         assert_eq!(name, "some-model");
         // Trailing slash doesn't confuse the detection.
         let (client, _) = build_provider("m", "http://box:8000/v1/", &providers);
-        assert!(client.base_url().ends_with("/v1"), "got {}", client.base_url());
+        assert!(
+            client.base_url().ends_with("/v1"),
+            "got {}",
+            client.base_url()
+        );
         // Provider prefixes still win over the host kind.
         let (_, name) = build_provider("openai/gpt-5", "http://box:8000/v1", &providers);
         assert_eq!(name, "gpt-5");
@@ -122,7 +140,11 @@ pub(crate) async fn switch_model(
     if !show.supports("tools") {
         bail!("model '{arg}' does not have the 'tools' capability");
     }
-    agent.cfg.think = if show.supports("thinking") { None } else { Some(false) };
+    agent.cfg.think = if show.supports("thinking") {
+        None
+    } else {
+        Some(false)
+    };
     let mut note = String::new();
     if let Some(max) = show.context_length() {
         // Mirrors startup: provider-routed models don't send num_ctx to the
@@ -136,7 +158,10 @@ pub(crate) async fn switch_model(
         } else if provider_routed && max > agent.cfg.num_ctx {
             let adopted = max.min(ADOPT_CTX_MAX);
             if adopted > agent.cfg.num_ctx {
-                note = format!(" (context budget {} → {adopted}; /ctx overrides)", agent.cfg.num_ctx);
+                note = format!(
+                    " (context budget {} → {adopted}; /ctx overrides)",
+                    agent.cfg.num_ctx
+                );
                 agent.cfg.num_ctx = adopted;
             }
         }
@@ -149,7 +174,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser, Debug)]
-#[command(name = "rift", disable_version_flag = true, about = "Rift — a fast terminal coding agent for local Ollama models")]
+#[command(
+    name = "rift",
+    disable_version_flag = true,
+    about = "Rift — a fast terminal coding agent for local Ollama models"
+)]
 struct Cli {
     /// Print version — and, from the last update check's cache, whether a
     /// newer release exists (never hits the network)
@@ -295,7 +324,10 @@ async fn main() -> Result<()> {
         } else {
             rift_core::config::user_config_path()
         };
-        println!("{}", rift_core::config::migrate_config_file(&path, *dry_run)?);
+        println!(
+            "{}",
+            rift_core::config::migrate_config_file(&path, *dry_run)?
+        );
         return Ok(());
     }
 
@@ -336,7 +368,10 @@ async fn main() -> Result<()> {
     let effort = cli.effort.clone().or_else(|| config.effort.clone());
     if let Some(e) = &effort {
         if !rift_core::EFFORT_LEVELS.contains(&e.as_str()) {
-            bail!("unknown effort '{e}' — use one of: {}", rift_core::EFFORT_LEVELS.join(", "));
+            bail!(
+                "unknown effort '{e}' — use one of: {}",
+                rift_core::EFFORT_LEVELS.join(", ")
+            );
         }
     }
     let max_iterations = cli.max_iterations.or(config.max_iterations).unwrap_or(40);
@@ -357,7 +392,13 @@ async fn main() -> Result<()> {
     // Subcommands bypass the single-model preflight (swarm preflights each
     // candidate itself; merge is git-only).
     match &cli.cmd {
-        Some(Cmd::Swarm { task, models, explore, judge, no_tui }) => {
+        Some(Cmd::Swarm {
+            task,
+            models,
+            explore,
+            judge,
+            no_tui,
+        }) => {
             let cfg_base = AgentConfig {
                 model: String::new(), // set per candidate
                 num_ctx,
@@ -368,7 +409,19 @@ async fn main() -> Result<()> {
                 always_task: true,
             };
             let factory = provider_factory(&host, &config.providers);
-            return run_swarm_cli(factory, cfg_base, task, models, *explore, judge.clone(), *no_tui).await;
+            return run_swarm_cli(
+                factory,
+                cfg_base,
+                task,
+                models,
+                *explore,
+                swarm_ui::JudgeSetup {
+                    model: judge.clone(),
+                    typesafe: rift_core::typesafe_client(&config).map(std::sync::Arc::new),
+                },
+                *no_tui,
+            )
+            .await;
         }
         Some(Cmd::Merge { name, cleanup }) => {
             let swarm = Swarm::discover(&std::env::current_dir()?).await?;
@@ -381,7 +434,12 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Some(Cmd::Update) => {
-            print!("{}", update::self_update(env!("CARGO_PKG_VERSION")).await?.cli_banner());
+            print!(
+                "{}",
+                update::self_update(env!("CARGO_PKG_VERSION"))
+                    .await?
+                    .cli_banner()
+            );
             return Ok(());
         }
         // Handled before the config load; a broken config must not block them.
@@ -402,7 +460,9 @@ async fn main() -> Result<()> {
         Ok(s) => Some(s),
         Err(e) if interactive => {
             eprintln!("warning: cannot reach Ollama at {host} or model '{model}' missing: {e}");
-            eprintln!("opening anyway — use /host to set a reachable server, then /model to pick a model");
+            eprintln!(
+                "opening anyway — use /host to set a reachable server, then /model to pick a model"
+            );
             None
         }
         Err(e) => bail!("cannot reach Ollama at {host} or model '{model}' missing: {e}"),
@@ -410,7 +470,9 @@ async fn main() -> Result<()> {
     if let Some(show) = &show {
         if !show.supports("tools") {
             if interactive {
-                eprintln!("warning: model '{model}' lacks the 'tools' capability — switch with /model");
+                eprintln!(
+                    "warning: model '{model}' lacks the 'tools' capability — switch with /model"
+                );
             } else {
                 bail!("model '{model}' does not have the 'tools' capability; pick a tools-capable model");
             }
@@ -430,7 +492,9 @@ async fn main() -> Result<()> {
     let num_ctx = match show.as_ref().and_then(|s| s.context_length()) {
         Some(max_ctx) => {
             if num_ctx > max_ctx {
-                eprintln!("warning: num_ctx {num_ctx} exceeds model max {max_ctx}; using {max_ctx}");
+                eprintln!(
+                    "warning: num_ctx {num_ctx} exceeds model max {max_ctx}; using {max_ctx}"
+                );
             }
             if provider_routed && explicit_ctx.is_none() && max_ctx > num_ctx {
                 let adopted = max_ctx.min(ADOPT_CTX_MAX);
@@ -478,7 +542,9 @@ async fn main() -> Result<()> {
                 } else {
                     " (approve it in an interactive session, or move it to the user config)".into()
                 };
-                eprintln!("mcp '{name}' skipped: defined in project .rift.json and not yet trusted{hint}");
+                eprintln!(
+                    "mcp '{name}' skipped: defined in project .rift.json and not yet trusted{hint}"
+                );
                 continue;
             }
         }
@@ -505,7 +571,8 @@ async fn main() -> Result<()> {
     // `"approve": false` in the user config or /yolo opts out; --approve and
     // a project `"approve": true` force it on.
     let approve = cli.approve || config.permissions.approve_effective();
-    let mut ctx = ToolCtx::with_extra_deny(&cwd, &config.permissions.bash_deny).with_approval(approve);
+    let mut ctx =
+        ToolCtx::with_extra_deny(&cwd, &config.permissions.bash_deny).with_approval(approve);
     for warning in ctx.set_permissions(&config.permissions) {
         eprintln!("warning: {warning}");
     }
@@ -517,6 +584,13 @@ async fn main() -> Result<()> {
         eprintln!("web search: {u}");
     }
     ctx.set_search_url(config.search_url.clone());
+    // TypeSafe System One: powers the `decide` tool and the `jev` swarm
+    // judge. Absent key = both stay inert, never an error at call time.
+    let typesafe = rift_core::typesafe_client(&config).map(std::sync::Arc::new);
+    if let Some(ts) = &typesafe {
+        eprintln!("typed decisions: {} ({})", ts.base_url(), ts.model());
+    }
+    ctx.set_typesafe(typesafe.clone());
     app::set_config_editor(config.editor.clone());
     let (ask_tx, ask_rx) = mpsc::unbounded_channel::<AskRequest>();
     if interactive || cli.serve {
@@ -556,7 +630,11 @@ async fn main() -> Result<()> {
         }
         eprintln!(
             "plugins: {}",
-            plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+            plugins
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
 
@@ -565,8 +643,9 @@ async fn main() -> Result<()> {
     // trust (same model as project MCP servers). Plugin hooks follow the
     // same line: user plugins as-is, project plugins through the prompt.
     let mut post_edit_hooks = config.hooks.post_edit.clone();
-    let plugin_hooks =
-        plugins.iter().flat_map(|p| p.hooks.post_edit.iter().map(move |h| (p.project, h)));
+    let plugin_hooks = plugins
+        .iter()
+        .flat_map(|p| p.hooks.post_edit.iter().map(move |h| (p.project, h)));
     let project_hook_entries = config.project_hooks.post_edit.iter().map(|h| (true, h));
     for (from_project, hook) in project_hook_entries.chain(plugin_hooks) {
         // User-side entries (config or user plugin) are the user's own
@@ -611,7 +690,14 @@ async fn main() -> Result<()> {
     if !skills.is_empty() {
         prompt_text.push_str(&rift_core::skills_prompt_section(&skills));
         registry.register(Box::new(rift_core::SkillTool::new(skills.clone())));
-        eprintln!("skills: {}", skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "));
+        eprintln!(
+            "skills: {}",
+            skills
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     // Sub-agents: the agent tool needs a provider handle to build child
@@ -623,7 +709,11 @@ async fn main() -> Result<()> {
     if !personas.is_empty() {
         eprintln!(
             "agent personas: {}",
-            personas.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+            personas
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     ctx.set_subagent(rift_core::SubAgentHandle {
@@ -637,7 +727,11 @@ async fn main() -> Result<()> {
     // Multi-model workflows are opt-in: the model only hears about roles
     // that are actually configured.
     if !config.models.is_empty() {
-        let mut roles: Vec<String> = config.models.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+        let mut roles: Vec<String> = config
+            .models
+            .iter()
+            .map(|(k, v)| format!("{k} = {v}"))
+            .collect();
         roles.sort();
         prompt_text.push_str(&format!(
             "\n\nModel roles available for delegated tasks (the agent tool accepts model=\"<role>\" \
@@ -647,8 +741,10 @@ async fn main() -> Result<()> {
         ));
     }
     if !personas.is_empty() {
-        let listed: Vec<String> =
-            personas.iter().map(|p| format!("{} ({})", p.name, p.description)).collect();
+        let listed: Vec<String> = personas
+            .iter()
+            .map(|p| format!("{} ({})", p.name, p.description))
+            .collect();
         prompt_text.push_str(&format!(
             "\n\nAgent personas available for delegated tasks (the agent tool accepts agent=\"<name>\" \
              per task): {}.",
@@ -695,7 +791,10 @@ async fn main() -> Result<()> {
             // plan pane and the first compaction both see it.
             agent.ctx().set_plan(saved.plan);
             let mut messages = saved.messages;
-            if messages.first().is_some_and(|m| m.role == rift_ollama::Role::System) {
+            if messages
+                .first()
+                .is_some_and(|m| m.role == rift_ollama::Role::System)
+            {
                 // Keep the freshly composed system prompt (cwd may have changed).
                 messages[0] = agent.messages[0].clone();
             }
@@ -708,7 +807,11 @@ async fn main() -> Result<()> {
                     messages.push(rift_ollama::Message::user(brief));
                 }
                 agent.messages = messages.clone();
-                eprintln!("resumed session {} ({} messages)", store.path().display(), messages.len());
+                eprintln!(
+                    "resumed session {} ({} messages)",
+                    store.path().display(),
+                    messages.len()
+                );
             }
             (store, messages)
         }
@@ -721,7 +824,10 @@ async fn main() -> Result<()> {
     let ui_theme = match config.theme.as_deref() {
         None => theme::DARK,
         Some(name) => theme::resolve(name, &cwd).unwrap_or_else(|| {
-            eprintln!("warning: unknown theme '{name}' (available: {}); using dark", theme::names().join(", "));
+            eprintln!(
+                "warning: unknown theme '{name}' (available: {}); using dark",
+                theme::names().join(", ")
+            );
             theme::DARK
         }),
     };
@@ -754,17 +860,25 @@ async fn main() -> Result<()> {
             let mut images = Vec::new();
             for path in &cli.attach {
                 let name = path.display();
-                if app::image_media_type(path).is_some() {
-                    let (url, kb) = app::read_image_data_url(path)
+                if let Some(mime) = app::image_media_type(path) {
+                    let (url, kb) = app::read_image_data_url(path, mime)
                         .with_context(|| format!("attaching {name}"))?;
                     eprintln!("attached image {name} ({kb} KB — needs a vision-capable model)");
                     images.push(url);
                 } else {
-                    let content = std::fs::read_to_string(path)
-                        .with_context(|| format!("attaching {name} (binary non-image files aren't supported)"))?;
+                    let content = std::fs::read_to_string(path).with_context(|| {
+                        format!("attaching {name} (binary non-image files aren't supported)")
+                    })?;
                     let capped: String = content.chars().take(24_000).collect();
-                    let note = if capped.len() < content.len() { " (truncated)" } else { "" };
-                    eprintln!("attached file {name} ({} chars{note})", capped.chars().count());
+                    let note = if capped.len() < content.len() {
+                        " (truncated)"
+                    } else {
+                        ""
+                    };
+                    eprintln!(
+                        "attached file {name} ({} chars{note})",
+                        capped.chars().count()
+                    );
                     prompt.push_str(&format!("\n\n[attached file {name}{note}]\n{capped}"));
                 }
             }
@@ -887,10 +1001,16 @@ async fn run_swarm_cli(
     task: &str,
     models: &str,
     explore: bool,
-    judge: Option<String>,
+    judge: swarm_ui::JudgeSetup,
     no_tui: bool,
 ) -> Result<()> {
-    const COLORS: [&str; 6] = ["\x1b[36m", "\x1b[35m", "\x1b[32m", "\x1b[33m", "\x1b[34m", "\x1b[31m"];
+    let swarm_ui::JudgeSetup {
+        model: judge,
+        typesafe,
+    } = judge;
+    const COLORS: [&str; 6] = [
+        "\x1b[36m", "\x1b[35m", "\x1b[32m", "\x1b[33m", "\x1b[34m", "\x1b[31m",
+    ];
     let swarm = Swarm::discover(&std::env::current_dir()?).await?;
 
     let mut candidates: Vec<Candidate> = models
@@ -917,13 +1037,32 @@ async fn run_swarm_cli(
 
     use std::io::IsTerminal;
     if !no_tui && std::io::stdout().is_terminal() {
-        return swarm_ui::run_swarm_tui(factory, cfg_base, swarm, candidates, task.to_string(), judge).await;
+        return swarm_ui::run_swarm_tui(
+            factory,
+            cfg_base,
+            swarm,
+            candidates,
+            task.to_string(),
+            swarm_ui::JudgeSetup {
+                model: judge,
+                typesafe,
+            },
+        )
+        .await;
     }
 
-    println!("WarpDrive swarm: {} candidate(s) on task: {task}", candidates.len());
+    println!(
+        "WarpDrive swarm: {} candidate(s) on task: {task}",
+        candidates.len()
+    );
     for (i, c) in candidates.iter().enumerate() {
         let color = COLORS[i % COLORS.len()];
-        println!("  {color}{}\x1b[0m = {} (temp {})", c.name, c.model, c.temperature.map_or("default".into(), |t| t.to_string()));
+        println!(
+            "  {color}{}\x1b[0m = {} (temp {})",
+            c.name,
+            c.model,
+            c.temperature.map_or("default".into(), |t| t.to_string())
+        );
     }
     println!();
 
@@ -939,7 +1078,10 @@ async fn run_swarm_cli(
                     println!("{color}[{name}]\x1b[0m → {tool} {args}");
                 }
                 AgentEvent::ToolResult { name: tool, ok, .. } => {
-                    println!("{color}[{name}]\x1b[0m {} {tool}", if ok { "✓" } else { "✗" });
+                    println!(
+                        "{color}[{name}]\x1b[0m {} {tool}",
+                        if ok { "✓" } else { "✗" }
+                    );
                 }
                 AgentEvent::Warning(w) => println!("{color}[{name}]\x1b[0m \x1b[33m! {w}\x1b[0m"),
                 AgentEvent::Info(i) => println!("{color}[{name}]\x1b[0m \x1b[2m· {i}\x1b[0m"),
@@ -963,7 +1105,10 @@ async fn run_swarm_cli(
     println!("\n=== results ===");
     for (i, o) in outcomes.iter().enumerate() {
         let color = COLORS[i % COLORS.len()];
-        println!("\n{color}── {} ({})\x1b[0m", o.candidate.name, o.candidate.model);
+        println!(
+            "\n{color}── {} ({})\x1b[0m",
+            o.candidate.name, o.candidate.model
+        );
         if let Some(err) = &o.error {
             println!("  ERROR: {err}");
         }
@@ -972,14 +1117,27 @@ async fn run_swarm_cli(
             println!("  says: {s}");
         }
         match &o.patch_path {
-            Some(p) => println!("  changes:\n{}\n  patch: {}", indent(&o.diff_stat, "    "), p.display()),
+            Some(p) => println!(
+                "  changes:\n{}\n  patch: {}",
+                indent(&o.diff_stat, "    "),
+                p.display()
+            ),
             None => println!("  changes: {}", o.diff_stat),
         }
     }
 
     if let Some(judge_model) = judge {
         println!("\n=== judge ({judge_model}) ===");
-        match rift_core::judge_swarm(&factory, &judge_model, cfg_base.num_ctx, task, &outcomes).await {
+        match rift_core::judge_race(
+            typesafe.as_deref(),
+            &factory,
+            &judge_model,
+            cfg_base.num_ctx,
+            task,
+            &outcomes,
+        )
+        .await
+        {
             Ok(v) => {
                 println!("{}", v.text.trim());
                 // Machine-parseable verdict line (the judge bench keys on it).
@@ -1040,7 +1198,10 @@ fn confirm_mcp(name: &str, cmdline: &str) -> bool {
 }
 
 fn indent(s: &str, pad: &str) -> String {
-    s.lines().map(|l| format!("{pad}{l}")).collect::<Vec<_>>().join("\n")
+    s.lines()
+        .map(|l| format!("{pad}{l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// One-shot mode: prints the event stream to stdout. Used for scripting and
@@ -1130,7 +1291,12 @@ async fn run_headless(
                 }
                 AgentEvent::Plan(items) => {
                     for (i, item) in items.iter().enumerate() {
-                        eprintln!("\x1b[2m  {} {}. {}\x1b[0m", if item.done { "[x]" } else { "[ ]" }, i + 1, item.text);
+                        eprintln!(
+                            "\x1b[2m  {} {}. {}\x1b[0m",
+                            if item.done { "[x]" } else { "[ ]" },
+                            i + 1,
+                            item.text
+                        );
                     }
                 }
                 AgentEvent::Warning(w) => eprintln!("\n\x1b[33m! {w}\x1b[0m"),
@@ -1141,8 +1307,9 @@ async fn run_headless(
                     let mark = if ok { "✓" } else { "✗" };
                     eprintln!("\x1b[2m⚙ background task #{id} {mark} finished: {label}\x1b[0m");
                 }
-                // Headless runs one turn and exits — no gauge to keep fresh.
-                AgentEvent::Context { .. } => {}
+                // Headless runs one turn and exits — no gauge to keep fresh,
+                // and no input arrives mid-turn to queue.
+                AgentEvent::Context { .. } | AgentEvent::QueuedDelivered { .. } => {}
                 AgentEvent::Done(stats) => {
                     if in_thinking {
                         eprintln!("\x1b[0m");
@@ -1214,7 +1381,11 @@ async fn run_headless(
             .messages
             .iter()
             .rev()
-            .find(|m| m.role == rift_ollama::Role::Assistant && m.tool_calls.is_empty() && !m.content.trim().is_empty())
+            .find(|m| {
+                m.role == rift_ollama::Role::Assistant
+                    && m.tool_calls.is_empty()
+                    && !m.content.trim().is_empty()
+            })
             .map(|m| m.content.trim().to_string())
             .unwrap_or_default();
         let cost = rates.map(|r| pricing::cost(stats.billed_prompt_tokens, stats.output_tokens, r));
@@ -1239,7 +1410,10 @@ async fn run_headless(
     // Update nudge for headless users too — stderr so pipelines parsing
     // stdout never see it, cache-only so offline runs never stall.
     if let Some(latest) = update::cached_newer(env!("CARGO_PKG_VERSION")) {
-        eprintln!("\x1b[2mrift v{latest} is available (current v{}) — run `rift update`\x1b[0m", env!("CARGO_PKG_VERSION"));
+        eprintln!(
+            "\x1b[2mrift v{latest} is available (current v{}) — run `rift update`\x1b[0m",
+            env!("CARGO_PKG_VERSION")
+        );
     }
     Ok(())
 }
@@ -1252,9 +1426,16 @@ mod tests {
     fn restart_pins_host_and_model_only_when_set() {
         // Nothing pinned: the relaunch re-reads config (the "edit config,
         // then /restart" flow) — only --resume is passed.
-        let spec = app::RestartSpec { model: None, host: None, session: "s.json".into() };
+        let spec = app::RestartSpec {
+            model: None,
+            host: None,
+            session: "s.json".into(),
+        };
         let args = restart_args(&spec);
-        assert_eq!(args, vec![std::ffi::OsString::from("--resume"), "s.json".into()]);
+        assert_eq!(
+            args,
+            vec![std::ffi::OsString::from("--resume"), "s.json".into()]
+        );
 
         // Pinned (CLI flag at launch, or /host - /model mid-session): the
         // flags ride along and outrank config, as before.

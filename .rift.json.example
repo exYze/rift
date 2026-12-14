@@ -1,4 +1,5 @@
 {
+  "version": 2,
   "host": "http://localhost:11434",
   "model": "gemma4:26b",
   "providers": {
@@ -12,7 +13,7 @@
   },
   "mcp": {},
   "permissions": {
-    "bash_deny": [],
-    "approve": false
+    "ask": ["Bash(git push *)"],
+    "deny": ["Read(~/.ssh/**)", "Edit(prod/**)"]
   }
 }

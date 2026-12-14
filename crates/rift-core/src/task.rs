@@ -115,8 +115,14 @@ mod tests {
 
     fn plan() -> Vec<PlanItem> {
         vec![
-            PlanItem { text: "rewrite the parser".into(), done: true },
-            PlanItem { text: "add tests".into(), done: false },
+            PlanItem {
+                text: "rewrite the parser".into(),
+                done: true,
+            },
+            PlanItem {
+                text: "add tests".into(),
+                done: false,
+            },
         ]
     }
 
@@ -195,8 +201,16 @@ mod tests {
         let root = dir("images");
         let mut with_image = Message::user("");
         with_image.images = vec!["data:image/png;base64,x".into()];
-        write_task_file(&root, &[Message::system("s"), Message::user("look at this"), with_image], &[])
-            .unwrap();
+        write_task_file(
+            &root,
+            &[
+                Message::system("s"),
+                Message::user("look at this"),
+                with_image,
+            ],
+            &[],
+        )
+        .unwrap();
         let text = std::fs::read_to_string(task_path(&root)).unwrap();
         assert!(text.contains("- (image-only message)"));
 

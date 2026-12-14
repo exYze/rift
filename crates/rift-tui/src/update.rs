@@ -33,7 +33,12 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
         // Tolerate suffixes like "1-rc1" on the patch component.
-        parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?,
+        parts
+            .next()?
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?,
     ))
 }
 
@@ -52,7 +57,9 @@ struct LatestRelease {
 
 async fn fetch_latest_tag() -> Option<String> {
     let resp = http()?
-        .get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
+        .get(format!(
+            "https://api.github.com/repos/{REPO}/releases/latest"
+        ))
         .send()
         .await
         .ok()?;
@@ -67,12 +74,17 @@ struct CheckCache {
 }
 
 fn cache_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok()?;
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()?;
     Some(PathBuf::from(home).join(".local/share/rift/update-check.json"))
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Cache-only variant: the newer version string if the last check (done by
@@ -108,14 +120,18 @@ pub async fn check_for_update(current: &str) -> Option<String> {
             }
             let _ = std::fs::write(
                 &path,
-                serde_json::to_vec(&CheckCache { checked_at: now_secs(), latest: tag.clone() })
-                    .unwrap_or_default(),
+                serde_json::to_vec(&CheckCache {
+                    checked_at: now_secs(),
+                    latest: tag.clone(),
+                })
+                .unwrap_or_default(),
             );
             tag
         }
     };
 
-    (parse_version(&latest)? > parse_version(current)?).then(|| latest.trim_start_matches('v').to_string())
+    (parse_version(&latest)? > parse_version(current)?)
+        .then(|| latest.trim_start_matches('v').to_string())
 }
 
 /// Download the latest release binary for this platform and replace the
@@ -125,8 +141,14 @@ pub async fn check_for_update(current: &str) -> Option<String> {
 /// CLI paints a colored banner, the in-TUI `/update` shows a plain line (it
 /// renders as transcript text, where raw ANSI would be garbage).
 pub enum UpdateOutcome {
-    Updated { from: String, to: String, path: PathBuf },
-    AlreadyCurrent { version: String },
+    Updated {
+        from: String,
+        to: String,
+        path: PathBuf,
+    },
+    AlreadyCurrent {
+        version: String,
+    },
 }
 
 impl UpdateOutcome {
@@ -138,7 +160,9 @@ impl UpdateOutcome {
     pub fn plain(&self) -> String {
         match self {
             UpdateOutcome::Updated { from, to, .. } => format!("rift updated · v{from} → v{to}"),
-            UpdateOutcome::AlreadyCurrent { version } => format!("rift is already up to date (v{version})"),
+            UpdateOutcome::AlreadyCurrent { version } => {
+                format!("rift is already up to date (v{version})")
+            }
         }
     }
 
@@ -183,11 +207,12 @@ fn next_free_old_path(exe: &std::path::Path) -> PathBuf {
 /// sweep — failures here must never fail the update.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn sweep_stale_old_binaries(exe: &std::path::Path) {
-    let (Some(dir), Some(stem)) = (exe.parent(), exe.file_stem().and_then(|s| s.to_str()))
-    else {
+    let (Some(dir), Some(stem)) = (exe.parent(), exe.file_stem().and_then(|s| s.to_str())) else {
         return;
     };
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -202,14 +227,23 @@ fn sweep_stale_old_binaries(exe: &std::path::Path) {
 }
 
 pub async fn self_update(current: &str) -> Result<UpdateOutcome> {
-    let target = release_target()
-        .with_context(|| format!("no prebuilt binary for {}-{}; update via cargo or the install script", std::env::consts::OS, std::env::consts::ARCH))?;
+    let target = release_target().with_context(|| {
+        format!(
+            "no prebuilt binary for {}-{}; update via cargo or the install script",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
 
-    let latest_tag = fetch_latest_tag().await.context("cannot reach GitHub to check the latest release")?;
+    let latest_tag = fetch_latest_tag()
+        .await
+        .context("cannot reach GitHub to check the latest release")?;
     let latest = latest_tag.trim_start_matches('v').to_string();
     match (parse_version(&latest), parse_version(current)) {
         (Some(l), Some(c)) if l <= c => {
-            return Ok(UpdateOutcome::AlreadyCurrent { version: current.to_string() })
+            return Ok(UpdateOutcome::AlreadyCurrent {
+                version: current.to_string(),
+            })
         }
         _ => {}
     }
@@ -224,13 +258,16 @@ pub async fn self_update(current: &str) -> Result<UpdateOutcome> {
         .send()
         .await?
         .error_for_status()
-        .with_context(|| format!("download failed (release v{latest} may still be building — retry in a minute)"))?
+        .with_context(|| {
+            format!("download failed (release v{latest} may still be building — retry in a minute)")
+        })?
         .bytes()
         .await?;
 
     let exe = std::env::current_exe().context("cannot locate the running executable")?;
     let staged = exe.with_extension("new");
-    std::fs::write(&staged, &bytes).with_context(|| format!("cannot write {}", staged.display()))?;
+    std::fs::write(&staged, &bytes)
+        .with_context(|| format!("cannot write {}", staged.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -250,9 +287,16 @@ pub async fn self_update(current: &str) -> Result<UpdateOutcome> {
         std::fs::rename(&exe, &old).context("cannot move the running executable aside")?;
     }
     if let Err(e) = std::fs::rename(&staged, &exe) {
-        bail!("cannot replace {}: {e} (is it in a directory you can write to?)", exe.display());
+        bail!(
+            "cannot replace {}: {e} (is it in a directory you can write to?)",
+            exe.display()
+        );
     }
-    Ok(UpdateOutcome::Updated { from: current.to_string(), to: latest, path: exe })
+    Ok(UpdateOutcome::Updated {
+        from: current.to_string(),
+        to: latest,
+        path: exe,
+    })
 }
 
 #[cfg(test)]
@@ -313,7 +357,9 @@ mod tests {
         assert!(banner.contains("v2.3.0") && banner.contains("v2.4.0"));
         assert!(banner.contains("/usr/local/bin/rift"));
 
-        let cur = UpdateOutcome::AlreadyCurrent { version: "2.4.0".into() };
+        let cur = UpdateOutcome::AlreadyCurrent {
+            version: "2.4.0".into(),
+        };
         assert!(!cur.did_update());
         assert_eq!(cur.plain(), "rift is already up to date (v2.4.0)");
         assert!(!cur.plain().contains('\x1b'));

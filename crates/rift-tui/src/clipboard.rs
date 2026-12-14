@@ -118,7 +118,10 @@ pub fn paste_via_tool() -> Option<String> {
         // paste — and it is invisible, so it would silently ride into a
         // prompt (or a source file) and break whatever reads it later.
         // clip.exe leaves one behind on everything `/copy` writes.
-        let text = text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text);
+        let text = text
+            .strip_prefix('\u{feff}')
+            .map(str::to_string)
+            .unwrap_or(text);
         return Some(text);
     }
     found_tool.then(String::new)
@@ -133,12 +136,24 @@ fn base64(data: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         out.push(ALPHABET[(n >> 18) as usize & 63] as char);
         out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -161,17 +176,22 @@ mod tests {
         assert_eq!(osc52("hi"), "\x1b]52;c;aGk=\x07");
     }
 
-    /// Ignored by default: it overwrites whatever the developer has copied,
-    /// and headless CI has no clipboard to talk to. Run it deliberately
-    /// (`cargo test -p rift-tui -- --ignored`) after touching either tool
-    /// list — it is what catches a wrong flag or a mangled encoding.
+    /// Self-skips unless `RIFT_LIVE_CLIPBOARD=1`: it overwrites whatever the
+    /// developer has copied, and headless CI has no clipboard to talk to.
+    /// Run it deliberately after touching either tool list — it is what
+    /// catches a wrong flag or a mangled encoding.
     #[tokio::test]
-    #[ignore = "reads and overwrites the real system clipboard"]
     async fn copy_and_paste_round_trip() {
+        if std::env::var_os("RIFT_LIVE_CLIPBOARD").is_none() {
+            eprintln!("skipping: set RIFT_LIVE_CLIPBOARD=1 to run against the real clipboard");
+            return;
+        }
         // Non-ASCII and a newline: the two things the platform tools get
         // wrong (clip.exe's code page, PowerShell's trailing newline).
         let text = "rift ✓ line one\nline two";
-        let tool = copy_via_tool(text).await.expect("no clipboard tool to copy with");
+        let tool = copy_via_tool(text)
+            .await
+            .expect("no clipboard tool to copy with");
         let back = paste_via_tool().expect("no clipboard tool to paste with");
         assert_eq!(back.replace("\r\n", "\n"), text, "round trip via {tool}");
     }

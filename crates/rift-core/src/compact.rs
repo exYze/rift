@@ -168,7 +168,9 @@ fn elide_output(m: &mut Message) {
 /// request of the turn.
 pub fn prune_stale_thinking(messages: &mut [Message]) -> usize {
     let keep = if messages.last().is_some_and(|m| m.role == Role::Tool) {
-        messages.iter().rposition(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+        messages
+            .iter()
+            .rposition(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
     } else {
         None
     };
@@ -251,7 +253,9 @@ fn is_task_anchor(m: &Message) -> bool {
 /// session) must not pin it as the original task — that anchor would ground
 /// every later compaction on nothing.
 fn is_continuation_only(text: &str) -> bool {
-    let t = text.trim().trim_end_matches(['。', '.', '，', ',', '!', '！', '~', '～', '…']);
+    let t = text
+        .trim()
+        .trim_end_matches(['。', '.', '，', ',', '!', '！', '~', '～', '…']);
     let t = t.strip_prefix('请').unwrap_or(t).trim();
     matches!(
         t.to_ascii_lowercase().as_str(),
@@ -274,7 +278,8 @@ fn is_continuation_only(text: &str) -> bool {
 /// actual task; if every candidate is one, fall back to the first message
 /// (better a weak anchor than none).
 fn first_real_user_text(messages: &[Message]) -> Option<String> {
-    let real = |m: &&Message| m.role == Role::User && !is_context_note(m) && !m.content.trim().is_empty();
+    let real =
+        |m: &&Message| m.role == Role::User && !is_context_note(m) && !m.content.trim().is_empty();
     let first = messages.iter().find(real)?;
     if !is_continuation_only(&first.content) {
         return Some(first.content.clone());
@@ -290,7 +295,10 @@ fn first_real_user_text(messages: &[Message]) -> Option<String> {
 /// compaction already captured one, else the first real user message.
 pub fn original_task(messages: &[Message]) -> Option<String> {
     if let Some(anchor) = messages.iter().find(|m| is_task_anchor(m)) {
-        return anchor.content.split_once("\n\n").map(|(_, body)| body.to_string());
+        return anchor
+            .content
+            .split_once("\n\n")
+            .map(|(_, body)| body.to_string());
     }
     first_real_user_text(messages)
 }
@@ -345,7 +353,12 @@ pub fn file_list(items: &[String], max: usize) -> String {
 }
 
 pub fn exploration(messages: &[Message]) -> Exploration {
-    let mut exp = Exploration { read: vec![], changed: vec![], searches: 0, commands: 0 };
+    let mut exp = Exploration {
+        read: vec![],
+        changed: vec![],
+        searches: 0,
+        commands: 0,
+    };
     for m in messages.iter().filter(|m| m.role == Role::Assistant) {
         for tc in &m.tool_calls {
             let path = tc.function.arguments.get("path").and_then(|v| v.as_str());
@@ -391,7 +404,9 @@ const ATTACH_TOTAL_CHARS: usize = 20_000;
 /// tenth of the window (tokens ≈ chars/4), hard-capped. Room for a handful
 /// of source files without undoing the compaction that just ran.
 pub fn attachment_budget_chars(num_ctx: u64) -> usize {
-    (num_ctx / 10).saturating_mul(4).min(ATTACH_TOTAL_CHARS as u64) as usize
+    (num_ctx / 10)
+        .saturating_mul(4)
+        .min(ATTACH_TOTAL_CHARS as u64) as usize
 }
 
 /// Files worth re-attaching after a compaction: everything the agent read,
@@ -505,7 +520,10 @@ fn compaction_message(head: &[Message], summary: &str, plan: &[PlanItem]) -> Mes
     if !exp.is_empty() {
         text.push_str("\n## Files in play (exact paths from your own tool calls)\n");
         if !exp.read.is_empty() {
-            text.push_str(&format!("- read or outlined: {}\n", file_list(&exp.read, DIGEST_MAX_LISTED)));
+            text.push_str(&format!(
+                "- read or outlined: {}\n",
+                file_list(&exp.read, DIGEST_MAX_LISTED)
+            ));
         }
         if !exp.changed.is_empty() {
             text.push_str(&format!(
@@ -520,7 +538,10 @@ fn compaction_message(head: &[Message], summary: &str, plan: &[PlanItem]) -> Mes
             ));
         }
     }
-    if head.iter().any(|m| m.role == Role::Tool && m.content.contains(ELIDE_NOTE)) {
+    if head
+        .iter()
+        .any(|m| m.role == Role::Tool && m.content.contains(ELIDE_NOTE))
+    {
         text.push_str(
             "\nOlder tool outputs were elided — re-read a file only when you need its exact contents.\n",
         );
@@ -537,7 +558,11 @@ fn compaction_message(head: &[Message], summary: &str, plan: &[PlanItem]) -> Mes
 /// `[system, task anchor?, summary message, <current turn verbatim>]`.
 /// The anchor is reused from an earlier compaction whenever one exists —
 /// never re-derived from an already-summarized transcript.
-pub fn rebuild_after_summary(messages: &[Message], summary: &str, plan: &[PlanItem]) -> Vec<Message> {
+pub fn rebuild_after_summary(
+    messages: &[Message],
+    summary: &str,
+    plan: &[PlanItem],
+) -> Vec<Message> {
     let turn = current_turn_start(messages);
     let head = &messages[..turn];
     let mut rebuilt = Vec::with_capacity(messages.len() - turn + 3);
@@ -604,7 +629,10 @@ fn transcript_for_summary(messages: &[Message], max_chars: usize) -> String {
         tail_start -= 1;
     }
     let mut out = lines[..head_end].concat();
-    out.push_str(&format!("[... {} messages omitted for length ...]\n", tail_start - head_end));
+    out.push_str(&format!(
+        "[... {} messages omitted for length ...]\n",
+        tail_start - head_end
+    ));
     out.push_str(&lines[tail_start..].concat());
     out
 }
@@ -656,13 +684,20 @@ pub async fn summarize_history(
     let transcript = summarizer_transcript(head, max_chars);
     let req = ChatRequest {
         model: model.to_string(),
-        messages: vec![Message::system(SUMMARIZER_SYSTEM), Message::user(transcript)],
+        messages: vec![
+            Message::system(SUMMARIZER_SYSTEM),
+            Message::user(transcript),
+        ],
         tools: vec![],
         stream: false,
         think: Some(false),
         effort: None,
         keep_alive: Some("10m".into()),
-        options: Some(ChatOptions { num_ctx: Some(num_ctx), temperature: Some(0.0), num_predict: Some(1500) }),
+        options: Some(ChatOptions {
+            num_ctx: Some(num_ctx),
+            temperature: Some(0.0),
+            num_predict: Some(1500),
+        }),
     };
     let mut noop = |_: StreamDelta| {};
     let outcome = client.chat_stream(&req, &mut noop).await?;
@@ -677,7 +712,11 @@ pub async fn summarize_history(
     if outcome.message.content.trim().is_empty() {
         anyhow::bail!("the summarizer returned an empty summary");
     }
-    Ok(rebuild_after_summary(messages, &outcome.message.content, plan))
+    Ok(rebuild_after_summary(
+        messages,
+        &outcome.message.content,
+        plan,
+    ))
 }
 
 #[cfg(test)]
@@ -701,7 +740,11 @@ mod tests {
                 arguments.insert("path".into(), serde_json::Value::String((*path).into()));
                 ToolCall {
                     id: None,
-                    function: ToolCallFunction { index: None, name: (*name).into(), arguments },
+                    function: ToolCallFunction {
+                        index: None,
+                        name: (*name).into(),
+                        arguments,
+                    },
                 }
             })
             .collect();
@@ -728,10 +771,18 @@ mod tests {
         );
         elide_output(&mut m);
         assert!(m.content.starts_with("START "), "head kept: {}", m.content);
-        assert!(m.content.contains("final: 42 tests failed"), "{}", m.content);
+        assert!(
+            m.content.contains("final: 42 tests failed"),
+            "{}",
+            m.content
+        );
         assert!(m.content.contains("chars omitted"));
         assert!(m.content.contains(ELIDE_NOTE));
-        assert!(m.content.chars().count() < 500, "still bulky: {}", m.content.chars().count());
+        assert!(
+            m.content.chars().count() < 500,
+            "still bulky: {}",
+            m.content.chars().count()
+        );
 
         // Short outputs (stage 3 can hit just-over-threshold ones) still
         // round-trip both ends without panicking.
@@ -770,15 +821,11 @@ mod tests {
         assert_eq!(m[4].thinking.as_deref(), Some("in-flight cot"));
 
         // Between turns no request is pending on a round, so nothing is kept.
-        let mut done = vec![
-            Message::system("sys"),
-            Message::user("turn 1"),
-            {
-                let mut a = assistant("final answer");
-                a.thinking = Some("answer cot".into());
-                a
-            },
-        ];
+        let mut done = vec![Message::system("sys"), Message::user("turn 1"), {
+            let mut a = assistant("final answer");
+            a.thinking = Some("answer cot".into());
+            a
+        }];
         assert_eq!(prune_stale_thinking(&mut done), 1);
         assert!(done[2].thinking.is_none());
     }
@@ -812,7 +859,10 @@ mod tests {
 
     #[test]
     fn budget_subtracts_reserves() {
-        assert_eq!(usable_budget(32_768), 32_768 - OUTPUT_RESERVE - SAFETY_MARGIN);
+        assert_eq!(
+            usable_budget(32_768),
+            32_768 - OUTPUT_RESERVE - SAFETY_MARGIN
+        );
     }
 
     #[test]
@@ -832,7 +882,10 @@ mod tests {
         assert!(compact_due(31458, 32_768));
         // Same cut as the displayed percentage, for every level.
         for used in [0u64, 1, 959, 960, 5000] {
-            assert_eq!(compact_due(used, 1000), used.saturating_mul(100) / 1000 >= COMPACT_AT_PCT);
+            assert_eq!(
+                compact_due(used, 1000),
+                used.saturating_mul(100) / 1000 >= COMPACT_AT_PCT
+            );
         }
         // compact_at IS that first trip point — one below it never fires.
         assert_eq!(compact_at(1000), 960);
@@ -861,8 +914,12 @@ mod tests {
 
     #[test]
     fn is_context_note_flags_notes_and_summaries() {
-        assert!(is_context_note(&Message::user("[system] session resumed — stuff")));
-        assert!(is_context_note(&Message::user(format!("{SUMMARY_PREFIX}. Summary:]\nold"))));
+        assert!(is_context_note(&Message::user(
+            "[system] session resumed — stuff"
+        )));
+        assert!(is_context_note(&Message::user(format!(
+            "{SUMMARY_PREFIX}. Summary:]\nold"
+        ))));
         assert!(!is_context_note(&Message::user("hello")));
         assert!(!is_context_note(&Message::system("sys")));
         assert!(!is_context_note(&assistant("...")));
@@ -973,7 +1030,10 @@ mod tests {
         messages.push(assistant("more work"));
         messages.push(Message::user("next question"));
         let second = rebuild_after_summary(&messages, "SUMMARY TWO", &[]);
-        assert_eq!(second[1].content, first[1].content, "anchor must not be re-derived");
+        assert_eq!(
+            second[1].content, first[1].content,
+            "anchor must not be re-derived"
+        );
         assert!(second[2].content.contains("SUMMARY TWO"));
         assert!(!second[2].content.contains("SUMMARY ONE"));
     }
@@ -991,7 +1051,9 @@ mod tests {
             Message::user("[system] mid-turn nudge"),
         ];
         let rebuilt = rebuild_after_summary(&messages, "S", &[]);
-        assert!(rebuilt.iter().any(|m| m.content == "now polish the changelog"));
+        assert!(rebuilt
+            .iter()
+            .any(|m| m.content == "now polish the changelog"));
         assert_eq!(rebuilt.last().unwrap().content, "[system] mid-turn nudge");
         // The anchor still pins the true first request.
         assert!(rebuilt[1].content.starts_with(TASK_ANCHOR_PREFIX));
@@ -1024,8 +1086,14 @@ mod tests {
             Message::user("current"),
         ];
         let plan = vec![
-            PlanItem { text: "step one".into(), done: true },
-            PlanItem { text: "step two".into(), done: false },
+            PlanItem {
+                text: "step one".into(),
+                done: true,
+            },
+            PlanItem {
+                text: "step two".into(),
+                done: false,
+            },
         ];
         let rebuilt = rebuild_after_summary(&head, "S", &plan);
         let msg = &rebuilt[2].content;
@@ -1093,7 +1161,9 @@ mod tests {
         assert!(msg.content.starts_with("[system] files in play"));
         assert!(msg.content.contains("### small.txt\nhello from disk"));
         assert!(msg.content.contains("### big.txt"));
-        assert!(msg.content.contains("…[truncated — read the file for the rest]"));
+        assert!(msg
+            .content
+            .contains("…[truncated — read the file for the rest]"));
         // Unreadable files are skipped, not noted.
         assert!(!msg.content.contains("missing.txt"));
         // Per-file cap (600 / 2 = 300 chars) keeps big.txt's body short.
@@ -1107,7 +1177,11 @@ mod tests {
     #[test]
     fn anchor_clips_giant_objectives_and_notes_the_file() {
         let huge = format!("{} end-of-paste", "x".repeat(ANCHOR_MAX_CHARS + 5000));
-        let messages = vec![Message::system("sys"), Message::user(huge), Message::user("now do it")];
+        let messages = vec![
+            Message::system("sys"),
+            Message::user(huge),
+            Message::user("now do it"),
+        ];
         let rebuilt = rebuild_after_summary(&messages, "S", &[]);
         let anchor = &rebuilt[1].content;
         assert!(anchor.contains("truncated"));
@@ -1115,11 +1189,18 @@ mod tests {
         assert!(!anchor.contains("end-of-paste"));
         assert!(
             anchor.chars().count()
-                <= TASK_ANCHOR_PREFIX.chars().count() + 2 + ANCHOR_MAX_CHARS + ANCHOR_NOTE.chars().count()
+                <= TASK_ANCHOR_PREFIX.chars().count()
+                    + 2
+                    + ANCHOR_MAX_CHARS
+                    + ANCHOR_NOTE.chars().count()
         );
 
         // Short objectives are pinned whole, no note.
-        let small = vec![Message::system("sys"), Message::user("do X"), Message::user("now do it")];
+        let small = vec![
+            Message::system("sys"),
+            Message::user("do X"),
+            Message::user("now do it"),
+        ];
         let rebuilt = rebuild_after_summary(&small, "S", &[]);
         assert!(rebuilt[1].content.contains("do X"));
         assert!(!rebuilt[1].content.contains("truncated"));

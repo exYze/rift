@@ -129,7 +129,12 @@ impl BgTasks {
 
     /// Register a new running task. Fails when the concurrent-running cap is
     /// reached — the model is told to wait for or kill an existing task.
-    pub fn register(&self, kind: TaskKind, label: &str, pid: Option<u32>) -> Result<(u64, CancellationToken)> {
+    pub fn register(
+        &self,
+        kind: TaskKind,
+        label: &str,
+        pid: Option<u32>,
+    ) -> Result<(u64, CancellationToken)> {
         if self.running_count() >= BG_MAX_RUNNING {
             bail!(
                 "background task limit reached ({BG_MAX_RUNNING} running). Wait for one to finish \
@@ -151,7 +156,10 @@ impl BgTasks {
                 input: None,
             });
         }
-        self.emit(AgentEvent::TaskStarted { id, label: label.to_string() });
+        self.emit(AgentEvent::TaskStarted {
+            id,
+            label: label.to_string(),
+        });
         Ok((id, cancel))
     }
 
@@ -166,25 +174,32 @@ impl BgTasks {
 
     /// Send a line to a running task's stdin (a trailing newline is added).
     pub fn send_input(&self, id: u64, line: &str) -> Result<()> {
-        let Ok(tasks) = self.inner.lock() else { bail!("task registry lock poisoned") };
+        let Ok(tasks) = self.inner.lock() else {
+            bail!("task registry lock poisoned")
+        };
         let Some(t) = tasks.iter().find(|t| t.id == id) else {
             bail!("no background task #{id}");
         };
         if t.status != TaskStatus::Running {
-            bail!("task #{id} is not running (status: {})", t.status.describe());
+            bail!(
+                "task #{id} is not running (status: {})",
+                t.status.describe()
+            );
         }
         let Some(input) = &t.input else {
             bail!("task #{id} does not accept input (only shell tasks have stdin)");
         };
-        input
-            .send(line.to_string())
-            .map_err(|_| anyhow::anyhow!("task #{id}'s stdin is closed (the process likely exited)"))
+        input.send(line.to_string()).map_err(|_| {
+            anyhow::anyhow!("task #{id}'s stdin is closed (the process likely exited)")
+        })
     }
 
     /// Close a running task's stdin (EOF) — programs that read stdin to the
     /// end (sort, filters, many REPLs) finish only after this.
     pub fn close_input(&self, id: u64) -> Result<()> {
-        let Ok(mut tasks) = self.inner.lock() else { bail!("task registry lock poisoned") };
+        let Ok(mut tasks) = self.inner.lock() else {
+            bail!("task registry lock poisoned")
+        };
         let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
             bail!("no background task #{id}");
         };
@@ -215,8 +230,12 @@ impl BgTasks {
     /// user/model already killed stays Killed and stays silent.
     pub fn finish(&self, id: u64, exit: Option<i32>) {
         let ev = {
-            let Ok(mut tasks) = self.inner.lock() else { return };
-            let Some(t) = tasks.iter_mut().find(|t| t.id == id) else { return };
+            let Ok(mut tasks) = self.inner.lock() else {
+                return;
+            };
+            let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
+                return;
+            };
             if t.status != TaskStatus::Running {
                 return;
             }
@@ -240,12 +259,17 @@ impl BgTasks {
     /// next await point) and terminate its process tree (shells).
     pub fn kill(&self, id: u64) -> Result<TaskView> {
         let (view, pid, cancel) = {
-            let Ok(mut tasks) = self.inner.lock() else { bail!("task registry lock poisoned") };
+            let Ok(mut tasks) = self.inner.lock() else {
+                bail!("task registry lock poisoned")
+            };
             let Some(t) = tasks.iter_mut().find(|t| t.id == id) else {
                 bail!("no background task #{id} — the task tool with no arguments lists them");
             };
             if t.status != TaskStatus::Running {
-                bail!("task #{id} is not running (status: {})", t.status.describe());
+                bail!(
+                    "task #{id} is not running (status: {})",
+                    t.status.describe()
+                );
             }
             t.status = TaskStatus::Killed;
             (view_of(t), t.pid, t.cancel.clone())
@@ -258,7 +282,10 @@ impl BgTasks {
     }
 
     pub fn list(&self) -> Vec<TaskView> {
-        self.inner.lock().map(|tasks| tasks.iter().map(view_of).collect()).unwrap_or_default()
+        self.inner
+            .lock()
+            .map(|tasks| tasks.iter().map(view_of).collect())
+            .unwrap_or_default()
     }
 
     /// Status row + full accumulated output of one task.
@@ -306,7 +333,9 @@ pub fn kill_tree(pid: u32) {
     {
         let _ = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("kill -9 -{pid} 2>/dev/null || kill -9 {pid} 2>/dev/null"))
+            .arg(format!(
+                "kill -9 -{pid} 2>/dev/null || kill -9 {pid} 2>/dev/null"
+            ))
             .spawn();
     }
     #[cfg(windows)]
@@ -329,7 +358,9 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         reg.set_notify(tx);
 
-        let (id, _cancel) = reg.register(TaskKind::Shell, "cargo build", Some(1234)).unwrap();
+        let (id, _cancel) = reg
+            .register(TaskKind::Shell, "cargo build", Some(1234))
+            .unwrap();
         assert_eq!(reg.running_count(), 1);
         matches!(rx.try_recv().unwrap(), AgentEvent::TaskStarted { .. });
 
@@ -338,7 +369,12 @@ mod tests {
         reg.finish(id, Some(0));
         assert_eq!(reg.running_count(), 0);
         match rx.try_recv().unwrap() {
-            AgentEvent::TaskFinished { id: fid, ok, preview, .. } => {
+            AgentEvent::TaskFinished {
+                id: fid,
+                ok,
+                preview,
+                ..
+            } => {
                 assert_eq!(fid, id);
                 assert!(ok);
                 assert!(preview.contains("finished"));
@@ -359,7 +395,9 @@ mod tests {
         let reg = BgTasks::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         reg.set_notify(tx);
-        let (id, cancel) = reg.register(TaskKind::Agent, "audit the tests", None).unwrap();
+        let (id, cancel) = reg
+            .register(TaskKind::Agent, "audit the tests", None)
+            .unwrap();
         let _ = rx.try_recv(); // TaskStarted
         let view = reg.kill(id).unwrap();
         assert_eq!(view.status, TaskStatus::Killed);
@@ -384,7 +422,10 @@ mod tests {
         reg.clear_notify();
         // With every sender gone, recv resolves None instead of hanging.
         let closed = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
-        assert!(matches!(closed, Ok(None)), "channel did not close after clear_notify");
+        assert!(
+            matches!(closed, Ok(None)),
+            "channel did not close after clear_notify"
+        );
         // Emitting after detach is a silent no-op, not a panic.
         reg.emit(AgentEvent::Info("dropped".into()));
     }
@@ -393,7 +434,8 @@ mod tests {
     fn running_cap_enforced() {
         let reg = BgTasks::default();
         for i in 0..BG_MAX_RUNNING {
-            reg.register(TaskKind::Shell, &format!("job {i}"), None).unwrap();
+            reg.register(TaskKind::Shell, &format!("job {i}"), None)
+                .unwrap();
         }
         assert!(reg.register(TaskKind::Shell, "one too many", None).is_err());
         // Finishing one frees a slot.

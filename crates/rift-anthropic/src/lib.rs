@@ -43,7 +43,11 @@ impl AnthropicClient {
         if !base.ends_with("/v1") {
             base = format!("{base}/v1");
         }
-        Self { base_url: base, api_key, http: http_client() }
+        Self {
+            base_url: base,
+            api_key,
+            http: http_client(),
+        }
     }
 
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -111,7 +115,11 @@ fn build_request(req: &ChatRequest) -> AnthropicRequest {
     // only for the current turn's tool loop; older assistant turns are built
     // from neutral fields so cross-provider histories and pruned/compacted
     // clones stay valid.
-    let last_user = req.messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
+    let last_user = req
+        .messages
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(0);
 
     let mut messages: Vec<Value> = Vec::new();
     for (i, m) in req.messages.iter().enumerate() {
@@ -160,9 +168,9 @@ fn build_request(req: &ChatRequest) -> AnthropicRequest {
                     .last_mut()
                     .filter(|v| {
                         v["role"] == "user"
-                            && v["content"].as_array().is_some_and(|a| {
-                                a.iter().all(|b| b["type"] == "tool_result")
-                            })
+                            && v["content"]
+                                .as_array()
+                                .is_some_and(|a| a.iter().all(|b| b["type"] == "tool_result"))
                     })
                     .and_then(|v| v["content"].as_array_mut())
                     .map(|a| a.push(block.clone()))
@@ -309,9 +317,16 @@ fn apply_event(
     on_delta: &mut (dyn FnMut(StreamDelta) + Send),
 ) -> Result<Vec<ToolCall>> {
     let mut completed = Vec::new();
-    match value.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
+    match value
+        .get("type")
+        .and_then(|t| t.as_str())
+        .unwrap_or_default()
+    {
         "message_start" => {
-            if let Some(n) = value.pointer("/message/usage/input_tokens").and_then(|v| v.as_u64()) {
+            if let Some(n) = value
+                .pointer("/message/usage/input_tokens")
+                .and_then(|v| v.as_u64())
+            {
                 acc.input_tokens = n;
             }
         }
@@ -319,17 +334,33 @@ fn apply_event(
             let index = value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let block = value.get("content_block").cloned().unwrap_or_default();
             let slot = block_at(acc, index)?;
-            slot.kind = block.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+            slot.kind = block
+                .get("type")
+                .and_then(|t| t.as_str())
+                .unwrap_or_default()
+                .to_string();
             if slot.kind == "tool_use" {
-                slot.tool_id = block.get("id").and_then(|v| v.as_str()).unwrap_or_default().into();
-                slot.tool_name = block.get("name").and_then(|v| v.as_str()).unwrap_or_default().into();
+                slot.tool_id = block
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .into();
+                slot.tool_name = block
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .into();
             }
         }
         "content_block_delta" => {
             let index = value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let delta = value.get("delta").cloned().unwrap_or_default();
             let slot = block_at(acc, index)?;
-            match delta.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
+            match delta
+                .get("type")
+                .and_then(|t| t.as_str())
+                .unwrap_or_default()
+            {
                 "text_delta" => {
                     if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
                         slot.text.push_str(t);
@@ -380,7 +411,10 @@ fn apply_event(
             if let Some(sr) = value.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
                 acc.stop_reason = Some(sr.to_string());
             }
-            if let Some(n) = value.pointer("/usage/output_tokens").and_then(|v| v.as_u64()) {
+            if let Some(n) = value
+                .pointer("/usage/output_tokens")
+                .and_then(|v| v.as_u64())
+            {
                 acc.output_tokens = n;
             }
         }
@@ -437,14 +471,18 @@ impl Provider for AnthropicClient {
                 models
                     .iter()
                     .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
-                    .map(|id| ModelEntry { name: id.to_string(), capabilities: vec![] })
+                    .map(|id| ModelEntry {
+                        name: id.to_string(),
+                        capabilities: vec![],
+                    })
                     .collect()
             })
             .unwrap_or_default())
     }
 
     async fn show(&self, model: &str) -> Result<ModelCapabilities> {
-        let resp = send_with_retry(self.req(reqwest::Method::GET, &format!("/models/{model}"))).await?;
+        let resp =
+            send_with_retry(self.req(reqwest::Method::GET, &format!("/models/{model}"))).await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -478,11 +516,15 @@ impl Provider for AnthropicClient {
             );
         }
         let body = build_request(req);
-        let resp = send_with_retry(self.req(reqwest::Method::POST, "/messages").json(&body)).await?;
+        let resp =
+            send_with_retry(self.req(reqwest::Method::POST, "/messages").json(&body)).await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("anthropic api error ({status}): {}", api_error_message(&text)));
+            return Err(anyhow!(
+                "anthropic api error ({status}): {}",
+                api_error_message(&text)
+            ));
         }
 
         let mut acc = StreamAcc::default();
@@ -492,7 +534,9 @@ impl Provider for AnthropicClient {
         // payload repeats the type) and `data: {json}` lines; the stream ends
         // with message_stop + connection close, no [DONE] sentinel.
         for_each_line(resp.bytes_stream(), |line| {
-            let Some(payload) = line.strip_prefix("data:") else { return Ok(LineFlow::Continue) };
+            let Some(payload) = line.strip_prefix("data:") else {
+                return Ok(LineFlow::Continue);
+            };
             let payload = payload.trim();
             if payload.is_empty() {
                 return Ok(LineFlow::Continue);
@@ -527,7 +571,9 @@ impl Provider for AnthropicClient {
                     }));
                 }
                 "tool_use" => {
-                    let input: Value = parse_tool_input(&b.tool_args).map(Value::Object).unwrap_or(json!({}));
+                    let input: Value = parse_tool_input(&b.tool_args)
+                        .map(Value::Object)
+                        .unwrap_or(json!({}));
                     raw_blocks.push(json!({
                         "type": "tool_use",
                         "id": b.tool_id,
@@ -584,7 +630,11 @@ mod tests {
             think: None,
             effort: None,
             keep_alive: None,
-            options: Some(ChatOptions { num_ctx: Some(32768), temperature: Some(0.2), num_predict: None }),
+            options: Some(ChatOptions {
+                num_ctx: Some(32768),
+                temperature: Some(0.2),
+                num_predict: None,
+            }),
         }
     }
 
@@ -600,7 +650,10 @@ mod tests {
         assert_eq!(built.messages[0]["role"], "user");
         // The conversation tail carries the second cache breakpoint.
         let last_content = &built.messages[0]["content"];
-        assert_eq!(last_content[0]["cache_control"]["type"], "ephemeral", "tail breakpoint missing: {last_content}");
+        assert_eq!(
+            last_content[0]["cache_control"]["type"], "ephemeral",
+            "tail breakpoint missing: {last_content}"
+        );
         assert_eq!(built.tools[0]["name"], "read");
         assert!(built.tools[0]["input_schema"].is_object());
         assert_eq!(built.max_tokens, DEFAULT_MAX_TOKENS);
@@ -616,11 +669,19 @@ mod tests {
         assistant.tool_calls = vec![
             ToolCall {
                 id: Some("toolu_1".into()),
-                function: ToolCallFunction { index: Some(0), name: "read".into(), arguments: Map::new() },
+                function: ToolCallFunction {
+                    index: Some(0),
+                    name: "read".into(),
+                    arguments: Map::new(),
+                },
             },
             ToolCall {
                 id: Some("toolu_2".into()),
-                function: ToolCallFunction { index: Some(1), name: "read".into(), arguments: Map::new() },
+                function: ToolCallFunction {
+                    index: Some(1),
+                    name: "read".into(),
+                    arguments: Map::new(),
+                },
             },
         ];
         let mut r1 = Message::tool_result("read", "one");
@@ -638,7 +699,9 @@ mod tests {
         assert_eq!(results[1]["tool_use_id"], "toolu_2");
         // The assistant echo carries tool_use blocks with the same ids.
         let assistant_blocks = built.messages[1]["content"].as_array().unwrap();
-        assert!(assistant_blocks.iter().any(|b| b["type"] == "tool_use" && b["id"] == "toolu_1"));
+        assert!(assistant_blocks
+            .iter()
+            .any(|b| b["type"] == "tool_use" && b["id"] == "toolu_1"));
     }
 
     #[test]
@@ -647,7 +710,10 @@ mod tests {
         req.think = Some(true);
         let built = build_request(&req);
         assert_eq!(built.thinking.as_ref().unwrap()["type"], "adaptive");
-        assert!(built.temperature.is_none(), "sampling params 400 alongside adaptive thinking");
+        assert!(
+            built.temperature.is_none(),
+            "sampling params 400 alongside adaptive thinking"
+        );
         // think=Some(false) must OMIT the field ({"type":"disabled"} 400s on
         // Fable-tier models), not send disabled.
         req.think = Some(false);
