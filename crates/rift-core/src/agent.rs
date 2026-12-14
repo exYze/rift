@@ -962,6 +962,11 @@ impl Agent {
             used_tools = true;
 
             let mut plan_called_this_round = false;
+            // Images the model asked for (a `read` of a picture). Handed over
+            // after the whole round's tool results: OpenAI-compatible servers
+            // accept images only on user messages, never tool messages, and
+            // they must not split an assistant message's tool-result group.
+            let mut image_notes: Vec<Message> = Vec::new();
             for call in tool_calls {
                 let requested_name = call.function.name.clone();
                 let canonical = self.registry.resolve_alias(&requested_name).to_string();
@@ -1080,7 +1085,26 @@ impl Agent {
                 let mut result_msg = Message::tool_result(requested_name, result);
                 result_msg.tool_call_id = call.id.clone();
                 self.messages.push(result_msg);
+
+                // `read` on an image succeeded — queue the bytes for a
+                // user-role note after this round so vision models can look.
+                if ok && canonical == "read" {
+                    if let Some(rel) = call.function.arguments.get("path").and_then(|v| v.as_str()) {
+                        let path = self.ctx.resolve(rel);
+                        if let Some(mime) = crate::images::media_type(&path) {
+                            if let Ok((url, kb)) = crate::images::data_url(&path) {
+                                let mut note = Message::user(format!(
+                                    "[system] the read tool opened image {} ({mime}, {kb} KB); it is attached here for you to view.",
+                                    path.display()
+                                ));
+                                note.images = vec![url];
+                                image_notes.push(note);
+                            }
+                        }
+                    }
+                }
             }
+            self.messages.extend(image_notes);
 
             // Stuck-turn guard, evaluated once per iteration after its tool
             // calls. A hard cap ends the turn in a handful of steps instead

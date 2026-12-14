@@ -155,9 +155,9 @@ fn help_text() -> String {
          copy: drag the mouse inside either pane — the selection is copied on release, Esc clears it; \
          /copy [all|log] grabs a whole pane; Ctrl+T toggles mouse capture (off = the terminal's own selection)\n\
          paste: Ctrl+V or right-click drops the clipboard into the input — text at the cursor, an image \
-         staged as an attachment\n\
+         staged as an attachment; dropping an image FILE (or pasting its path) stages it too\n\
          @path in a prompt attaches a file outline; @photo.png attaches the image itself \
-         (vision models) — Tab completes either",
+         (vision models), and so does a bare/quoted picture path — Tab completes either",
     );
     out
 }

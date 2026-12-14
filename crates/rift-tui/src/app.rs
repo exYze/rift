@@ -2051,6 +2051,74 @@ mod tests {
     }
 
     #[test]
+    fn bare_and_quoted_image_paths_attach() {
+        let dir = std::env::temp_dir().join(format!("rift-img-bare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(dir.join("with space.png"), [0x89, b'P', b'N', b'G']).unwrap();
+
+        // A bare absolute path (a dragged screenshot pasted into the prompt)
+        // attaches without the @ prefix.
+        let shot = dir.join("shot.png");
+        let (_, notes, images) =
+            expand_mentions(&format!("看下 {} 里的报错", shot.display()), &dir);
+        assert_eq!(images.len(), 1);
+        assert!(notes.iter().any(|n| n.contains("attached image")));
+
+        // Quoted path with a space; bare paths leave the prompt text alone.
+        let input = format!("what is wrong in '{}'", dir.join("with space.png").display());
+        let (expanded, _, images) = expand_mentions(&input, &dir);
+        assert_eq!(images.len(), 1);
+        assert_eq!(expanded, input);
+
+        // The file:// form terminals produce on drag-and-drop.
+        let (_, _, images) = expand_mentions(&format!("file://{}", shot.display()), &dir);
+        assert_eq!(images.len(), 1);
+
+        // A bare TEXT file stays text — outlines still require the @.
+        std::fs::write(dir.join("a.rs"), "fn main() {}").unwrap();
+        assert!(expand_mentions("look at a.rs", &dir).2.is_empty());
+
+        // @ and bare spellings of the same file attach once.
+        let p = shot.display().to_string();
+        assert_eq!(expand_mentions(&format!("@{p} and {p}"), &dir).2.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prose_apostrophes_do_not_swallow_mentions() {
+        let dir = std::env::temp_dir().join(format!("rift-img-apos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        let (_, _, images) = expand_mentions("what's wrong in @shot.png?", &dir);
+        assert_eq!(images.len(), 1, "apostrophe broke tokenization");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pasted_image_path_is_staged_not_typed() {
+        let dir = std::env::temp_dir().join(format!("rift-img-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::write(dir.join("a b.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        let shot = dir.join("shot.png");
+        // Trailing newline from a copied path still matches.
+        assert_eq!(staged_image_path(&format!("{}\n", shot.display()), &dir), Some(shot.clone()));
+        // Quoted path with spaces, and the file:// URI form.
+        assert_eq!(
+            staged_image_path(&format!("'{}'", dir.join("a b.png").display()), &dir),
+            Some(dir.join("a b.png"))
+        );
+        assert_eq!(staged_image_path(&format!("file://{}", shot.display()), &dir), Some(shot));
+        // Everything else stays plain text: prose, multi-token, non-image.
+        assert!(staged_image_path("hello", &dir).is_none());
+        assert!(staged_image_path("two words", &dir).is_none());
+        std::fs::write(dir.join("a.rs"), "fn main() {}").unwrap();
+        assert!(staged_image_path("a.rs", &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn head_of_caps_long_files() {
         let content: String = (0..200).map(|i| format!("line {i}\n")).collect();
         let head = head_of(&content);
@@ -2866,6 +2934,23 @@ impl App {
                 // One insert for the whole clipboard, exactly like bracketed
                 // paste: embedded newlines must not act as Enter presses.
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                // Clipboard text that is just an image path (copied in a file
+                // manager) stages as an attachment rather than a dead path.
+                let staged = staged_image_path(&text, &self.cwd)
+                    .and_then(|path| read_image_data_url(&path).ok().map(|(url, kb)| (path, url, kb)));
+                if let Some((path, url, kb)) = staged {
+                    self.pending_paste.push(url);
+                    self.transcript.push_block(
+                        Kind::Info,
+                        format!(
+                            "📋 image attached from pasted path ({}, {kb} KB, {} staged) — it goes with your next message",
+                            path.display(),
+                            self.pending_paste.len()
+                        ),
+                    );
+                    self.status = "image staged — type your message".into();
+                    return;
+                }
                 let chars = text.chars().count();
                 self.input.insert_str(self.cursor, &text);
                 self.cursor += text.len();
@@ -3688,41 +3773,157 @@ fn split_bold(s: &str, base: Style, bold: Style) -> Vec<(Style, String)> {
     runs
 }
 
-/// Expand `@path` tokens: for each existing file, append an outline (or a
-/// capped head for unsupported types) to the prompt. Token-stingy on purpose
-/// — the model can still `read` for exact lines. Returns the expanded prompt
-/// and activity-log notes about what was attached.
+/// Split free text into path-like tokens. Whitespace separates, except inside
+/// '…'/"…" quotes — a file dragged into the terminal arrives quoted when its
+/// path contains spaces — and a backslash-escaped space stays inside a token.
+/// Backslashes are NOT generally escapes: Windows paths would lose their
+/// separators otherwise.
+fn path_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' {
+                    let mut peek = chars.clone();
+                    match peek.next() {
+                        Some(n) if n == q || n == '\\' => {
+                            chars = peek;
+                            cur.push(n);
+                        }
+                        _ => cur.push(c),
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                // A quote only groups when it OPENS a token: prose like
+                // "what's wrong" must not swallow the rest of the line.
+                if (c == '"' || c == '\'') && (cur.is_empty() || cur == "@") {
+                    quote = Some(c);
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                } else if c == '\\' {
+                    let mut peek = chars.clone();
+                    match peek.next() {
+                        Some(n) if n.is_whitespace() || n == '\\' || n == '\'' || n == '"' => {
+                            chars = peek;
+                            cur.push(n);
+                        }
+                        _ => cur.push(c),
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Normalize one token into a path: drop a leading `@`, `file://` (and its
+/// `localhost` host), and the punctuation people end sentences with.
+fn clean_token(tok: &str) -> String {
+    const TRAIL: [char; 17] = [
+        ',', '.', ';', ':', '!', '?', ')', ']', '}', '，', '。', '；', '：', '！', '？', '）', '】',
+    ];
+    let mut t = tok.strip_prefix('@').unwrap_or(tok).to_string();
+    t = t.trim_end_matches(|c: char| TRAIL.contains(&c)).to_string();
+    if let Some(rest) = t.strip_prefix("file://") {
+        t = rest.strip_prefix("localhost").unwrap_or(rest).to_string();
+    }
+    // file:///C:/... leaves a leading slash before the drive letter.
+    if cfg!(windows) {
+        if let Some(rest) = t.strip_prefix('/') {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                t = rest.to_string();
+            }
+        }
+    }
+    t
+}
+
+/// Resolve one token to an existing image file, if that is what it names.
+fn image_path_token(tok: &str, cwd: &std::path::Path) -> Option<PathBuf> {
+    let rel = clean_token(tok);
+    if rel.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(&rel);
+    let path = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    (path.is_file() && image_media_type(&path).is_some()).then_some(path)
+}
+
+/// A clipboard/drag payload that is exactly one existing image path — a file
+/// manager's "copy path", a dragged screenshot, a `file://` URI — attaches
+/// as an image instead of being typed out as unreadable text.
+fn staged_image_path(data: &str, cwd: &std::path::Path) -> Option<PathBuf> {
+    let text = data.trim();
+    if text.is_empty() || text.contains('\n') {
+        return None;
+    }
+    let tokens = path_tokens(text);
+    if tokens.len() != 1 {
+        return None;
+    }
+    image_path_token(&tokens[0], cwd)
+}
+
+/// Expand path tokens: image files — `@shot.png`, a bare `/path/shot.png`, a
+/// quoted dragged path — attach as base64 for vision models. Text files keep
+/// the `@`-only, token-stingy outline treatment: the model can still `read`
+/// for exact lines. Returns the expanded prompt and activity-log notes about
+/// what was attached.
 fn expand_mentions(input: &str, cwd: &std::path::Path) -> (String, Vec<String>, Vec<String>) {
     let mut expanded = input.to_string();
     let mut notes = Vec::new();
     let mut images = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for token in input.split_whitespace() {
-        let Some(rel) = token.strip_prefix('@') else { continue };
-        let rel = rel.trim_end_matches([',', '.', ';', ':', '!', '?', ')']);
-        if rel.is_empty() || !seen.insert(rel.to_string()) {
+    for token in path_tokens(input) {
+        let mention = token.starts_with('@');
+        let rel = clean_token(&token);
+        if rel.is_empty() || !seen.insert(rel.clone()) {
             continue;
         }
-        let path = if std::path::Path::new(rel).is_absolute() {
-            PathBuf::from(rel)
+        let path = if std::path::Path::new(&rel).is_absolute() {
+            PathBuf::from(&rel)
         } else {
-            cwd.join(rel)
+            cwd.join(&rel)
         };
         if !path.is_file() {
-            notes.push(format!("@{rel} not found — sent as plain text"));
+            if mention {
+                notes.push(format!("@{rel} not found — sent as plain text"));
+            }
             continue;
         }
         // Images attach as base64 for vision models; text keeps the
         // token-stingy outline treatment.
-        if let Some(mime) = image_media_type(&path) {
-            match read_image_data_url(&path, mime) {
+        if image_media_type(&path).is_some() {
+            match read_image_data_url(&path) {
                 Ok((url, kb)) => {
                     images.push(url);
-                    expanded.push_str(&format!("\n\n[attached image {rel} — mentioned as @{rel}]"));
+                    if mention {
+                        expanded.push_str(&format!("\n\n[attached image {rel} — mentioned as @{rel}]"));
+                    }
                     notes.push(format!("attached image {rel} ({kb} KB — needs a vision-capable model)"));
                 }
-                Err(e) => notes.push(format!("@{rel}: {e} — sent as plain text")),
+                Err(e) => {
+                    notes.push(format!("@{rel}: {e} — sent as plain text"));
+                }
             }
+            continue;
+        }
+        if !mention {
             continue;
         }
         let Ok(content) = std::fs::read_to_string(&path) else {
@@ -3853,36 +4054,20 @@ pub(crate) fn clipboard_image_data_url() -> anyhow::Result<(String, u64)> {
         Ok(_) => anyhow::bail!("no image on the clipboard (copy a screenshot first)"),
         Err(e) => anyhow::bail!("clipboard tool unavailable: {e}"),
     }
-    let result = read_image_data_url(&out, "image/png");
+    let result = read_image_data_url(&out);
     let _ = std::fs::remove_file(&out);
     result
 }
 
 /// Image media type by extension; None = not an image we attach.
 pub(crate) fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "bmp" => Some("image/bmp"),
-        _ => None,
-    }
+    rift_core::images::media_type(path)
 }
 
-/// Read an image file into a data URL, capped so a stray screenshot dump
-/// can't blow up the request. Returns (data URL, size in KB).
-pub(crate) fn read_image_data_url(path: &std::path::Path, mime: &str) -> anyhow::Result<(String, u64)> {
-    use base64::Engine;
-    const IMAGE_MAX_BYTES: u64 = 10 * 1024 * 1024;
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > IMAGE_MAX_BYTES {
-        anyhow::bail!("image is {} MB (max 10 MB)", meta.len() / (1024 * 1024));
-    }
-    let bytes = std::fs::read(path)?;
-    let kb = (bytes.len() as u64) / 1024;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok((format!("data:{mime};base64,{encoded}"), kb))
+/// Read an image file into a data URL (capped in rift-core). Returns
+/// (data URL, size in KB).
+pub(crate) fn read_image_data_url(path: &std::path::Path) -> anyhow::Result<(String, u64)> {
+    rift_core::images::data_url(path)
 }
 
 /// Compact display form of a seeded (resumed) user message. Expanded command
@@ -4309,6 +4494,25 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                 UiMsg::Prompt(prompt, images, cancel) => {
                     if !images.is_empty() {
                         agent.attach_images(images);
+                        // Native Ollama reports capabilities honestly, so a
+                        // missing "vision" here is worth a warning before the
+                        // user wonders why the model ignored the picture.
+                        // OpenAI-compatible endpoints don't expose it — the
+                        // server accepts or rejects the image parts itself.
+                        let native_ollama =
+                            !agent.client().base_url().trim_end_matches('/').ends_with("/v1");
+                        if native_ollama {
+                            if let Ok(caps) = agent.client().show(&agent.cfg.model).await {
+                                if !caps.supports("vision") {
+                                    let _ = ev_tx.send(AgentEvent::Warning(format!(
+                                        "model '{}' does not report the vision capability — \
+                                         the image may be ignored; switch with /model to a \
+                                         vision model",
+                                        agent.cfg.model
+                                    )));
+                                }
+                            }
+                        }
                     }
                     // Re-installed every turn (cheap) so /save and /model
                     // changes are picked up: a compaction must first write
@@ -5486,11 +5690,29 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                     // so embedded newlines never act as Enter presses mid-paste.
                     // Terminals encode paste newlines as \r — normalize to \n.
                     let data = data.replace("\r\n", "\n").replace('\r', "\n");
-                    app.input_sel = None;
-                    app.input.insert_str(app.cursor, &data);
-                    app.cursor += data.len();
-                    app.palette_off = false;
-                    app.palette_idx = 0;
+                    // A dragged-in file (or a file manager's "copy path")
+                    // arrives as text; attach it as an image instead of
+                    // stuffing an unreadable path into the prompt.
+                    let staged = staged_image_path(&data, &app.cwd)
+                        .and_then(|path| read_image_data_url(&path).ok().map(|(url, kb)| (path, url, kb)));
+                    if let Some((path, url, kb)) = staged {
+                        app.pending_paste.push(url);
+                        app.transcript.push_block(
+                            Kind::Info,
+                            format!(
+                                "📋 image attached from pasted path ({}, {kb} KB, {} staged) — it goes with your next message",
+                                path.display(),
+                                app.pending_paste.len()
+                            ),
+                        );
+                        app.status = "image staged — type your message".into();
+                    } else {
+                        app.input_sel = None;
+                        app.input.insert_str(app.cursor, &data);
+                        app.cursor += data.len();
+                        app.palette_off = false;
+                        app.palette_idx = 0;
+                    }
                 }
                 Event::Mouse(mouse) => {
                     // Route the wheel to the pane under the cursor (the hidden

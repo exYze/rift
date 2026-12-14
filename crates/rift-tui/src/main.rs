@@ -754,8 +754,8 @@ async fn main() -> Result<()> {
             let mut images = Vec::new();
             for path in &cli.attach {
                 let name = path.display();
-                if let Some(mime) = app::image_media_type(path) {
-                    let (url, kb) = app::read_image_data_url(path, mime)
+                if app::image_media_type(path).is_some() {
+                    let (url, kb) = app::read_image_data_url(path)
                         .with_context(|| format!("attaching {name}"))?;
                     eprintln!("attached image {name} ({kb} KB — needs a vision-capable model)");
                     images.push(url);

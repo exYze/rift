@@ -1028,7 +1028,7 @@ impl ToolCtx {
         Ok(restored)
     }
 
-    fn resolve(&self, path: &str) -> PathBuf {
+    pub(crate) fn resolve(&self, path: &str) -> PathBuf {
         let p = Path::new(path);
         if p.is_absolute() {
             p.to_path_buf()
@@ -1352,7 +1352,7 @@ impl Tool for ReadTool {
         "read"
     }
     fn description(&self) -> &str {
-        "Read a text file. Returns line-numbered content. An unbounded read of a large source file returns its outline first — pass offset/limit to read exact line ranges."
+        "Read a text file. Returns line-numbered content. An unbounded read of a large source file returns its outline first — pass offset/limit to read exact line ranges. Image files (png/jpg/gif/webp/bmp) are attached so you can see them."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -1373,6 +1373,19 @@ impl Tool for ReadTool {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{}", enoent_hint(&ctx.cwd, &path).await),
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
         };
+        // Images are not an error, and the extension decides — looks_binary
+        // only spots NULs, which a text-ish image can lack. The agent loop
+        // attaches the bytes as a user-role image note right after this tool
+        // result, so a vision model gets to look at the file it asked for.
+        if let Some(mime) = crate::images::media_type(&path) {
+            return Ok(match crate::images::data_url(&path) {
+                Ok((_, kb)) => format!(
+                    "Image file {} ({mime}, {kb} KB) — attached below for you to view.",
+                    path.display()
+                ),
+                Err(e) => format!("Image file {} — {e:#}", path.display()),
+            });
+        }
         if looks_binary(&bytes) {
             bail!("{} appears to be a binary file", path.display());
         }
@@ -3658,6 +3671,28 @@ mod tests {
         let out = ReadTool.execute(&args, &ctx).await.unwrap();
         assert!(out.contains("return 2"), "small file must read verbatim: {out}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_reports_images_as_attached_not_binary_errors() {
+        let dir = std::env::temp_dir().join(format!("rift-read-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A real (tiny) PNG header — no NUL bytes in the head, so the old
+        // looks_binary gate would have misread it as text.
+        std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        let ctx = ToolCtx::new(&dir);
+        let mut args = Map::new();
+        args.insert("path".into(), Value::String("shot.png".into()));
+        let out = ReadTool.execute(&args, &ctx).await.unwrap();
+        assert!(out.contains("Image file"), "got: {out}");
+        assert!(out.contains("attached below"), "got: {out}");
+
+        // A non-image binary keeps the old error.
+        std::fs::write(dir.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+        args.insert("path".into(), Value::String("blob.bin".into()));
+        let err = ReadTool.execute(&args, &ctx).await.unwrap_err();
+        assert!(err.to_string().contains("binary"), "got: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
