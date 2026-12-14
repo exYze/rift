@@ -10,6 +10,28 @@ use super::prompts::*;
 use super::render::*;
 use super::*;
 
+/// Copy a finished selection off the UI thread (the helpers shell out) and
+/// report which clipboard it landed in. Both gestures — right-click and
+/// releasing a drag — go through here.
+fn copy_selection(fx: &mpsc::UnboundedSender<UiEffect>, text: String) {
+    let fx = fx.clone();
+    tokio::spawn(async move {
+        let chars = text.chars().count();
+        let msg = match crate::clipboard::copy_via_tool(&text).await {
+            Some(tool) => {
+                format!("copied {chars} chars (via {tool}) — Esc clears the selection")
+            }
+            None => {
+                let _ = fx.send(UiEffect::Osc52(text));
+                format!("sent {chars} chars to the terminal clipboard (OSC 52)")
+            }
+        };
+        // Status only: a Done here would reset the busy state of a turn
+        // running while the user selects text.
+        let _ = fx.send(UiEffect::Status(msg));
+    });
+}
+
 pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpec>> {
     let TuiOptions {
         model,
@@ -87,12 +109,38 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                 UiMsg::Prompt(prompt, images, cancel) => {
                     if !images.is_empty() {
                         agent.attach_images(images);
+                        // Native Ollama reports capabilities honestly, so a
+                        // missing "vision" here is worth a warning before the
+                        // user wonders why the model ignored the picture.
+                        // OpenAI-compatible endpoints don't expose it — the
+                        // server accepts or rejects the image parts itself.
+                        let native_ollama = !agent
+                            .client()
+                            .base_url()
+                            .trim_end_matches('/')
+                            .ends_with("/v1");
+                        if native_ollama {
+                            if let Ok(caps) = agent.client().show(&agent.cfg.model).await {
+                                if !caps.supports("vision") {
+                                    let _ = ev_tx.send(AgentEvent::Warning(format!(
+                                        "model '{}' does not report the vision capability — \
+                                         the image may be ignored; switch with /model to a \
+                                         vision model",
+                                        agent.cfg.model
+                                    )));
+                                }
+                            }
+                        }
                     }
                     if let Err(e) = agent.run_turn(&prompt, &ev_tx, &cancel).await {
                         let _ = ev_tx.send(AgentEvent::Warning(format!("error: {e:#}")));
                         let _ = ev_tx.send(AgentEvent::Done(TurnStats::default()));
                     }
-                    if let Err(e) = cx.store.save(&agent.cfg.model, &cwd_str, &agent.messages) {
+                    let plan = agent.ctx().plan_snapshot();
+                    if let Err(e) =
+                        cx.store
+                            .save(&agent.cfg.model, &cwd_str, &agent.messages, &plan)
+                    {
                         let _ =
                             ev_tx.send(AgentEvent::Warning(format!("session save failed: {e:#}")));
                     }
@@ -361,6 +409,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                         // Runs ahead of any pending /goal continuation, which
                         // must not be judged against this reply.
                         app.side_turn = true;
+                        app.auto_continue_runs = 0;
                         let cancel = app.begin_turn();
                         app.status = "sending queued message…".into();
                         app.last_prompt = Some(text.clone());
@@ -1400,6 +1449,8 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                     let _ = prompt_tx.send(UiMsg::Command(trimmed, cancel));
                                 } else {
                                     app.status = "sending…".into();
+                                    // The user is driving again — re-arm auto-continue.
+                                    app.auto_continue_runs = 0;
                                     // Expand @-mentions: text files attach as
                                     // outlines (structure without full-read
                                     // tokens); images attach as base64 for
@@ -1523,10 +1574,32 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                     // so embedded newlines never act as Enter presses mid-paste.
                     // Terminals encode paste newlines as \r — normalize to \n.
                     let data = data.replace("\r\n", "\n").replace('\r', "\n");
-                    app.input.insert_str(app.cursor, &data);
-                    app.cursor += data.len();
-                    app.palette_off = false;
-                    app.palette_idx = 0;
+                    // A dragged-in file (or a file manager's "copy path")
+                    // arrives as text; attach it as an image instead of
+                    // stuffing an unreadable path into the prompt.
+                    let staged = staged_image_path(&data, &app.cwd).and_then(|path| {
+                        image_media_type(&path)
+                            .and_then(|mime| read_image_data_url(&path, mime).ok())
+                            .map(|(url, kb)| (path, url, kb))
+                    });
+                    if let Some((path, url, kb)) = staged {
+                        app.pending_paste.push(url);
+                        app.transcript.push_block(
+                            Kind::Info,
+                            format!(
+                                "📋 image attached from pasted path ({}, {kb} KB, {} staged) — it goes with your next message",
+                                path.display(),
+                                app.pending_paste.len()
+                            ),
+                        );
+                        app.status = "image staged — type your message".into();
+                    } else {
+                        app.input_sel = None;
+                        app.input.insert_str(app.cursor, &data);
+                        app.cursor += data.len();
+                        app.palette_off = false;
+                        app.palette_idx = 0;
+                    }
                 }
                 Event::Mouse(mouse) => {
                     // Route the wheel to the pane under the cursor (the hidden
@@ -1572,9 +1645,16 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                         // menu does. Mouse capture takes the click away from the
                         // terminal, so with capture on (the default) the TUI has
                         // to answer it — otherwise the gesture just dies here.
+                        // Right-click copies a live selection (the way a
+                        // terminal's context menu does); with nothing
+                        // selected it pastes instead.
                         MouseEventKind::Down(MouseButton::Right) => {
-                            app.status = "reading clipboard…".into();
-                            paste_clipboard(&fx_ui);
+                            if let Some(text) = app.selection_text() {
+                                copy_selection(&fx_ui, text);
+                            } else {
+                                app.status = "nothing selected — drag to select, right-click to copy; pasting".into();
+                                paste_clipboard(&fx_ui);
+                            }
                             needs_redraw = true;
                         }
                         // Drag to select text inside a pane, copied on release
@@ -1585,7 +1665,14 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                         // terminal for anyone who prefers it.
                         MouseEventKind::Down(MouseButton::Left) => {
                             app.clear_selection();
-                            if let Some(id) = app.pane_at(mouse.column, mouse.row) {
+                            let in_input = app.input_box.contains(Position {
+                                x: mouse.column,
+                                y: mouse.row,
+                            });
+                            if in_input {
+                                app.input_select_from(mouse.column, mouse.row);
+                                app.drag = Some(Drag::Input);
+                            } else if let Some(id) = app.pane_at(mouse.column, mouse.row) {
                                 // Clicking a pane focuses it, so the keyboard
                                 // (PageUp, End) follows the mouse.
                                 app.focus = match id {
@@ -1593,47 +1680,51 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                     PaneId::Log | PaneId::Diff => Focus::Log,
                                 };
                                 app.pane(id).select_from(mouse.column, mouse.row);
-                                app.drag = Some(id);
+                                app.drag = Some(Drag::Pane(id));
                             }
                             needs_redraw = true;
                         }
                         MouseEventKind::Drag(MouseButton::Left) => {
-                            if let Some(id) = app.drag {
-                                let pane = app.pane(id);
-                                // Dragging past an edge scrolls the pane, so a
-                                // selection can run past one screenful.
-                                // `.max(top)` keeps the clamp below well-formed
-                                // if the layout collapsed the pane mid-drag
-                                // (Ctrl+L, a resize) — an inverted range panics.
-                                let top = pane.area.y;
-                                let bottom = pane.area.bottom().saturating_sub(1).max(top);
-                                if mouse.row < top {
-                                    pane.scroll_up(1);
-                                } else if mouse.row > bottom {
-                                    pane.scroll_down(1);
+                            match app.drag {
+                                Some(Drag::Pane(id)) => {
+                                    let pane = app.pane(id);
+                                    // Dragging past an edge scrolls the pane, so a
+                                    // selection can run past one screenful.
+                                    // `.max(top)` keeps the clamp below well-formed
+                                    // if the layout collapsed the pane mid-drag
+                                    // (Ctrl+L, a resize) — an inverted range panics.
+                                    let top = pane.area.y;
+                                    let bottom = pane.area.bottom().saturating_sub(1).max(top);
+                                    if mouse.row < top {
+                                        pane.scroll_up(1);
+                                    } else if mouse.row > bottom {
+                                        pane.scroll_down(1);
+                                    }
+                                    pane.select_to(mouse.column, mouse.row.clamp(top, bottom));
+                                    needs_redraw = true;
                                 }
-                                pane.select_to(mouse.column, mouse.row.clamp(top, bottom));
-                                needs_redraw = true;
+                                Some(Drag::Input) => {
+                                    let b = app.input_box;
+                                    if b.width > 0 && b.height > 0 {
+                                        let col =
+                                            mouse.column.clamp(b.x, b.right().saturating_sub(1));
+                                        let row =
+                                            mouse.row.clamp(b.y, b.bottom().saturating_sub(1));
+                                        app.input_select_to(col, row);
+                                        needs_redraw = true;
+                                    }
+                                }
+                                None => {}
                             }
                         }
+                        // Releasing a drag copies it — the drag was deliberate
+                        // (the press cleared any old selection), so this can't
+                        // fire on a stale highlight. The highlight stays so a
+                        // right-click can copy again; Esc drops it.
                         MouseEventKind::Up(MouseButton::Left) => {
-                            if let Some(id) = app.drag.take() {
-                                if let Some(text) = app.pane(id).selected_text() {
-                                    let fx2 = fx_ui.clone();
-                                    tokio::spawn(async move {
-                                        let chars = text.chars().count();
-                                        let msg = match crate::clipboard::copy_via_tool(&text).await {
-                                            Some(tool) => format!("copied {chars} chars (via {tool}) — Esc clears the selection"),
-                                            None => {
-                                                let _ = fx2.send(UiEffect::Osc52(text));
-                                                format!("sent {chars} chars to the terminal clipboard (OSC 52)")
-                                            }
-                                        };
-                                        // Status only: a Done here would reset
-                                        // the busy state of a turn running
-                                        // while the user selects text.
-                                        let _ = fx2.send(UiEffect::Status(msg));
-                                    });
+                            if app.drag.take().is_some() {
+                                if let Some(text) = app.selection_text() {
+                                    copy_selection(&fx_ui, text);
                                 }
                                 needs_redraw = true;
                             }

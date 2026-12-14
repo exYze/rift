@@ -1,22 +1,37 @@
 //! Session persistence: one JSON file per session under
-//! `~/.local/share/rift/sessions/`, written after every completed turn
-//! so a crash never loses more than the in-flight turn.
+//! `<project>/.rift/sessions/` — the working directory is rift's project root
+//! everywhere else too (`.rift.json`, `.rift/memory.md`, `.rift/skills`,
+//! `.rift/task.md`) — so
+//! each project keeps its own chat history for `/sessions` and `-c`. Files are
+//! written after every completed turn, so a crash never loses more than the
+//! in-flight turn. The old user-wide store (`~/.local/share/rift/sessions/`)
+//! is imported once, when a project is first opened — see
+//! [`import_legacy_once`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use rift_provider::{Message, Role};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
+use crate::tools::PlanItem;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SavedSession {
     pub model: String,
     pub saved_at: u64,
     pub cwd: String,
     pub messages: Vec<Message>,
+    /// The model's plan checklist at save time. Defaulted so session files
+    /// written before the plan was persisted still load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlanItem>,
 }
 
+/// A session file on disk. Cheap to clone (one path) — the TUI captures a
+/// copy in its pre-compaction save hook.
+#[derive(Clone)]
 pub struct SessionStore {
     path: PathBuf,
 }
@@ -82,43 +97,8 @@ const BRIEF_MAX_LISTED: usize = 20;
 /// traffic ran, and whether compaction elided older outputs. None for a
 /// chat-only history (nothing was explored, nothing to protect).
 pub fn resume_brief(messages: &[Message]) -> Option<String> {
-    fn push_unique(list: &mut Vec<String>, path: &str) {
-        if !list.iter().any(|p| p == path) {
-            list.push(path.to_string());
-        }
-    }
-    fn file_list(items: &[String]) -> String {
-        let shown = items[..items.len().min(BRIEF_MAX_LISTED)].join(", ");
-        match items.len().saturating_sub(BRIEF_MAX_LISTED) {
-            0 => shown,
-            more => format!("{shown} (+{more} more)"),
-        }
-    }
-
-    let mut read: Vec<String> = Vec::new();
-    let mut changed: Vec<String> = Vec::new();
-    let (mut searches, mut commands) = (0usize, 0usize);
-    for m in messages.iter().filter(|m| m.role == Role::Assistant) {
-        for tc in &m.tool_calls {
-            let path = tc.function.arguments.get("path").and_then(|v| v.as_str());
-            match tc.function.name.as_str() {
-                "read" | "outline" => {
-                    if let Some(p) = path {
-                        push_unique(&mut read, p);
-                    }
-                }
-                "write" | "edit" => {
-                    if let Some(p) = path {
-                        push_unique(&mut changed, p);
-                    }
-                }
-                "ls" | "grep" | "glob" | "repo_map" => searches += 1,
-                "bash" => commands += 1,
-                _ => {}
-            }
-        }
-    }
-    if read.is_empty() && changed.is_empty() && searches == 0 && commands == 0 {
+    let exp = crate::compact::exploration(messages);
+    if exp.is_empty() {
         return None;
     }
 
@@ -127,21 +107,22 @@ pub fn resume_brief(messages: &[Message]) -> Option<String> {
          project, restored from disk. That understanding is still valid: do NOT \
          re-explore the project (no fresh ls/glob/grep/repo_map sweeps) to reorient yourself."
     );
-    if !read.is_empty() {
+    if !exp.read.is_empty() {
         brief.push_str(&format!(
             "\nFiles you already read or outlined: {}",
-            file_list(&read)
+            crate::compact::file_list(&exp.read, BRIEF_MAX_LISTED)
         ));
     }
-    if !changed.is_empty() {
+    if !exp.changed.is_empty() {
         brief.push_str(&format!(
             "\nFiles you created or edited: {}",
-            file_list(&changed)
+            crate::compact::file_list(&exp.changed, BRIEF_MAX_LISTED)
         ));
     }
-    if searches + commands > 0 {
+    if exp.searches + exp.commands > 0 {
         brief.push_str(&format!(
-            "\nYou also ran {searches} directory/search lookups and {commands} shell commands."
+            "\nYou also ran {} directory/search lookups and {} shell commands.",
+            exp.searches, exp.commands
         ));
     }
     let elided = messages
@@ -187,35 +168,173 @@ fn cap_history(messages: &[Message]) -> Vec<Message> {
         .iter()
         .position(|m| m.role != Role::System)
         .unwrap_or(messages.len());
+    // Leading context notes (the task anchor, the latest compaction summary,
+    // a resume brief) are what keeps a resumed session's goal alive — tiny,
+    // and never dropped.
     let mut start = sys_end;
+    while start < messages.len() && crate::compact::is_context_note(&messages[start]) {
+        start += 1;
+    }
+    let protected_end = start;
     while total > MAX_SESSION_BYTES {
-        let Some(next) = (start + 1..messages.len()).find(|&i| messages[i].role == Role::User)
-        else {
-            break;
-        };
+        let next = (start + 1..messages.len()).find(|&i| {
+            messages[i].role == Role::User && !crate::compact::is_context_note(&messages[i])
+        });
+        let Some(next) = next else { break };
         total -= sizes[start..next].iter().sum::<usize>();
         start = next;
     }
-    if start == sys_end {
+    if start == protected_end {
         return messages.to_vec();
     }
-    messages[..sys_end]
+    messages[..protected_end]
         .iter()
         .chain(&messages[start..])
         .cloned()
         .collect()
 }
 
+fn project_cwd() -> Result<PathBuf> {
+    std::env::current_dir().context("cannot determine the working directory")
+}
+
 fn sessions_dir() -> Result<PathBuf> {
-    let dir = crate::paths::data_dir()
-        .context("could not determine a home directory (set HOME or USERPROFILE)")?;
-    Ok(dir.join("rift/sessions"))
+    Ok(sessions_dir_for(&project_cwd()?))
+}
+
+/// `<cwd>/.rift/sessions/`, importing the legacy user-wide store on the way.
+fn sessions_dir_for(cwd: &Path) -> PathBuf {
+    let dir = cwd.join(".rift/sessions");
+    if let Some(legacy) = legacy_sessions_dir() {
+        import_legacy_once(&dir, &legacy, cwd);
+    }
+    dir
+}
+
+/// The old user-wide session store, kept only as an import source.
+fn legacy_sessions_dir() -> Option<PathBuf> {
+    crate::paths::data_dir().map(|d| d.join("rift/sessions"))
+}
+
+/// A reserved-but-never-written session (zero bytes, created at startup before
+/// the first turn) is neither a session to list nor one worth importing.
+fn is_session_file(entry: &std::fs::DirEntry) -> bool {
+    entry.path().extension().and_then(|e| e.to_str()) == Some("json")
+        && entry.metadata().map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// Sessions saved before they became project-local carry the `cwd` they were
+/// created in, so the user-wide store still holds this project's history.
+/// Import it the first time a project is opened. Copies, never moves: a
+/// rollback to the old layout (or another project) still finds its originals.
+fn import_legacy_once(project_dir: &Path, legacy_dir: &Path, project_cwd: &Path) {
+    // A missing project dir is the brand-new-project case, not a reason to
+    // skip: only a session already sitting there means the import has run.
+    let has_session = std::fs::read_dir(project_dir)
+        .map(|entries| entries.flatten().any(|e| is_session_file(&e)))
+        .unwrap_or(false);
+    if has_session {
+        return;
+    }
+    import_legacy_sessions(project_dir, legacy_dir, project_cwd);
+}
+
+/// Copy the legacy store's sessions for this project into `project_dir`.
+/// Returns how many files were copied.
+fn import_legacy_sessions(project_dir: &Path, legacy_dir: &Path, project_cwd: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(legacy_dir) else {
+        return 0;
+    };
+    let mut copied = 0;
+    for entry in entries.flatten() {
+        if !is_session_file(&entry) {
+            continue;
+        }
+        let src = entry.path();
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dest = project_dir.join(name);
+        if dest.exists() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&src) else {
+            continue;
+        };
+        // Probe instead of parse: `messages` can be megabytes and says nothing
+        // about which project the session belongs to.
+        let Ok(probe) = serde_json::from_str::<SessionProbe>(&text) else {
+            continue;
+        };
+        if Path::new(&probe.cwd) != project_cwd {
+            continue;
+        }
+        if std::fs::create_dir_all(project_dir).is_err() {
+            break;
+        }
+        if std::fs::copy(&src, &dest).is_ok() {
+            copied += 1;
+        }
+    }
+    copied
+}
+
+/// Keep session transcripts out of `git status` without touching the repo's
+/// .gitignore — the same treatment (and the same reason: local machine state,
+/// not project content) swarm gives its worktrees and patches, written to the
+/// repo-local `info/exclude` so nothing committable changes. Best-effort: a
+/// project outside git, or without write access, simply isn't excluded.
+fn ensure_sessions_excluded(cwd: &Path) {
+    let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(cwd)
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let git_dir = String::from_utf8_lossy(&out.stdout);
+    let exclude = cwd.join(git_dir.trim()).join("info/exclude");
+    let mut lines = std::fs::read_to_string(&exclude).unwrap_or_default();
+    let mut changed = false;
+    // Each entry is checked (and added) independently: an old exclude file
+    // already listing the sessions dir must still get the task brief line.
+    for needed in [".rift/sessions/", ".rift/task.md"] {
+        if lines.lines().any(|l| l.trim() == needed) {
+            continue;
+        }
+        if !lines.is_empty() && !lines.ends_with('\n') {
+            lines.push('\n');
+        }
+        lines.push_str(needed);
+        lines.push('\n');
+        changed = true;
+    }
+    if !changed {
+        return;
+    }
+    if let Some(parent) = exclude.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&exclude, lines);
+}
+
+/// The one field the legacy import matches on; serde skips the rest of the
+/// file, including the `messages` array.
+#[derive(Deserialize)]
+struct SessionProbe {
+    #[serde(default)]
+    cwd: String,
 }
 
 impl SessionStore {
     /// Create a store for a brand-new session file.
     pub fn create() -> Result<Self> {
-        let dir = sessions_dir()?;
+        let cwd = project_cwd()?;
+        ensure_sessions_excluded(&cwd);
+        let dir = sessions_dir_for(&cwd);
         std::fs::create_dir_all(&dir)?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         // Reserve the name atomically (create_new) — a bare `exists()` check
@@ -315,14 +434,16 @@ impl SessionStore {
     /// error: it continues fresh at the same path. A corrupt file is backed
     /// up (never silently overwritten) and the session starts fresh too —
     /// a chat tool must not brick its own startup on a bad autosave.
-    /// Returns (store, recovered messages, optional user-facing notice).
-    pub fn resume(path: PathBuf) -> (Self, Vec<Message>, Option<String>) {
+    /// Returns (store, recovered session, optional user-facing notice); the
+    /// recovered session also carries the saved plan so the caller can
+    /// restore the checklist.
+    pub fn resume(path: PathBuf) -> (Self, SavedSession, Option<String>) {
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(_) => {
                 return (
                     Self { path },
-                    vec![],
+                    SavedSession::default(),
                     Some("session file not found — starting fresh".into()),
                 )
             }
@@ -330,7 +451,7 @@ impl SessionStore {
         if text.trim().is_empty() {
             return (
                 Self { path },
-                vec![],
+                SavedSession::default(),
                 Some("session has no saved turns yet — starting fresh".into()),
             );
         }
@@ -338,7 +459,7 @@ impl SessionStore {
             Ok(mut saved) => {
                 normalize_tool_call_ids(&mut saved.messages);
                 strip_stale_briefs(&mut saved.messages);
-                (Self { path }, saved.messages, None)
+                (Self { path }, saved, None)
             }
             Err(e) => {
                 let backup = path.with_extension("json.corrupt");
@@ -350,7 +471,7 @@ impl SessionStore {
                     "warning: session {} is unreadable ({e}); starting fresh — {note}",
                     path.display()
                 );
-                (Self { path }, vec![], Some(warning))
+                (Self { path }, SavedSession::default(), Some(warning))
             }
         }
     }
@@ -363,6 +484,7 @@ impl SessionStore {
         model: &str,
         cwd: &str,
         messages: &[Message],
+        plan: &[PlanItem],
     ) -> Result<PathBuf> {
         let safe: String = name
             .chars()
@@ -382,7 +504,7 @@ impl SessionStore {
         std::fs::create_dir_all(&dir)?;
         let new_path = dir.join(format!("{safe}.json"));
         let old = std::mem::replace(&mut self.path, new_path.clone());
-        self.save(model, cwd, messages)?;
+        self.save(model, cwd, messages, plan)?;
         if old != new_path && old.exists() {
             let _ = std::fs::remove_file(&old);
         }
@@ -391,18 +513,186 @@ impl SessionStore {
 
     /// Atomic save (write temp + rename) so a crash mid-write never corrupts
     /// the session file.
-    pub fn save(&self, model: &str, cwd: &str, messages: &[Message]) -> Result<()> {
+    pub fn save(
+        &self,
+        model: &str,
+        cwd: &str,
+        messages: &[Message],
+        plan: &[PlanItem],
+    ) -> Result<()> {
         let saved = SavedSession {
             model: model.to_string(),
             saved_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             cwd: cwd.to_string(),
             messages: cap_history(messages),
+            plan: plan.to_vec(),
         };
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
         std::fs::rename(&tmp, &self.path)?;
+        // The `.rift/task.md` brief is derived from the same snapshot and is
+        // best-effort: a read-only checkout must never fail an autosave.
+        if let Some(root) = project_root_of(&self.path) {
+            let _ = crate::task::write_task_file(root, messages, plan);
+        }
         Ok(())
     }
+}
+
+/// The project root a session file belongs to (`<root>/.rift/sessions/x.json`).
+/// None for stores that live elsewhere (hand-placed files, tests) — the
+/// `.rift/task.md` brief is then skipped rather than written to a stray dir.
+fn project_root_of(session_path: &Path) -> Option<&Path> {
+    let dir = session_path.parent()?;
+    if dir.file_name()? != "sessions" || dir.parent()?.file_name()? != ".rift" {
+        return None;
+    }
+    dir.parent()?.parent()
+}
+
+/// How many of the newest session files `recall` scans.
+const RECALL_SCAN_MAX: usize = 20;
+/// Chars of context kept around each recall match.
+const RECALL_WINDOW: usize = 160;
+
+/// One keyword hit inside a saved session's transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallHit {
+    /// Session file name (the id `/sessions` lists).
+    pub session: String,
+    /// Save time (unix seconds).
+    pub saved_at: u64,
+    /// Who said it — user / assistant / tool call: read / tool result.
+    pub role: String,
+    pub snippet: String,
+}
+
+/// Result of a recall search.
+pub struct Recall {
+    /// Session files actually searched (the newest [`RECALL_SCAN_MAX`]).
+    pub scanned: usize,
+    /// Session files present in total.
+    pub available: usize,
+    /// Hits, newest session first, at most `limit`.
+    pub hits: Vec<RecallHit>,
+}
+
+/// Keyword search across this project's saved session transcripts
+/// (`<cwd>/.rift/sessions`), newest sessions first. Compaction summaries are
+/// lossy and a resumed session starts from a brief — this is the way back to
+/// the exact wording, paths and commands those dropped.
+pub fn recall(cwd: &Path, query: &str, limit: usize) -> Result<Recall> {
+    let q = query.trim();
+    if q.is_empty() {
+        bail!("recall needs a non-empty query");
+    }
+    let re = regex::Regex::new(&format!("(?i){}", regex::escape(q))).context("bad recall query")?;
+    let dir = sessions_dir_for(cwd);
+    let mut files: Vec<(SystemTime, PathBuf)> = vec![];
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if !is_session_file(&entry) {
+                continue;
+            }
+            let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            files.push((modified, entry.path()));
+        }
+    }
+    files.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    let available = files.len();
+    let mut sessions: Vec<(u64, String, Vec<Message>)> = vec![];
+    for (_, path) in files.into_iter().take(RECALL_SCAN_MAX) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(saved) = serde_json::from_str::<SavedSession>(&text) else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        sessions.push((saved.saved_at, name, saved.messages));
+    }
+    // The file mtime picks the scan set; `saved_at` orders the results.
+    sessions.sort_by_key(|(t, _, _)| std::cmp::Reverse(*t));
+    let scanned = sessions.len();
+    let mut hits = vec![];
+    'sessions: for (saved_at, name, messages) in sessions {
+        for m in &messages {
+            // System prompts and hidden context notes (anchors, summaries,
+            // resume briefs) are derived text — hits there are noise.
+            if m.role == Role::System || crate::compact::is_context_note(m) {
+                continue;
+            }
+            let label = match m.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool result",
+                Role::System => continue,
+            };
+            if let Some(snippet) = around(&m.content, &re) {
+                hits.push(RecallHit {
+                    session: name.clone(),
+                    saved_at,
+                    role: label.into(),
+                    snippet,
+                });
+                if hits.len() >= limit {
+                    break 'sessions;
+                }
+            }
+            // File paths and commands mostly live in tool-call arguments.
+            if m.role == Role::Assistant {
+                for call in &m.tool_calls {
+                    let args = serde_json::to_string(&call.function.arguments).unwrap_or_default();
+                    let text = format!("{} {args}", call.function.name);
+                    if let Some(snippet) = around(&text, &re) {
+                        hits.push(RecallHit {
+                            session: name.clone(),
+                            saved_at,
+                            role: format!("tool call: {}", call.function.name),
+                            snippet,
+                        });
+                        if hits.len() >= limit {
+                            break 'sessions;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Recall {
+        scanned,
+        available,
+        hits,
+    })
+}
+
+/// A single-line excerpt around the first match, or None when absent.
+fn around(text: &str, re: &regex::Regex) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let m = re.find(text)?;
+    let total = text.chars().count();
+    let start = text[..m.start()]
+        .chars()
+        .count()
+        .saturating_sub(RECALL_WINDOW);
+    let end = (text[..m.end()].chars().count() + RECALL_WINDOW).min(total);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(text.chars().skip(start).take(end - start));
+    if end < total {
+        out.push('…');
+    }
+    // Whitespace runs (multi-line tool outputs) collapse to one line.
+    Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 #[cfg(test)]
@@ -570,12 +860,16 @@ mod tests {
                 "{RESUME_BRIEF_PREFIX} note from an earlier restart"
             )),
         ];
-        store.save("m", "/tmp", &messages).unwrap();
+        store.save("m", "/tmp", &messages, &[]).unwrap();
 
-        let (_, resumed, notice) = SessionStore::resume(path.clone());
+        let (_, saved, notice) = SessionStore::resume(path.clone());
         assert!(notice.is_none());
-        assert_eq!(resumed.len(), 1, "stale brief must be dropped on resume");
-        assert_eq!(resumed[0].content, "hi");
+        assert_eq!(
+            saved.messages.len(),
+            1,
+            "stale brief must be dropped on resume"
+        );
+        assert_eq!(saved.messages[0].content, "hi");
 
         let loaded = SessionStore::load(&path).unwrap();
         assert_eq!(loaded.messages.len(), 1);
@@ -592,22 +886,23 @@ mod tests {
         // with "EOF while parsing a value".
         let empty = dir.join("empty.json");
         std::fs::write(&empty, "").unwrap();
-        let (store, messages, notice) = SessionStore::resume(empty.clone());
+        let (store, saved, notice) = SessionStore::resume(empty.clone());
         assert_eq!(store.path(), empty.as_path());
-        assert!(messages.is_empty());
+        assert!(saved.messages.is_empty());
+        assert!(saved.plan.is_empty());
         assert!(notice.unwrap().contains("no saved turns"));
 
         // Missing file — fresh at the same path.
         let missing = dir.join("missing.json");
-        let (_, messages, notice) = SessionStore::resume(missing);
-        assert!(messages.is_empty());
+        let (_, saved, notice) = SessionStore::resume(missing);
+        assert!(saved.messages.is_empty());
         assert!(notice.unwrap().contains("not found"));
 
         // Corrupt file — backed up, never silently overwritten.
         let corrupt = dir.join("corrupt.json");
         std::fs::write(&corrupt, "{definitely not json").unwrap();
-        let (store, messages, notice) = SessionStore::resume(corrupt.clone());
-        assert!(messages.is_empty());
+        let (store, saved, notice) = SessionStore::resume(corrupt.clone());
+        assert!(saved.messages.is_empty());
         assert!(notice.unwrap().contains("unreadable"));
         assert_eq!(store.path(), corrupt.as_path());
         let backup = corrupt.with_extension("json.corrupt");
@@ -620,12 +915,103 @@ mod tests {
         // A valid file round-trips with no notice.
         let good = dir.join("good.json");
         let store = SessionStore::at(good.clone());
-        store.save("m", "/tmp", &[Message::user("hello")]).unwrap();
-        let (_, messages, notice) = SessionStore::resume(good);
-        assert_eq!(messages.len(), 1);
+        store
+            .save("m", "/tmp", &[Message::user("hello")], &[])
+            .unwrap();
+        let (_, saved, notice) = SessionStore::resume(good);
+        assert_eq!(saved.messages.len(), 1);
         assert!(notice.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A saved session with an arbitrary `cwd` — the legacy import matches on
+    /// that field alone, so tests need to plant sessions from other projects.
+    fn write_session(dir: &Path, name: &str, cwd: &str, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let saved = SavedSession {
+            model: "m".into(),
+            saved_at: 0,
+            cwd: cwd.into(),
+            messages: vec![Message::user(body)],
+            plan: vec![],
+        };
+        std::fs::write(dir.join(name), serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+    }
+
+    fn import_dir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("rift-import-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        base
+    }
+
+    #[test]
+    fn legacy_import_copies_only_this_projects_sessions() {
+        let base = import_dir("match");
+        let legacy = base.join("legacy");
+        let project = base.join("proj/.rift/sessions");
+        let cwd = base.join("proj");
+        let cwd = cwd.to_str().unwrap();
+
+        write_session(&legacy, "100.json", cwd, "mine");
+        write_session(&legacy, "200.json", "/somewhere/else", "not mine");
+        std::fs::write(legacy.join("300.json"), "").unwrap(); // reserved, never written
+        std::fs::write(legacy.join("400.json.corrupt"), "{not json").unwrap();
+        std::fs::write(legacy.join("notes.txt"), "ignore me").unwrap();
+
+        assert_eq!(import_legacy_sessions(&project, &legacy, Path::new(cwd)), 1);
+        // Copy, not move: the original stays put.
+        assert!(legacy.join("100.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(project.join("100.json")).unwrap(),
+            std::fs::read_to_string(legacy.join("100.json")).unwrap()
+        );
+        assert!(!project.join("200.json").exists());
+        // Idempotent — nothing left to import.
+        assert_eq!(import_legacy_sessions(&project, &legacy, Path::new(cwd)), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_import_skips_projects_that_already_have_sessions() {
+        let base = import_dir("guard");
+        let legacy = base.join("legacy");
+        let project = base.join("proj/.rift/sessions");
+        let cwd = base.join("proj");
+        let cwd = cwd.to_str().unwrap();
+
+        write_session(&legacy, "100.json", cwd, "old");
+        write_session(&project, "999.json", cwd, "current");
+        import_legacy_once(&project, &legacy, Path::new(cwd));
+        assert!(
+            !project.join("100.json").exists(),
+            "a live project never re-imports"
+        );
+
+        // A dir holding only the startup's zero-byte reservation is NOT a live
+        // project yet — that is the first-run shape the import must still serve.
+        // (Brand-new means no dir at all, which must behave the same way.)
+        let fresh = base.join("fresh/.rift/sessions");
+        let fresh_cwd = base.join("fresh");
+        let fresh_cwd = fresh_cwd.to_str().unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("111.json"), "").unwrap();
+        write_session(&legacy, "101.json", fresh_cwd, "mine");
+        import_legacy_once(&fresh, &legacy, Path::new(fresh_cwd));
+        assert!(fresh.join("101.json").exists());
+
+        let blank = base.join("blank/.rift/sessions");
+        let blank_cwd = base.join("blank");
+        let blank_cwd = blank_cwd.to_str().unwrap();
+        write_session(&legacy, "102.json", blank_cwd, "mine");
+        import_legacy_once(&blank, &legacy, Path::new(blank_cwd));
+        assert!(
+            blank.join("102.json").exists(),
+            "no dir yet is still a first run"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -648,5 +1034,200 @@ mod tests {
             messages[2].tool_call_id.as_deref(),
             Some(synthesized.as_str())
         );
+    }
+
+    #[test]
+    fn plan_round_trips_and_older_files_still_load() {
+        let dir = std::env::temp_dir().join(format!("rift-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("with-plan.json");
+        let store = SessionStore::at(path.clone());
+        let plan = vec![
+            crate::tools::PlanItem {
+                text: "step one".into(),
+                done: true,
+            },
+            crate::tools::PlanItem {
+                text: "step two".into(),
+                done: false,
+            },
+        ];
+        store
+            .save("m", "/tmp", &[Message::user("hi")], &plan)
+            .unwrap();
+        let (_, resumed, _) = SessionStore::resume(path.clone());
+        assert_eq!(resumed.plan.len(), 2);
+        assert!(resumed.plan[0].done);
+        assert_eq!(resumed.plan[1].text, "step two");
+        assert_eq!(SessionStore::load(&path).unwrap().plan.len(), 2);
+
+        // A session file written before plans were persisted has no `plan`
+        // key and must still load.
+        let old = dir.join("old.json");
+        std::fs::write(
+            &old,
+            r#"{"model":"m","saved_at":0,"cwd":"/tmp","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        let (_, resumed, notice) = SessionStore::resume(old);
+        assert!(notice.is_none());
+        assert!(resumed.plan.is_empty());
+        assert_eq!(resumed.messages.len(), 1);
+
+        // Empty plan is omitted from the JSON, keeping files unchanged in shape.
+        let bare = dir.join("bare.json");
+        SessionStore::at(bare.clone())
+            .save("m", "/tmp", &[Message::user("hi")], &[])
+            .unwrap();
+        let raw = std::fs::read_to_string(&bare).unwrap();
+        assert!(!raw.contains("\"plan\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Write a session file at an explicit `saved_at` into a project root's
+    /// `.rift/sessions/` — the layout `recall` searches.
+    fn save_session(root: &Path, name: &str, saved_at: u64, messages: Vec<Message>) {
+        let dir = root.join(".rift/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = SavedSession {
+            model: "m".into(),
+            saved_at,
+            cwd: root.to_str().unwrap().into(),
+            messages,
+            plan: vec![],
+        };
+        std::fs::write(dir.join(name), serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn recall_finds_details_across_saved_sessions() {
+        let root = std::env::temp_dir().join(format!("rift-recall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut old = vec![
+            Message::system("sys"),
+            Message::user("the deploy key rotation"),
+            Message::tool_result("bash", "run: RIFT_ALLOW_ROTATE=1 cargo run -- rotate-keys"),
+        ];
+        let mut call = Message::user("");
+        call.role = Role::Assistant;
+        call.tool_calls = vec![call_with_path("edit", "src/deploy/rotate.rs")];
+        old.push(call);
+        save_session(&root, "100.json", 1000, old);
+
+        let new = vec![
+            Message::system("sys"),
+            Message::user("now check the deploys"),
+            Message::user(format!(
+                "{}. Summary:]\nrotated the keys already",
+                crate::compact::SUMMARY_PREFIX
+            )),
+        ];
+        save_session(&root, "200.json", 2000, new);
+
+        // Case-insensitive, and it reaches INSIDE tool results and tool-call
+        // arguments (where paths and commands live).
+        let r = recall(&root, "ROTATE", 5).unwrap();
+        assert_eq!((r.scanned, r.available), (2, 2));
+        assert_eq!(r.hits.len(), 2);
+        assert!(r.hits.iter().all(|h| h.session == "100.json"));
+        assert_eq!(r.hits[0].role, "tool result");
+        assert!(r.hits[0].snippet.contains("RIFT_ALLOW_ROTATE=1"));
+        assert_eq!(r.hits[1].role, "tool call: edit");
+        assert!(r.hits[1].snippet.contains("src/deploy/rotate.rs"));
+
+        // Newest session first.
+        let r = recall(&root, "deploy", 5).unwrap();
+        assert_eq!(r.hits[0].session, "200.json");
+        assert!(r.hits.iter().any(|h| h.session == "100.json"));
+
+        // Hidden context notes are skipped: the phrase only exists inside the
+        // compaction summary, so it must not match.
+        assert!(recall(&root, "rotated the keys already", 5)
+            .unwrap()
+            .hits
+            .is_empty());
+
+        // The limit caps the hit list; an empty query is an error.
+        assert_eq!(recall(&root, "deploy", 1).unwrap().hits.len(), 1);
+        assert!(recall(&root, "   ", 5).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cap_history_keeps_leading_context_notes() {
+        let big = "x".repeat(3 * 1024 * 1024);
+        let anchor = Message::user(format!(
+            "{}\n\noriginal goal",
+            crate::compact::TASK_ANCHOR_PREFIX
+        ));
+        let summary = Message::user(format!(
+            "{}. Summary:]\ncompressed",
+            crate::compact::SUMMARY_PREFIX
+        ));
+        let mut messages = vec![Message::system("sys"), anchor.clone(), summary.clone()];
+        for i in 0..6 {
+            messages.push(Message::user(format!("turn {i}")));
+            let mut a = Message::user(big.clone());
+            a.role = Role::Assistant;
+            messages.push(a);
+        }
+
+        let capped = cap_history(&messages);
+        let size = serde_json::to_vec(&capped).unwrap().len();
+        assert!(size <= MAX_SESSION_BYTES, "still {size} bytes");
+        // The anchor and summary survive a cap that dropped whole turns.
+        assert_eq!(capped[0].role, Role::System);
+        assert_eq!(capped[1].content, anchor.content);
+        assert_eq!(capped[2].content, summary.content);
+        assert!(!capped.iter().any(|m| m.content == "turn 0"));
+        assert!(capped.iter().any(|m| m.content == "turn 5"));
+    }
+
+    #[test]
+    fn task_brief_rides_along_with_saves() {
+        let root = std::env::temp_dir().join(format!("rift-briefsave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(".rift/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::at(dir.join("x.json"));
+        let plan = vec![crate::tools::PlanItem {
+            text: "ship it".into(),
+            done: false,
+        }];
+        store
+            .save(
+                "m",
+                "/tmp",
+                &[Message::system("s"), Message::user("make it fast")],
+                &plan,
+            )
+            .unwrap();
+
+        let brief = std::fs::read_to_string(root.join(".rift/task.md")).unwrap();
+        assert!(brief.contains("make it fast"));
+        assert!(brief.contains("- [ ] 1. ship it"));
+
+        // A cleared session removes the brief — no stale task on disk.
+        store
+            .save("m", "/tmp", &[Message::system("s")], &[])
+            .unwrap();
+        assert!(!root.join(".rift/task.md").exists());
+
+        // Stores outside a `<root>/.rift/sessions/` layout never write a brief.
+        let stray = std::env::temp_dir().join(format!("rift-briefstray-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stray);
+        std::fs::create_dir_all(&stray).unwrap();
+        SessionStore::at(stray.join("s.json"))
+            .save("m", "/tmp", &[Message::user("hi")], &[])
+            .unwrap();
+        assert!(!stray.join(".rift").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&stray);
     }
 }

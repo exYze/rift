@@ -1178,3 +1178,96 @@ async fn undo_restores_non_utf8_files() {
     assert_eq!(std::fs::read(&binary).unwrap(), original);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn recall_tool_reports_hits_and_is_registered() {
+    let root = std::env::temp_dir().join(format!("rift-recall-tool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join(".rift/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = crate::session::SavedSession {
+        model: "m".into(),
+        saved_at: 0,
+        cwd: root.to_str().unwrap().into(),
+        messages: vec![rift_provider::Message::user(
+            "we renamed the magic constant to MAX_ELIDE_CHARS",
+        )],
+        plan: vec![],
+    };
+    std::fs::write(
+        dir.join("1.json"),
+        serde_json::to_vec_pretty(&saved).unwrap(),
+    )
+    .unwrap();
+
+    assert!(
+        ToolRegistry::standard().get("recall").is_some(),
+        "recall must be registered"
+    );
+    let ctx = ToolCtx::new(&root);
+    let args: Map<String, Value> =
+        serde_json::from_value(serde_json::json!({"query": "max_elide_chars"})).unwrap();
+    let out = RecallTool.execute(&args, &ctx).await.unwrap();
+    assert!(out.contains("1 match(es) for \"max_elide_chars\""), "{out}");
+    assert!(out.contains("1.json"), "{out}");
+    assert!(out.contains("MAX_ELIDE_CHARS"), "{out}");
+
+    let args: Map<String, Value> =
+        serde_json::from_value(serde_json::json!({"query": "no-such-thing"})).unwrap();
+    let out = RecallTool.execute(&args, &ctx).await.unwrap();
+    assert!(out.contains("no matches"), "{out}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_detached_process_holding_the_pipes_cannot_hang_the_bash_tool() {
+    let dir = std::env::temp_dir().join(format!("rift-bash-detach-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctx = ToolCtx::new(&dir);
+    let start = std::time::Instant::now();
+    let mut args = Map::new();
+    args.insert(
+        "command".into(),
+        Value::String("(echo early; sleep 30) & sleep 0.1; echo hi".into()),
+    );
+    let out = BashTool.execute(&args, &ctx).await.unwrap();
+    assert!(
+        out.contains("early") && out.contains("hi"),
+        "unexpected: {out}"
+    );
+    assert!(out.contains("background process"), "no detach note: {out}");
+    assert!(
+        start.elapsed().as_secs() < 10,
+        "waited for the detached child: {out}"
+    );
+
+    // Pipes that close normally still report plain output, no note.
+    let mut args = Map::new();
+    args.insert("command".into(), Value::String("echo plain".into()));
+    let out = BashTool.execute(&args, &ctx).await.unwrap();
+    assert_eq!(out.trim(), "plain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn read_reports_images_as_attached_not_binary_errors() {
+    let dir = std::env::temp_dir().join(format!("rift-read-img-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A real (tiny) PNG header — no NUL bytes in the head, so the old
+    // looks_binary gate would have misread it as text.
+    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+    let ctx = ToolCtx::new(&dir);
+    let mut args = Map::new();
+    args.insert("path".into(), Value::String("shot.png".into()));
+    let out = ReadTool.execute(&args, &ctx).await.unwrap();
+    assert!(out.contains("Image file"), "got: {out}");
+    assert!(out.contains("attached below"), "got: {out}");
+
+    // A non-image binary keeps the old error.
+    std::fs::write(dir.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    args.insert("path".into(), Value::String("blob.bin".into()));
+    let err = ReadTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("binary"), "got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

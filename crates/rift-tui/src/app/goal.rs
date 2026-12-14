@@ -30,6 +30,12 @@ pub(super) fn is_paste_burst(gap: Duration, burst_run: u32, more_queued: bool) -
 pub(super) const GOAL_MAX_RUNS: u32 = 25;
 /// /loop run cap — a week of half-hourly runs; /loop again re-arms.
 pub(super) const LOOP_MAX_RUNS: u32 = 336;
+/// Consecutive auto-continue turns ("继续") after a mid-turn compaction or
+/// an abnormal ending with the plan unfinished — shared cap for both
+/// triggers; any user submission re-arms it.
+pub(super) const AUTO_CONTINUE_MAX: u32 = 3;
+/// The continuation prompt itself — one place to change it.
+pub(super) const AUTO_CONTINUE_PROMPT: &str = "继续";
 
 pub(super) struct GoalState {
     pub(super) condition: String,
@@ -69,6 +75,30 @@ pub(super) fn goal_met(reply: &str) -> bool {
     reply
         .lines()
         .any(|l| l.trim_start().starts_with("GOAL MET"))
+}
+
+/// Should the turn auto-continue? Two independent triggers, one shared cap:
+/// - the turn compacted mid-flight (either stage — prune or summarize), so
+///   its work likely did not finish. The checklist is no gate here: an
+///   all-done list is often stale (it predates the turn's own plan edits),
+///   and it must not strand a turn that was just disturbed mid-work;
+/// - it ended abnormally (stuck, out of iterations, wrap-up, empty reply,
+///   provider error) while the plan checklist still had unfinished items.
+///
+/// Never when the user is typing (their next instruction wins), or when the
+/// turn never reached the model.
+pub(super) fn auto_continue_due(
+    compacted: bool,
+    ran: bool,
+    ending: TurnEnding,
+    plan: &[PlanItem],
+    runs: u32,
+    user_typing: bool,
+) -> bool {
+    if !ran || user_typing || runs >= AUTO_CONTINUE_MAX {
+        return false;
+    }
+    compacted || (ending.abnormal() && plan.iter().any(|i| !i.done))
 }
 
 /// Is this input a /bg launch? "/bg" alone or followed by any whitespace

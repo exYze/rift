@@ -26,12 +26,16 @@ pub(crate) use editor::{resolve_editor_with_source, set_config_editor};
 pub(crate) use render::{diff_kind, Kind, Pane};
 pub(crate) use run::run_tui;
 
+use input::*;
+
 use std::io::stdout;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rift_core::{Agent, AgentEvent, AskRequest, PlanItem, SessionStore, Skill, TurnStats};
+use rift_core::{
+    Agent, AgentEvent, AskRequest, PlanItem, SessionStore, Skill, TurnEnding, TurnStats,
+};
 use rift_ollama::{ChatOptions, ChatRequest, Message, Role, StreamDelta};
 use tokio::sync::oneshot;
 
@@ -108,6 +112,14 @@ enum PaneId {
 
 /// What the right-hand pane shows: the activity log or the live working-tree
 /// diff (Ctrl+D toggles).
+/// Where a left-button drag started: a text pane or the input box. The
+/// release-copy gesture needs to know which selection it just finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    Pane(PaneId),
+    Input,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogView {
     Activity,
@@ -149,9 +161,13 @@ struct App {
     goal: Option<GoalState>,
     /// /loop: recurring prompt/command, fixed interval or back-to-back.
     loop_state: Option<LoopState>,
-    /// Auto-submission queued by goal/loop logic; the main loop (which owns
-    /// prompt_tx) picks it up when the agent is idle.
+    /// Auto-submission queued by goal/loop/auto-continue logic; the main
+    /// loop (which owns prompt_tx) picks it up when the agent is idle.
     pending_auto: Option<String>,
+    /// Consecutive auto-continue turns fired after a mid-turn compaction or
+    /// an abnormal ending with the plan unfinished; any user submission
+    /// re-arms it (see AUTO_CONTINUE_MAX in goal.rs).
+    auto_continue_runs: u32,
     /// Assistant text accumulated over the current turn (goal-met check).
     turn_reply: String,
     /// Selected row in the slash-command palette popup.
@@ -161,8 +177,8 @@ struct App {
     /// Mouse capture on = wheel scrolls panes and drag selects text; off =
     /// the terminal's own selection works instead (Ctrl+T toggles).
     mouse_capture: bool,
-    /// Pane a left-button drag started in, while the button is still down.
-    drag: Option<PaneId>,
+    /// Where a left-button drag started, while the button is still down.
+    drag: Option<Drag>,
     /// When the in-flight turn/command started (drives the spinner + elapsed
     /// time so long prompt-processing waits visibly aren't a hang).
     turn_started: Option<Instant>,
@@ -204,6 +220,12 @@ struct App {
     /// Clipboard images staged by /paste (data URLs) — attached to the next
     /// prompt that gets sent.
     pending_paste: Vec<String>,
+    /// The input pane's inner rect, captured on every draw (mouse mapping).
+    input_box: Rect,
+    /// First input row shown after the visible-window scroll (drag mapping).
+    input_first_row: usize,
+    /// Live drag-selection inside the input box: (anchor byte, cursor byte).
+    input_sel: Option<(usize, usize)>,
     /// /btw side-question exchanges (question, answer) this session — sent
     /// as context for follow-up side questions, never into the main history.
     btw_exchanges: Vec<(String, String)>,
@@ -274,6 +296,7 @@ impl App {
             goal: None,
             loop_state: None,
             pending_auto: None,
+            auto_continue_runs: 0,
             turn_reply: String::new(),
             palette_idx: 0,
             palette_off: false,
@@ -293,6 +316,9 @@ impl App {
             task_notes: vec![],
             task_notes_model: false,
             pending_paste: vec![],
+            input_box: Rect::default(),
+            input_first_row: 0,
+            input_sel: None,
             btw_exchanges: vec![],
             btw_busy: false,
             queue: rift_core::InputQueue::default(),
@@ -485,13 +511,75 @@ impl App {
 
     /// Drop any live text selection; true when there was one to drop.
     fn clear_selection(&mut self) -> bool {
-        let had =
-            self.transcript.sel.is_some() || self.log.sel.is_some() || self.diff.sel.is_some();
+        let had = self.transcript.sel.is_some()
+            || self.log.sel.is_some()
+            || self.diff.sel.is_some()
+            || self.input_sel.is_some();
         self.transcript.sel = None;
         self.log.sel = None;
         self.diff.sel = None;
+        self.input_sel = None;
         self.drag = None;
         had
+    }
+
+    /// The byte offset in `input` under a screen cell of the input pane.
+    fn input_offset_at(&self, col: u16, row: u16) -> usize {
+        let inner = self.input_box;
+        if inner.width == 0 || inner.height == 0 {
+            return self.input.len();
+        }
+        let w = (inner.width as usize).saturating_sub(2).max(1);
+        let rows = input_rows(&self.input, w);
+        let vis = row
+            .saturating_sub(inner.y)
+            .min(inner.height.saturating_sub(1)) as usize;
+        let Some((text, start, end)) = rows.get(self.input_first_row + vis) else {
+            return self.input.len();
+        };
+        // The row renders as `❯ text` / `… text`: drop the 2-cell prefix.
+        let x = (col.saturating_sub(inner.x) as usize).saturating_sub(2);
+        let mut used = 0usize;
+        for (bi, ch) in text.char_indices() {
+            let cw = char_cells(ch);
+            if used + cw > x {
+                return start + bi;
+            }
+            used += cw;
+        }
+        *end
+    }
+
+    fn input_select_from(&mut self, col: u16, row: u16) {
+        let at = self.input_offset_at(col, row);
+        self.input_sel = Some((at, at));
+    }
+
+    fn input_select_to(&mut self, col: u16, row: u16) {
+        let at = self.input_offset_at(col, row);
+        if let Some(sel) = &mut self.input_sel {
+            sel.1 = at;
+        }
+    }
+
+    fn input_selected_text(&self) -> Option<String> {
+        let (x, y) = self.input_sel?;
+        let (a, b) = (x.min(y), x.max(y));
+        let (a, b) = (a.min(self.input.len()), b.min(self.input.len()));
+        if a >= b || !self.input.is_char_boundary(a) || !self.input.is_char_boundary(b) {
+            return None;
+        }
+        Some(self.input[a..b].to_string())
+    }
+
+    /// Whatever a copy gesture should take: the pane selection if there is
+    /// one, else the input selection.
+    fn selection_text(&self) -> Option<String> {
+        self.transcript
+            .selected_text()
+            .or_else(|| self.log.selected_text())
+            .or_else(|| self.diff.selected_text())
+            .or_else(|| self.input_selected_text())
     }
 
     /// Whichever pane the right-hand slot currently displays.
@@ -791,19 +879,27 @@ impl App {
                     stats.output_tokens,
                     stats.tokens_per_sec
                 );
-                self.after_turn(cancelled, stats.iterations > 0);
+                self.after_turn(
+                    cancelled,
+                    stats.iterations > 0,
+                    stats.failures.compact_prunes > 0 || stats.failures.compact_summaries > 0,
+                    stats.ending,
+                );
             }
         }
     }
 
-    /// Post-turn /goal and /loop bookkeeping. `ran` is false when the turn
-    /// errored out before a single model step (don't auto-continue into a
-    /// tight error loop).
-    fn after_turn(&mut self, cancelled: bool, ran: bool) {
+    /// Post-turn /goal, /loop and auto-continue bookkeeping. `ran` is false
+    /// when the turn errored out before a single model step (don't
+    /// auto-continue into a tight error loop). `compacted` is true when any
+    /// compaction stage ran mid-turn (prune or summarize); `ending` comes
+    /// from the turn's stats; see [`auto_continue_due`] for the triggers.
+    fn after_turn(&mut self, cancelled: bool, ran: bool, compacted: bool, ending: TurnEnding) {
         let side_turn = std::mem::take(&mut self.side_turn);
         if cancelled {
             // Esc is the escape hatch from auto-continuation — always honor it.
             self.pending_auto = None;
+            self.auto_continue_runs = 0;
             // Don't fire a surprise notification turn right after a cancel;
             // the completions already showed in the transcript.
             self.task_notes.clear();
@@ -861,6 +957,37 @@ impl App {
             self.loop_state = None;
             self.transcript
                 .push_block(Kind::Warn, "! loop stopped — the last run failed".into());
+        }
+        // Keep a turn alive across a mid-turn compaction, or when it ended
+        // abnormally with plan items still open. A goal/loop/notification
+        // continuation queued above wins; this only fills an empty slot.
+        if self.pending_auto.is_none()
+            && auto_continue_due(
+                compacted,
+                ran,
+                ending,
+                &self.plan,
+                self.auto_continue_runs,
+                !self.input.trim().is_empty(),
+            )
+        {
+            self.auto_continue_runs += 1;
+            let why = if compacted {
+                "context compacted mid-turn".to_string()
+            } else {
+                format!(
+                    "plan unfinished and the turn ended abnormally ({})",
+                    ending.as_str()
+                )
+            };
+            self.transcript.push_block(
+                Kind::Info,
+                format!(
+                    "◎ {why} — auto-continuing ({}/{AUTO_CONTINUE_MAX}) · Esc or a new instruction stops",
+                    self.auto_continue_runs
+                ),
+            );
+            self.pending_auto = Some(AUTO_CONTINUE_PROMPT.into());
         }
     }
 
@@ -937,6 +1064,26 @@ impl App {
                 // One insert for the whole clipboard, exactly like bracketed
                 // paste: embedded newlines must not act as Enter presses.
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                // Clipboard text that is just an image path (copied in a file
+                // manager) stages as an attachment rather than a dead path.
+                let staged = staged_image_path(&text, &self.cwd).and_then(|path| {
+                    image_media_type(&path)
+                        .and_then(|mime| read_image_data_url(&path, mime).ok())
+                        .map(|(url, kb)| (path, url, kb))
+                });
+                if let Some((path, url, kb)) = staged {
+                    self.pending_paste.push(url);
+                    self.transcript.push_block(
+                        Kind::Info,
+                        format!(
+                            "📋 image attached from pasted path ({}, {kb} KB, {} staged) — it goes with your next message",
+                            path.display(),
+                            self.pending_paste.len()
+                        ),
+                    );
+                    self.status = "image staged — type your message".into();
+                    return;
+                }
                 let chars = text.chars().count();
                 self.input.insert_str(self.cursor, &text);
                 self.cursor += text.len();
