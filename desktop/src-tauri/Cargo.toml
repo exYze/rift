@@ -6,7 +6,7 @@
 name = "rift-desktop"
 version = "2.9.3"
 edition = "2021"
-license = "MIT"
+license-file = "../../LICENSE"
 repository = "https://github.com/exYze/rift"
 description = "Rift desktop — a native shell for the rift coding agent"
 

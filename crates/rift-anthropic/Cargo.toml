@@ -3,7 +3,7 @@ name = "rift-anthropic"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 description = "Native Anthropic Messages API provider for rift (claude-opus-4-8, claude-sonnet-5, …)"
 

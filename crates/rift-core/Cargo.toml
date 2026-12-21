@@ -3,7 +3,7 @@ name = "rift-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 description = "Rift agent engine: tool registry, agent loop, session state"
 
