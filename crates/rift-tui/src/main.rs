@@ -211,7 +211,7 @@ struct Cli {
     /// Max agent-loop iterations per turn [default: 40, or `max_iterations` in config]
     #[arg(long)]
     max_iterations: Option<usize>,
-    /// Resume the most recent session
+    /// Resume the most recent session in this project
     #[arg(long = "continue", short = 'c')]
     cont: bool,
     /// Resume a specific session file
@@ -772,7 +772,7 @@ async fn main() -> Result<()> {
     } else if cli.cont {
         let latest = SessionStore::latest()?;
         if latest.is_none() {
-            eprintln!("no previous session found; starting fresh");
+            eprintln!("no previous session in this project; starting fresh");
         }
         latest
     } else {
@@ -783,10 +783,14 @@ async fn main() -> Result<()> {
             // Lenient on purpose: /restart resumes a session that may not
             // have saved a turn yet (files are reserved empty at startup),
             // and a corrupt autosave must not brick startup.
-            let (store, mut messages, notice) = SessionStore::resume(path);
+            let (store, saved, notice) = SessionStore::resume(path);
             if let Some(n) = notice {
                 eprintln!("{n}");
             }
+            // The saved checklist comes back before any UI exists, so the
+            // plan pane and the first compaction both see it.
+            agent.ctx().set_plan(saved.plan);
+            let mut messages = saved.messages;
             if messages
                 .first()
                 .is_some_and(|m| m.role == rift_ollama::Role::System)
@@ -1346,9 +1350,17 @@ async fn run_headless(
     agent.ctx().bg().set_notify(tx.clone());
 
     let cancel = CancellationToken::new();
-    let stats = agent.run_turn(&prompt, &tx, &cancel).await?;
     let cwd = std::env::current_dir()?.display().to_string();
-    store.save(&agent.cfg.model, &cwd, &agent.messages)?;
+    // Record the full session before a mid-turn compaction rewrites it.
+    let hook_store = store.clone();
+    let hook_model = agent.cfg.model.clone();
+    let hook_cwd = cwd.clone();
+    agent.set_pre_compact_hook(Some(Arc::new(move |msgs, plan| {
+        let _ = hook_store.save(&hook_model, &hook_cwd, msgs, plan);
+    })));
+    let stats = agent.run_turn(&prompt, &tx, &cancel).await?;
+    let plan = agent.ctx().plan_snapshot();
+    store.save(&agent.cfg.model, &cwd, &agent.messages, &plan)?;
     let still_running = agent.ctx().bg().running_count();
     if still_running > 0 {
         eprintln!(

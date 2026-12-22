@@ -280,6 +280,7 @@ async fn btw_live_side_question() {
                 images: vec![],
             },
         ],
+        plan: vec![],
     };
     std::fs::write(&session, serde_json::to_string(&saved).unwrap()).unwrap();
 
@@ -839,4 +840,430 @@ fn head_of_caps_long_files() {
     assert!(head.contains("line 79"));
     assert!(!head.contains("line 80\n"));
     assert!(head.contains("120 more lines"));
+}
+
+fn pitem(text: &str, done: bool) -> PlanItem {
+    PlanItem {
+        text: text.into(),
+        done,
+    }
+}
+
+#[test]
+fn auto_continue_fires_on_compaction_and_on_abnormal_unfinished_plan() {
+    let open = vec![pitem("step 1", true), pitem("step 2", false)];
+    // Trigger 1: mid-turn compaction — plan state is irrelevant.
+    assert!(auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[],
+        0,
+        false
+    ));
+    assert!(auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &open,
+        2,
+        false
+    ));
+    // Trigger 2: abnormal ending + unfinished items.
+    for ending in [
+        TurnEnding::Wrapped,
+        TurnEnding::Stuck,
+        TurnEnding::MaxIterations,
+        TurnEnding::Error,
+        TurnEnding::Empty,
+        TurnEnding::Overflow,
+    ] {
+        assert!(ending.abnormal());
+        assert!(auto_continue_due(false, true, ending, &open, 0, false));
+        // No plan (or a done plan) gives trigger 2 nothing to finish.
+        assert!(!auto_continue_due(false, true, ending, &[], 0, false));
+        assert!(!auto_continue_due(
+            false,
+            true,
+            ending,
+            &[pitem("step 1", true)],
+            0,
+            false
+        ));
+    }
+    // A clean answer never continues on its own, plan or no plan.
+    assert!(!auto_continue_due(
+        false,
+        true,
+        TurnEnding::Answered,
+        &open,
+        0,
+        false
+    ));
+    // Cancelled is the user's doing — never auto-continue after Esc.
+    assert!(!auto_continue_due(
+        false,
+        true,
+        TurnEnding::Cancelled,
+        &open,
+        0,
+        false
+    ));
+    // Compaction continues regardless of the checklist: an all-done list
+    // is often stale and must not strand a turn disturbed mid-work.
+    assert!(auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[pitem("step 1", true)],
+        0,
+        false
+    ));
+}
+
+#[test]
+fn auto_continue_respects_cap_typing_and_failed_turns() {
+    let open = vec![pitem("step 1", false)];
+    // Cap reached — 3 turns in a row is the limit.
+    assert!(auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[],
+        2,
+        false
+    ));
+    assert!(!auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[],
+        3,
+        false
+    ));
+    // The user is typing: their next instruction wins.
+    assert!(!auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[],
+        0,
+        true
+    ));
+    // The turn never ran (synthesized Done on provider error before any
+    // iteration) — nothing happened, nothing to continue.
+    assert!(!auto_continue_due(
+        true,
+        false,
+        TurnEnding::Error,
+        &[],
+        0,
+        false
+    ));
+    assert!(!auto_continue_due(
+        false,
+        false,
+        TurnEnding::Stuck,
+        &open,
+        0,
+        false
+    ));
+}
+
+#[test]
+fn cjk_with_inline_markup_wraps_to_display_width() {
+    // Chinese prose is one long "word" (no spaces); with inline code or
+    // bold the span wrapper must count terminal cells (wide chars = 2),
+    // not chars — otherwise the line overruns the pane and gets clipped
+    // at the sidebar.
+    let spans = md_inline_spans(
+        "VDO（dm-vdo）根本不是文件系统，它是 `device-mapper` 模块，插在**块设备**和文件系统之间，上面可以随意叠加。",
+        &theme::DARK,
+    );
+    let w = 40;
+    let lines = wrap_spans(&spans, w);
+    assert!(lines.len() > 1, "long CJK prose must wrap");
+    for line in &lines {
+        let text: String = line.iter().map(|(_, s)| s.as_str()).collect();
+        assert!(
+            str_cells(&text) <= w,
+            "line exceeds {w} cells ({}): {text:?}",
+            str_cells(&text)
+        );
+    }
+    let joined: String = lines
+        .iter()
+        .flat_map(|l| l.iter().map(|(_, s)| s.as_str()))
+        .collect();
+    assert!(joined.contains("device-mapper") && joined.contains("块设备"));
+}
+
+#[test]
+fn pane_wraps_cjk_assistant_text_to_pane_width() {
+    let mut p = Pane::new();
+    p.set_syntax(None);
+    p.push_block(
+        Kind::Assistant,
+        "结论：这不是\"文件系统 vs VDO\"的问题，而是**块层**与文件系统职责不同。VDO 维护自己独立的一套元数据（去重索引、压缩状态），对上层文件系统完全透明，还可以在块层自由做 CoW 和引用计数。".into(),
+    );
+    p.rebuild(40, &theme::DARK);
+    for l in &p.wrapped {
+        assert!(
+            str_cells(&l.text) <= 40,
+            "wrapped line exceeds pane: {:?} ({} cells)",
+            l.text,
+            str_cells(&l.text)
+        );
+    }
+}
+
+#[test]
+fn cjk_tables_fit_pane_width() {
+    let lines = md_render_table(
+        "| 方案 | 压缩 | 去重 |",
+        &[
+            "| VDO | ✅ | ✅ |",
+            "| ZFS | ✅ | ✅ 块级（但 DDT 极耗内存） |",
+        ],
+        40,
+        &theme::DARK,
+    );
+    for l in &lines {
+        assert!(
+            str_cells(&l.text) <= 40,
+            "table line exceeds pane: {:?} ({} cells)",
+            l.text,
+            str_cells(&l.text)
+        );
+    }
+}
+
+#[test]
+fn cut_spans_cuts_cjk_by_cells() {
+    let spans = vec![(Color::Green, "中文字符测试内容".to_string())];
+    let lines = cut_spans(spans, 5, "");
+    let text: String = lines
+        .iter()
+        .flat_map(|l| l.iter().map(|(_, s)| s.as_str()))
+        .collect();
+    assert_eq!(text, "中文字符测试内容");
+    for l in &lines {
+        let t: String = l.iter().map(|(_, s)| s.as_str()).collect();
+        assert!(str_cells(&t) <= 5, "{t:?} is {} cells", str_cells(&t));
+    }
+}
+
+#[test]
+fn input_wraps_cjk_by_display_width() {
+    let (rows, cr, cc) = wrap_input("中文中文中文", 0, 5);
+    for r in &rows {
+        assert!(str_cells(r) <= 5, "{r:?} is {} cells", str_cells(r));
+    }
+    assert_eq!((cr, cc), (0, 0));
+    // Cursor after three chars lands on row 0's successor at column 2.
+    let (_, cr, cc) = wrap_input("中文中文中文", "中文中".len(), 5);
+    assert_eq!((cr, cc), (1, 2));
+}
+
+#[test]
+fn pane_pos_at_maps_cells_to_chars_for_cjk() {
+    let mut p = Pane::new();
+    p.set_syntax(None);
+    p.push_block(Kind::Assistant, "中文abc".into());
+    p.rebuild(40, &theme::DARK);
+    p.area = Rect {
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 10,
+    };
+    p.view_height = 10;
+    // Cells: 中 0-1, 文 2-3, a 4, b 5, c 6. A click inside a wide char
+    // snaps to its left edge instead of counting it as one column.
+    assert_eq!(p.pos_at(0, 0).1, 0);
+    assert_eq!(p.pos_at(1, 0).1, 0);
+    assert_eq!(p.pos_at(2, 0).1, 1);
+    assert_eq!(p.pos_at(4, 0).1, 2);
+    assert_eq!(p.pos_at(5, 0).1, 3);
+}
+
+#[test]
+fn input_drag_selection_slices_bytes_without_soft_wrap_newlines() {
+    let mut app = App::new(
+        String::new(),
+        vec![],
+        theme::DARK,
+        std::path::PathBuf::from("."),
+    );
+    app.input = "abcdefghij".into();
+    app.cursor = app.input.len();
+    // Inner width 6 → content 4 → rows abcd | efgh | ij.
+    app.input_box = Rect {
+        x: 0,
+        y: 0,
+        width: 6,
+        height: 3,
+    };
+    app.input_first_row = 0;
+    app.input_sel = Some((0, app.input.len()));
+    assert_eq!(app.input_selected_text().as_deref(), Some("abcdefghij"));
+    // The same selection mapped back from screen cells: row 1, after
+    // "efgh" (prefix cells + 4 content cells) → byte 8.
+    assert_eq!(app.input_offset_at(2 + 4, 1), 8);
+}
+
+#[test]
+fn input_selection_maps_cells_to_bytes_for_cjk() {
+    let mut app = App::new(
+        String::new(),
+        vec![],
+        theme::DARK,
+        std::path::PathBuf::from("."),
+    );
+    app.input = "中文abc".into();
+    app.cursor = app.input.len();
+    app.input_box = Rect {
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 3,
+    };
+    app.input_first_row = 0;
+    // The row renders as "❯ 中文abc": 2 prefix cells, then wide chars.
+    assert_eq!(app.input_offset_at(2, 0), 0); // before 中
+    assert_eq!(app.input_offset_at(4, 0), 3); // after 中
+    assert_eq!(app.input_offset_at(6, 0), 6); // after 文
+    app.input_sel = Some((0, app.input.len()));
+    assert_eq!(app.input_selected_text().as_deref(), Some("中文abc"));
+    // Clearing drops it.
+    assert!(app.clear_selection());
+    assert!(app.input_sel.is_none());
+    assert!(app.input_selected_text().is_none());
+}
+
+#[test]
+fn selection_text_prefers_the_pane_and_covers_the_input() {
+    let mut app = App::new(
+        String::new(),
+        vec![],
+        theme::DARK,
+        std::path::PathBuf::from("."),
+    );
+    // No pane selection → the input selection is what a copy takes.
+    app.input = "draft".into();
+    app.cursor = app.input.len();
+    app.input_sel = Some((0, 5));
+    assert_eq!(app.selection_text().as_deref(), Some("draft"));
+    // A pane selection wins (the sidebar panes are checked first).
+    app.transcript
+        .push_block(Kind::Assistant, "pane text".into());
+    app.transcript.rebuild(40, &theme::DARK);
+    app.transcript.sel = Some(Sel {
+        anchor: (0, 0),
+        cursor: (0, 4),
+    });
+    assert_eq!(app.selection_text().as_deref(), Some("pane"));
+}
+
+#[test]
+fn input_selection_renders_reversed_cells() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let mut app = App::new(
+        String::new(),
+        vec![],
+        theme::DARK,
+        std::path::PathBuf::from("."),
+    );
+    app.input = "你好".into();
+    app.cursor = app.input.len();
+    app.input_sel = Some((0, app.input.len()));
+    let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    term.draw(|f| draw(f, &mut app)).unwrap();
+    let b = app.input_box;
+    assert!(b.width > 0 && b.height > 0, "input box geometry missing");
+    let buf = term.backend().buffer();
+    // Both wide chars sit after the 2-cell "❯ " prefix and are reversed.
+    for x in [b.x + 2, b.x + 4] {
+        assert!(
+            buf[(x, b.y)].modifier.contains(Modifier::REVERSED),
+            "cell {x} not highlighted"
+        );
+    }
+}
+
+#[test]
+fn bare_and_quoted_image_paths_attach() {
+    let dir = std::env::temp_dir().join(format!("rift-img-bare-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    std::fs::write(dir.join("with space.png"), [0x89, b'P', b'N', b'G']).unwrap();
+
+    // A bare absolute path (a dragged screenshot pasted into the prompt)
+    // attaches without the @ prefix.
+    let shot = dir.join("shot.png");
+    let (_, notes, images) = expand_mentions(&format!("看下 {} 里的报错", shot.display()), &dir);
+    assert_eq!(images.len(), 1);
+    assert!(notes.iter().any(|n| n.contains("attached image")));
+
+    // Quoted path with a space; bare paths leave the prompt text alone.
+    let input = format!(
+        "what is wrong in '{}'",
+        dir.join("with space.png").display()
+    );
+    let (expanded, _, images) = expand_mentions(&input, &dir);
+    assert_eq!(images.len(), 1);
+    assert_eq!(expanded, input);
+
+    // The file:// form terminals produce on drag-and-drop.
+    let (_, _, images) = expand_mentions(&format!("file://{}", shot.display()), &dir);
+    assert_eq!(images.len(), 1);
+
+    // A bare TEXT file stays text — outlines still require the @.
+    std::fs::write(dir.join("a.rs"), "fn main() {}").unwrap();
+    assert!(expand_mentions("look at a.rs", &dir).2.is_empty());
+
+    // @ and bare spellings of the same file attach once.
+    let p = shot.display().to_string();
+    assert_eq!(expand_mentions(&format!("@{p} and {p}"), &dir).2.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prose_apostrophes_do_not_swallow_mentions() {
+    let dir = std::env::temp_dir().join(format!("rift-img-apos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    let (_, _, images) = expand_mentions("what's wrong in @shot.png?", &dir);
+    assert_eq!(images.len(), 1, "apostrophe broke tokenization");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pasted_image_path_is_staged_not_typed() {
+    let dir = std::env::temp_dir().join(format!("rift-img-paste-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    std::fs::write(dir.join("a b.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    let shot = dir.join("shot.png");
+    // Trailing newline from a copied path still matches.
+    assert_eq!(
+        staged_image_path(&format!("{}\n", shot.display()), &dir),
+        Some(shot.clone())
+    );
+    // Quoted path with spaces, and the file:// URI form.
+    assert_eq!(
+        staged_image_path(&format!("'{}'", dir.join("a b.png").display()), &dir),
+        Some(dir.join("a b.png"))
+    );
+    assert_eq!(
+        staged_image_path(&format!("file://{}", shot.display()), &dir),
+        Some(shot)
+    );
+    // Everything else stays plain text: prose, multi-token, non-image.
+    assert!(staged_image_path("hello", &dir).is_none());
+    assert!(staged_image_path("two words", &dir).is_none());
+    std::fs::write(dir.join("a.rs"), "fn main() {}").unwrap();
+    assert!(staged_image_path("a.rs", &dir).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }

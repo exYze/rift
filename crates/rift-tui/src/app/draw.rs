@@ -252,6 +252,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
         .border_style(unfocused_style);
     let input_inner = input_block.inner(input_area);
     frame.render_widget(input_block, input_area);
+    app.input_box = input_inner;
     app.cursor = app.cursor.min(app.input.len());
     // Wrap to the pane width so long lines fold instead of running off the
     // right edge; the visible window scrolls to keep the cursor in view.
@@ -263,31 +264,55 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         0
     };
+    app.input_first_row = start;
+    // Byte ranges per row, needed only to paint a live drag-selection.
+    let sel_rows = app.input_sel.map(|_| input_rows(&app.input, content_w));
+    let spand = |s: String, rev: bool| -> Span<'static> {
+        if rev {
+            Span::styled(s, Style::default().add_modifier(Modifier::REVERSED))
+        } else {
+            Span::raw(s)
+        }
+    };
     let mut lines: Vec<Line> = Vec::new();
     for (i, row) in rows.iter().enumerate().skip(start).take(visible) {
         // ❯ marks the very first row; every wrap/continuation row gets ….
         let prefix = if i == 0 { "❯ " } else { "… " };
         let mut spans = vec![Span::styled(prefix, Style::default().fg(t.accent))];
-        if i == cursor_row {
-            let chars: Vec<char> = row.chars().collect();
-            let split = cursor_col.min(chars.len());
-            let before: String = chars[..split].iter().collect();
-            let (under, after) = if split < chars.len() {
-                (
-                    chars[split].to_string(),
-                    chars[split + 1..].iter().collect::<String>(),
-                )
-            } else {
-                (" ".to_string(), String::new())
-            };
-            spans.push(Span::raw(before));
-            spans.push(Span::styled(
-                under,
-                Style::default().add_modifier(Modifier::REVERSED),
-            ));
-            spans.push(Span::raw(after));
-        } else {
-            spans.push(Span::raw(row.clone()));
+        let n = row.chars().count();
+        // Selected char range within this row (byte range → char offsets).
+        let sel = sel_rows.as_ref().and_then(|sr| {
+            let (text, s, e) = sr.get(i)?;
+            let (x, y) = app.input_sel?;
+            let (a, b) = (x.min(y), x.max(y));
+            let lo = a.max(*s).min(*e);
+            let hi = b.max(*s).min(*e);
+            let from = text.get(..lo.checked_sub(*s)?)?.chars().count();
+            let to = text
+                .get(..hi.saturating_sub(*s).min(text.len()))?
+                .chars()
+                .count();
+            (from < to).then_some((from, to))
+        });
+        let cursor_at = (i == cursor_row).then_some(cursor_col.min(n));
+        let reversed =
+            |ci: usize| sel.is_some_and(|(f, t)| ci >= f && ci < t) || cursor_at == Some(ci);
+        let mut run = String::new();
+        let mut run_rev = false;
+        for (ci, ch) in row.chars().enumerate() {
+            let rev = reversed(ci);
+            if rev != run_rev && !run.is_empty() {
+                spans.push(spand(std::mem::take(&mut run), run_rev));
+            }
+            run_rev = rev;
+            run.push(ch);
+        }
+        if !run.is_empty() {
+            spans.push(spand(run, run_rev));
+        }
+        if cursor_at == Some(n) {
+            // Cursor one past the last char: a reversed blank cell.
+            spans.push(spand(" ".to_string(), true));
         }
         lines.push(Line::from(spans));
     }

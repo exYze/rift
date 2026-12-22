@@ -16,6 +16,7 @@ futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+base64 = "0.22"
 reqwest.workspace = true
 async-trait.workspace = true
 regex = "1"

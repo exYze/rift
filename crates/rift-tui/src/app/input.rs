@@ -1,14 +1,48 @@
 //! Input-box helpers: line wrapping, cursor movement, height math.
 
+use unicode_width::UnicodeWidthChar;
+
+/// Display columns a char occupies in the terminal grid (CJK/full-width and
+/// most emoji are 2, combining marks 0). Wrapping must use this, not
+/// `chars().count()`: prose is routinely Chinese.
+pub(super) fn char_cells(c: char) -> usize {
+    UnicodeWidthChar::width(c).unwrap_or(0)
+}
+
+/// Display columns of a string.
+pub(super) fn str_cells(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// Longest prefix of `s` no wider than `max` display columns, and whether
+/// anything was dropped.
+pub(super) fn trunc_cells(s: &str, max: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = char_cells(ch);
+        if used + cw > max {
+            return (out, true);
+        }
+        out.push(ch);
+        used += cw;
+    }
+    (out, false)
+}
+
+/// Byte offset after the longest char prefix of `s` that fits in `max`
+/// display columns. Always consumes at least one char (hard-cut loops must
+/// make progress) and never splits a UTF-8 boundary.
 pub(super) fn floor_boundary(s: &str, max: usize) -> usize {
-    if max >= s.len() {
-        return s.len();
+    let mut used = 0usize;
+    for (i, ch) in s.char_indices() {
+        let cw = char_cells(ch);
+        if i > 0 && used + cw > max {
+            return i;
+        }
+        used += cw;
     }
-    let mut i = max;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i.max(1) // always make progress even on a pathological boundary
+    s.len()
 }
 
 // ---- input cursor helpers (byte offsets, always on char boundaries) ----
@@ -77,6 +111,34 @@ pub(super) fn input_content_width(term_width: u16) -> usize {
     (term_width as usize).saturating_sub(4).max(1)
 }
 
+/// The input's wrapped rows WITH their byte ranges in the original text
+/// (`start..end`, newlines excluded). Same wrapping as `wrap_input`, but in
+/// byte space so a mouse selection can slice the raw text without injecting
+/// newlines at soft wraps.
+pub(super) fn input_rows(input: &str, w: usize) -> Vec<(String, usize, usize)> {
+    let w = w.max(1);
+    let mut rows: Vec<(String, usize, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    for line in input.split('\n') {
+        let mut row = String::new();
+        let mut start = line_start;
+        let mut used = 0usize;
+        for (bi, ch) in line.char_indices() {
+            let cw = char_cells(ch);
+            if used + cw > w && !row.is_empty() {
+                rows.push((std::mem::take(&mut row), start, line_start + bi));
+                start = line_start + bi;
+                used = 0;
+            }
+            row.push(ch);
+            used += cw;
+        }
+        rows.push((std::mem::take(&mut row), start, line_start + line.len()));
+        line_start += line.len() + 1;
+    }
+    rows
+}
+
 /// Wrap the input to `content_w` columns, returning the display rows (prefix
 /// excluded) plus the cursor's (row, column) among them. Every logical line
 /// (split on '\n') hard-wraps into chunks of `content_w`; a cursor sitting
@@ -90,7 +152,7 @@ pub(super) fn wrap_input(
 ) -> (Vec<String>, usize, usize) {
     let w = content_w.max(1);
     let cursor = cursor_byte.min(input.len());
-    let cur_line = input[..cursor].matches('\n').count();
+    let cursor_line = input[..cursor].matches('\n').count();
     let line_start = input[..cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let cursor_char_col = input[line_start..cursor].chars().count();
 
@@ -98,28 +160,45 @@ pub(super) fn wrap_input(
     let mut cursor_row = 0;
     let mut cursor_col = 0;
     for (li, line) in input.split('\n').enumerate() {
-        let chars: Vec<char> = line.chars().collect();
         let base = rows.len();
-        let mut off = 0;
-        while off < chars.len() {
-            let end = (off + w).min(chars.len());
-            rows.push(chars[off..end].iter().collect());
-            off = end;
-        }
-        if chars.is_empty() {
-            rows.push(String::new());
-        }
-        if li == cur_line {
-            let seg = cursor_char_col / w;
-            if seg >= rows.len() - base {
-                // Cursor one past the last full-width segment — its own row.
-                rows.push(String::new());
-                cursor_row = rows.len() - 1;
-                cursor_col = 0;
-            } else {
-                cursor_row = base + seg;
-                cursor_col = cursor_char_col % w;
+        let mut row = String::new();
+        let mut used = 0usize;
+        let mut rel_row = 0usize;
+        let mut idx = 0usize;
+        let mut placed = false;
+        for ch in line.chars() {
+            if li == cursor_line && idx == cursor_char_col && !placed {
+                placed = true;
+                if used >= w && !row.is_empty() {
+                    // Cursor one past a full row — terminal-style wrap puts it
+                    // on a fresh row instead of past the edge.
+                    rows.push(std::mem::take(&mut row));
+                    rel_row += 1;
+                    used = 0;
+                }
+                cursor_row = base + rel_row;
+                cursor_col = used;
             }
+            let cw = char_cells(ch);
+            if used + cw > w && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                rel_row += 1;
+                used = 0;
+            }
+            row.push(ch);
+            used += cw;
+            idx += 1;
+        }
+        rows.push(std::mem::take(&mut row));
+        if !placed && li == cursor_line && idx == cursor_char_col {
+            // Cursor at end of line; a full row gets its own empty row.
+            if used >= w {
+                rows.push(String::new());
+                rel_row += 1;
+                used = 0;
+            }
+            cursor_row = base + rel_row;
+            cursor_col = used;
         }
     }
     if rows.is_empty() {

@@ -13,7 +13,7 @@ use rift_core::{
     builtin_bash_deny, compact, run_swarm, Agent, AgentEvent, Candidate, McpClient, McpTool,
     SessionStore, Swarm,
 };
-use rift_ollama::{Message, OllamaClient, Provider, Role};
+use rift_ollama::{ChatOptions, ChatRequest, Message, OllamaClient, Provider, Role, StreamDelta};
 use rift_openai::OpenAiClient;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -123,7 +123,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/paste", "", "attach a clipboard image to your next message (vision models) — Ctrl+V does this too"),
     ("/permissions", "[add|remove <allow|ask|deny> <rule>]", "show or edit permission rules — Bash(git push *), Edit(src/**), Read(~/.ssh/**)"),
     ("/plan", "[clear]", "show or clear the agent's task checklist"),
-    ("/sessions", "[n]", "list saved sessions, or resume the nth"),
+    ("/sessions", "[n]", "list this project's saved sessions, or resume the nth"),
     ("/save", "<name>", "name this session (keeps autosaving to it)"),
     ("/search", "[url|off]", "show or set the SearXNG endpoint powering web_search and /deep-research"),
     ("/share", "", "export the transcript as one self-contained HTML page (gist-ready)"),
@@ -140,6 +140,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/temp", "<0.0-2.0>", "set sampling temperature"),
     ("/theme", "[name]", "browse/switch color themes (13 built-in: dark, light, mono, dracula, nord, gruvbox, …)"),
     ("/ctx", "<n>", "set context window (num_ctx) — saved as the default"),
+    ("/recap", "", "40-word recap: what the session is working on, where it stands, next step"),
     ("/remember", "[fact]", "save a durable fact to project memory (.rift/memory.md); bare = show memory"),
     ("/release-notes", "", "show what's new in this version (closable popup)"),
     ("/retry", "", "re-run the last prompt"),
@@ -169,9 +170,9 @@ fn help_text() -> String {
          mid-turn: Enter queues the message — the model gets it at its next tool call, or as the \
          next turn if it finishes first; Esc cancels the turn and returns queued text to the input\n\
          paste: Ctrl+V or right-click drops the clipboard into the input — text at the cursor, an image \
-         staged as an attachment\n\
+         staged as an attachment; dropping an image FILE (or pasting its path) stages it too\n\
          @path in a prompt attaches a file outline; @photo.png attaches the image itself \
-         (vision models) — Tab completes either",
+         (vision models), and so does a bare/quoted picture path — Tab completes either",
     );
     out
 }
@@ -199,7 +200,8 @@ pub async fn run_command(
         "/config" => cmd_config(rest, agent, cx, fx),
         "/model" => cmd_model(rest, agent, cx, fx).await,
         "/clear" => cmd_clear(agent, cx, fx),
-        "/compact" => cmd_compact(agent, fx, cancel).await,
+        "/compact" => cmd_compact(agent, cx, fx, cancel).await,
+        "/recap" => cmd_recap(agent, fx, cancel).await,
         "/copy" => cmd_copy(rest, agent, fx).await,
         "/tokens" => cmd_tokens(agent, fx),
         "/sessions" => cmd_sessions(rest, agent, cx, fx),
@@ -496,8 +498,13 @@ async fn cmd_model(
 
 fn cmd_clear(agent: &mut Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
     agent.messages.truncate(1); // keep the system prompt
+                                // The plan belonged to the conversation being thrown away — clearing it
+                                // also removes `.rift/task.md` via the save below.
+    agent.ctx().clear_plan();
+    let _ = fx.send(UiEffect::Plan(vec![]));
     let cwd = cx.cwd.display().to_string();
-    cx.store.save(&agent.cfg.model, &cwd, &agent.messages)?;
+    cx.store
+        .save(&agent.cfg.model, &cwd, &agent.messages, &[])?;
     let _ = fx.send(UiEffect::Clear);
     Ok("conversation cleared".into())
 }
@@ -721,9 +728,13 @@ fn cmd_save(
         bail!("usage: /save <name>");
     }
     let cwd = cx.cwd.display().to_string();
-    let path = cx
-        .store
-        .save_as(arg, &agent.cfg.model, &cwd, &agent.messages)?;
+    let path = cx.store.save_as(
+        arg,
+        &agent.cfg.model,
+        &cwd,
+        &agent.messages,
+        &agent.ctx().plan_snapshot(),
+    )?;
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -776,11 +787,25 @@ async fn cmd_worktrees(cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<Str
 
 async fn cmd_compact(
     agent: &mut Agent,
+    cx: &CmdCx,
     fx: &UnboundedSender<UiEffect>,
     cancel: &CancellationToken,
 ) -> Result<String> {
     if agent.messages.len() <= 2 {
         bail!("nothing to compact yet");
+    }
+    let plan = agent.ctx().plan_snapshot();
+    // Record the complete session before this rewrites it — best-effort: a
+    // save failure must not block the compaction the user asked for.
+    let cwd = cx.cwd.display().to_string();
+    if let Err(e) = cx
+        .store
+        .save(&agent.cfg.model, &cwd, &agent.messages, &plan)
+    {
+        let _ = fx.send(UiEffect::Out(
+            Kind::Warn,
+            format!("pre-compaction save failed: {e:#}"),
+        ));
     }
     let overhead = compact::estimate_tokens(
         &serde_json::to_string(&agent.registry().tool_defs()).unwrap_or_default(),
@@ -796,9 +821,13 @@ async fn cmd_compact(
     let rebuilt = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("cancelled"),
-        r = compact::summarize_history(&**agent.client(), &agent.cfg.model, agent.cfg.num_ctx, &agent.messages) => r?,
+        r = compact::summarize_history(&**agent.client(), &agent.cfg.model, agent.cfg.num_ctx, &agent.messages, &plan) => r?,
     };
     agent.messages = rebuilt;
+    // The rebuild invalidated the rewind checkpoints' message indices.
+    agent.clear_turn_marks();
+    // A manual /compact re-arms automatic summarization after a failure run.
+    agent.note_compact_success();
     let after = compact::estimate_prompt_tokens(&agent.messages, overhead, cal);
     let _ = fx.send(UiEffect::Out(
         Kind::Info,
@@ -810,30 +839,103 @@ async fn cmd_compact(
     Ok(format!("compacted to ~{after} tok"))
 }
 
+/// /recap — where does this session stand? A ≤40-word side query that sees
+/// the whole conversation but has no tools, and whose exchange never joins
+/// the history (a one-shot /btw). It runs inside the agent task, so unlike
+/// /btw it sees the live context, not the last autosave.
+async fn cmd_recap(
+    agent: &Agent,
+    fx: &UnboundedSender<UiEffect>,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let has_history = agent
+        .messages
+        .iter()
+        .any(|m| m.role != Role::System && !compact::is_context_note(m));
+    if !has_history {
+        bail!("nothing to recap yet — send the first message");
+    }
+    let mut messages = agent.messages.clone();
+    // Old reasoning is dead weight for an aside (and the biggest single
+    // contributor to a full window), so drop it before estimating.
+    for m in &mut messages {
+        m.thinking = None;
+    }
+    // A near-full window is exactly when a recap is wanted: keep the side
+    // request inside it with the ladder's cheap first stage — on the copy,
+    // the live history stays untouched.
+    if compact::compact_due(
+        compact::estimate_prompt_tokens(&messages, 0, agent.calibration()),
+        agent.cfg.num_ctx,
+    ) {
+        compact::prune_old_turns(&mut messages);
+    }
+    messages.push(Message::user(
+        "[side request — an aside from the user, NOT part of the main task; this exchange is not \
+         kept in the conversation] In at most 40 words, state where this session stands: what is \
+         being worked on, what was last done, and the natural next step. Plain text, no tools, \
+         no lists — one or two sentences.",
+    ));
+    let req = ChatRequest {
+        model: agent.cfg.model.clone(),
+        messages,
+        tools: vec![],
+        stream: false,
+        think: Some(false),
+        effort: None,
+        keep_alive: Some("10m".into()),
+        options: Some(ChatOptions {
+            num_ctx: Some(agent.cfg.num_ctx),
+            temperature: Some(0.0),
+            num_predict: Some(200),
+        }),
+    };
+    let mut noop = |_: StreamDelta| {};
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("cancelled"),
+        r = agent.client().chat_stream(&req, &mut noop) => r?,
+    };
+    if outcome.truncation_suspected {
+        bail!("the session is too large to recap as-is — /compact first, then retry");
+    }
+    let mut text = outcome.message.content.trim().to_string();
+    if text.is_empty() {
+        bail!("the model sent an empty recap — try again, or /compact first");
+    }
+    if outcome.done_reason.as_deref() == Some("length") {
+        text.push('…');
+    }
+    let _ = fx.send(UiEffect::Out(Kind::Info, format!("◎ recap: {text}")));
+    Ok("recap shown".into())
+}
+
 fn cmd_tokens(agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
     let overhead = compact::estimate_tokens(
         &serde_json::to_string(&agent.registry().tool_defs()).unwrap_or_default(),
     );
     let cal = agent.calibration();
     let est = compact::estimate_prompt_tokens(&agent.messages, overhead, cal);
-    let budget = compact::usable_budget(agent.cfg.num_ctx);
+    let line = compact::compact_at(agent.cfg.num_ctx);
     let _ = fx.send(UiEffect::Out(
         Kind::Info,
         format!(
             "model:       {} @ {}\n\
-             num_ctx:     {} ({} usable after output reserve + safety margin)\n\
-             history:     {} messages, ~{est} tok estimated (tool schemas ~{overhead} tok)\n\
-             headroom:    ~{} tok\n\
+             num_ctx:     {} (auto-compacts at {}% ≈ {} tok)\n\
+             history:     {} messages, ~{est} tok estimated ({}% full, ~{overhead} tok of tool schemas)\n\
+             headroom:    ~{} tok to the auto-compact line\n\
              calibration: {cal:.2}× (actual/estimated, learned from prompt_eval_count)",
             agent.cfg.model,
             agent.client().base_url(),
             agent.cfg.num_ctx,
-            budget,
+            compact::COMPACT_AT_PCT,
+            line,
             agent.messages.len(),
-            budget.saturating_sub(est),
+            compact::usage_pct(est, agent.cfg.num_ctx),
+            line.saturating_sub(est),
         ),
     ));
-    Ok(format!("~{est}/{budget} tok"))
+    Ok(format!("~{est}/{line} tok"))
 }
 
 fn fmt_age(saved_at: u64) -> String {
@@ -924,6 +1026,8 @@ fn cmd_sessions(
         messages.push(Message::user(brief));
     }
     agent.messages = messages.clone();
+    agent.ctx().set_plan(saved.plan.clone());
+    let _ = fx.send(UiEffect::Plan(saved.plan));
     cx.store = SessionStore::at(path.clone());
     let count = messages.len();
     let _ = fx.send(UiEffect::Seed(messages));
@@ -1440,7 +1544,9 @@ fn cmd_rewind(
     };
     let restored = agent.rewind(n)?;
     let cwd = cx.cwd.display().to_string();
-    cx.store.save(&agent.cfg.model, &cwd, &agent.messages)?;
+    let plan = agent.ctx().plan_snapshot();
+    cx.store
+        .save(&agent.cfg.model, &cwd, &agent.messages, &plan)?;
     let _ = fx.send(UiEffect::Seed(agent.messages.clone()));
     let mut msg = format!("⏪ rewound {n} turn(s)");
     if restored.is_empty() {
@@ -1496,7 +1602,8 @@ fn cmd_remember(arg: &str, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result
 fn cmd_fork(agent: &Agent, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
     let fork_store = SessionStore::create()?;
     let cwd_str = cx.cwd.display().to_string();
-    fork_store.save(&agent.cfg.model, &cwd_str, &agent.messages)?;
+    let plan = agent.ctx().plan_snapshot();
+    fork_store.save(&agent.cfg.model, &cwd_str, &agent.messages, &plan)?;
     let exe = std::env::current_exe().context("cannot locate the rift binary")?;
     let session = fork_store.path().to_path_buf();
     spawn_fork_window(&exe, &cx.model_addr, &cx.host, &session, &cx.cwd)?;
@@ -1880,7 +1987,7 @@ async fn cmd_copy(arg: &str, agent: &Agent, fx: &UnboundedSender<UiEffect>) -> R
             let mut out = String::new();
             for m in &agent.messages {
                 match m.role {
-                    Role::User if !m.content.starts_with("[system]") => {
+                    Role::User if !compact::is_context_note(m) => {
                         out.push_str(&format!("USER: {}\n\n", m.content));
                     }
                     Role::Assistant if !m.content.is_empty() => {
@@ -2135,7 +2242,7 @@ fn cmd_export(agent: &Agent, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Resu
         match m.role {
             Role::System => {}
             Role::User => {
-                if !m.content.starts_with("[system]") {
+                if !compact::is_context_note(m) {
                     out.push_str(&format!(
                         "\n## User\n\n{}\n",
                         rift_core::user_sent_text(&m.content)
@@ -2224,7 +2331,7 @@ fn html_escape(s: &str) -> String {
 fn render_share_html(model: &str, messages: &[Message]) -> String {
     let turns = messages
         .iter()
-        .filter(|m| m.role == Role::User && !m.content.starts_with("[system]"))
+        .filter(|m| m.role == Role::User && !compact::is_context_note(m))
         .count();
     let mut out = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
@@ -2240,7 +2347,7 @@ fn render_share_html(model: &str, messages: &[Message]) -> String {
         match m.role {
             Role::System => {}
             Role::User => {
-                if !m.content.starts_with("[system]") {
+                if !compact::is_context_note(m) {
                     out.push_str(&format!(
                         "<div class=\"user\">{}</div>\n",
                         html_escape(rift_core::user_sent_text(&m.content))
@@ -2372,6 +2479,23 @@ mod share_tests {
         assert!(!html.contains("system prompt — never rendered"));
         assert!(!html.contains("hidden resume brief"));
         assert!(html.contains("1 user turn(s)"));
+    }
+
+    #[test]
+    fn share_ignores_compaction_summaries() {
+        let messages = vec![
+            Message::user("the real ask"),
+            Message::user("[Earlier conversation was compacted. Summary:]\ncollapsed stuff"),
+            Message::user("follow-up"),
+        ];
+        let html = render_share_html("m", &messages);
+        assert!(html.contains("the real ask"));
+        assert!(html.contains("follow-up"));
+        assert!(
+            !html.contains("collapsed stuff"),
+            "summaries are not user speech"
+        );
+        assert!(html.contains("2 user turn(s)"));
     }
 
     #[test]

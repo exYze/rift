@@ -8,6 +8,7 @@ mod control;
 mod diff;
 mod fs;
 mod net;
+mod recall;
 mod search;
 
 pub use bash::builtin_bash_deny;
@@ -25,6 +26,7 @@ use bash::{shell_command, wrap_sandbox, BashTool, BASH_DENY_BUILTIN};
 use control::{DecideTool, PlanTool, RememberTool, TaskTool};
 use fs::{EditTool, ReadTool, WriteTool};
 use net::{FetchTool, WebSearchTool};
+use recall::RecallTool;
 use search::{GlobTool, GrepTool, LsTool, OutlineTool, RepoMapTool};
 
 #[cfg(test)]
@@ -77,7 +79,7 @@ pub enum EditReviewReply {
 }
 
 /// One step of the model's self-declared task checklist (the `plan` tool).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanItem {
     pub text: String,
     pub done: bool,
@@ -814,6 +816,14 @@ impl ToolCtx {
         }
     }
 
+    /// Restore a plan saved with a session (resume paths) so the pane and the
+    /// next compaction's plan section show the checklist the model left behind.
+    pub fn set_plan(&self, items: Vec<PlanItem>) {
+        if let Ok(mut p) = self.plan.lock() {
+            *p = items;
+        }
+    }
+
     pub fn plan_snapshot(&self) -> Vec<PlanItem> {
         self.plan.lock().map(|p| p.clone()).unwrap_or_default()
     }
@@ -948,7 +958,7 @@ impl ToolCtx {
         Ok(restored)
     }
 
-    fn resolve(&self, path: &str) -> PathBuf {
+    pub(crate) fn resolve(&self, path: &str) -> PathBuf {
         let p = Path::new(path);
         if p.is_absolute() {
             p.to_path_buf()
@@ -986,6 +996,7 @@ impl ToolRegistry {
                 Box::new(PlanTool),
                 Box::new(TaskTool),
                 Box::new(RememberTool),
+                Box::new(RecallTool),
                 Box::new(FetchTool),
                 Box::new(WebSearchTool),
                 Box::new(DecideTool),

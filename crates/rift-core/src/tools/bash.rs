@@ -11,6 +11,17 @@ const BASH_MAX_TIMEOUT_SECS: u64 = 300;
 /// Default cap for commands that look like dev servers/watchers — they never
 /// exit, so waiting the full default timeout just wastes the model's time.
 pub(super) const SERVER_PROBE_SECS: u64 = 15;
+/// After the shell exits, wait at most this long for its output pipes to
+/// reach EOF. EOF is NOT the completion signal — the shell's exit is. A
+/// command like `cd … && nohup app >log 2>&1 &` inside a `;` chain leaves a
+/// subshell holding the write ends while the real work runs (a GUI app, a
+/// server); waiting for their EOF would hang the tool, and the turn, until
+/// that process dies — forever for a daemon.
+const BASH_DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// Capture cap for a pipe reader that outlives its tool call. Past this the
+/// reader keeps draining and discarding instead of closing the pipe: closing
+/// it would SIGPIPE a legitimately detached background process.
+const BASH_PIPE_CAP: usize = 1 << 20;
 
 /// Shell patterns refused regardless of configuration.
 pub(super) const BASH_DENY_BUILTIN: &[&str] = &[
@@ -73,6 +84,31 @@ pub(super) fn shell_command(command: &str) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg(command);
         cmd
+    }
+}
+
+/// Drain one pipe into a shared, capped buffer until EOF. The buffer is
+/// shared rather than returned so the caller can report everything captured
+/// up to the moment the shell exited even when EOF never arrives (a detached
+/// descendant still holds the write end) — the reader task is then simply
+/// left to drain-and-discard on its own.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: Option<R>,
+    sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    let Some(pipe) = pipe.as_mut() else { return };
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut buf) = sink.lock() {
+                    let room = BASH_PIPE_CAP.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
     }
 }
 
@@ -142,25 +178,15 @@ impl Tool for BashTool {
         let mut child = cmd.spawn().context("spawning shell")?;
         let pid = child.id();
 
-        // Read pipes concurrently so output survives a timeout kill.
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        let out_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(p) = stdout_pipe.as_mut() {
-                use tokio::io::AsyncReadExt;
-                let _ = p.read_to_end(&mut buf).await;
-            }
-            buf
-        });
-        let err_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(p) = stderr_pipe.as_mut() {
-                use tokio::io::AsyncReadExt;
-                let _ = p.read_to_end(&mut buf).await;
-            }
-            buf
-        });
+        // Read pipes concurrently so output survives a timeout kill. The
+        // buffers are shared rather than task return values: when the shell
+        // exits but a detached descendant keeps the pipes open (see
+        // BASH_DRAIN_GRACE), the readers are abandoned while draining and
+        // whatever they captured must still reach the report.
+        let out_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let err_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut out_task = tokio::spawn(read_capped(child.stdout.take(), out_buf.clone()));
+        let mut err_task = tokio::spawn(read_capped(child.stderr.take(), err_buf.clone()));
 
         let status = match tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await {
             Ok(s) => Some(s?),
@@ -191,8 +217,17 @@ impl Tool for BashTool {
                 None
             }
         };
-        let stdout_bytes = out_task.await.unwrap_or_default();
-        let stderr_bytes = err_task.await.unwrap_or_default();
+        // The shell's exit is the completion signal, not pipe EOF: give the
+        // pipes a short grace to drain (normally instant), then report what
+        // arrived. A detached process still holding them keeps the readers
+        // draining in the background without blocking the tool.
+        let drained = tokio::time::timeout(BASH_DRAIN_GRACE, async {
+            let _ = tokio::join!(&mut out_task, &mut err_task);
+        })
+        .await
+        .is_ok();
+        let stdout_bytes = out_buf.lock().map(|b| b.clone()).unwrap_or_default();
+        let stderr_bytes = err_buf.lock().map(|b| b.clone()).unwrap_or_default();
 
         let mut text = String::new();
         // Strip ANSI color/control sequences (npm, cargo, git…): they corrupt
@@ -231,6 +266,13 @@ impl Tool for BashTool {
                 ));
             }
             Some(_) => {}
+        }
+        if !drained {
+            text.push_str(
+                "\n[the shell exited, but a background process still holds this command's output \
+                 open — the text above is all that was captured before it detached; that process \
+                 keeps running. Use run_in_background=true for commands meant to outlive the call.]",
+            );
         }
         Ok(text)
     }
@@ -287,8 +329,13 @@ fn bash_background(command: &str, ctx: &ToolCtx) -> Result<String> {
             _ = cancel.cancelled() => None,
             s = child.wait() => s.ok(),
         };
-        let _ = out_task.await;
-        let _ = err_task.await;
+        // Same rule as the foreground path: the shell's exit ends the task.
+        // A detached descendant holding the pipes must not postpone the
+        // finish notification forever.
+        let _ = tokio::time::timeout(BASH_DRAIN_GRACE, async {
+            let _ = tokio::join!(out_task, err_task);
+        })
+        .await;
         reg.finish(id, status.and_then(|s| s.code()).or(Some(-1)));
     });
 

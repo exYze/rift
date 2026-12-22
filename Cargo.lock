@@ -1334,6 +1334,7 @@ version = "2.9.3"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "futures-util",
  "globset",
  "ignore",
@@ -1416,6 +1417,7 @@ dependencies = [
  "textwrap",
  "tokio",
  "tokio-util",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

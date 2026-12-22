@@ -376,6 +376,17 @@ pub async fn send_with_retry(
     builder.send().await
 }
 
+/// True when the failure came out of the HTTP transport itself — connect,
+/// send, or a body that died mid-read (a NAT reaping the idle connection
+/// during prefill is the classic one) — rather than from the API. The
+/// providers build API rejections (status codes, mid-stream error events) as
+/// plain messages, so a `reqwest::Error` in the chain means nothing at the
+/// application layer went wrong; callers may replay the request. Checks the
+/// whole context chain: providers wrap stream reads with `.context(...)`.
+pub fn is_transport_error(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some()
+}
+
 /// Control flow for [`for_each_line`] callbacks.
 pub enum LineFlow {
     Continue,
@@ -591,9 +602,40 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::anyhow;
 
     fn known() -> Vec<String> {
         vec!["read".into(), "bash".into()]
+    }
+
+    #[tokio::test]
+    async fn transport_errors_are_told_apart_from_api_errors() {
+        // An invalid URL produces a `reqwest::Error` without any network IO.
+        let http = reqwest::Client::new()
+            .get("not-a-url")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(is_transport_error(&anyhow::Error::new(http)));
+        // Providers add context around stream reads; the chain must still
+        // yield the transport error.
+        let http = reqwest::Client::new()
+            .get("not-a-url")
+            .send()
+            .await
+            .unwrap_err();
+        let wrapped = anyhow::Error::new(http).context("reading the stream");
+        assert!(is_transport_error(&wrapped));
+        // API rejections are plain messages — never retried.
+        assert!(!is_transport_error(&anyhow!(
+            "openai api error (400 Bad Request): bad param"
+        )));
+        // Protocol-level surprises (a malformed stream event) are not
+        // transport failures either.
+        let parse: serde_json::Error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        assert!(!is_transport_error(
+            &anyhow::Error::new(parse).context("unexpected stream event shape")
+        ));
     }
 
     #[test]
