@@ -5,7 +5,9 @@
 
 use rift_openai::OpenAiClient;
 use rift_provider::test_support::{MockResponse, MockServer};
-use rift_provider::{ChatOptions, ChatRequest, ChatStats, Message, Provider, StreamDelta, ToolCall};
+use rift_provider::{
+    ChatOptions, ChatRequest, ChatStats, Message, Provider, StreamDelta, ToolCall,
+};
 
 fn chat_req() -> ChatRequest {
     ChatRequest {
@@ -16,7 +18,11 @@ fn chat_req() -> ChatRequest {
         think: None,
         effort: None,
         keep_alive: None,
-        options: Some(ChatOptions { num_ctx: None, temperature: Some(0.0), num_predict: None }),
+        options: Some(ChatOptions {
+            num_ctx: None,
+            temperature: Some(0.0),
+            num_predict: None,
+        }),
     }
 }
 
@@ -156,7 +162,10 @@ async fn mid_stream_error_event_fails_the_call() {
     .await;
     let r = run(&server, &chat_req()).await;
     let err = r.outcome.expect_err("error event must fail the stream");
-    assert!(format!("{err:#}").contains("rate limit exceeded"), "got: {err:#}");
+    assert!(
+        format!("{err:#}").contains("rate limit exceeded"),
+        "got: {err:#}"
+    );
 }
 
 // Streamed tool calls: id+name in the first fragment, arguments accumulated
@@ -200,17 +209,27 @@ async fn id_less_tool_call_surfaces_with_none_id() {
 #[tokio::test]
 async fn stream_options_rejection_retries_without_it() {
     let server = MockServer::start(vec![
-        MockResponse::json(400, "{\"error\":{\"message\":\"unrecognized parameter: stream_options\"}}"),
-        MockResponse::stream(&["data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"]),
+        MockResponse::json(
+            400,
+            "{\"error\":{\"message\":\"unrecognized parameter: stream_options\"}}",
+        ),
+        MockResponse::stream(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ]),
     ])
     .await;
     let r = run(&server, &chat_req()).await;
-    let (message, ..) = r.outcome.expect("retry without stream_options should succeed");
+    let (message, ..) = r
+        .outcome
+        .expect("retry without stream_options should succeed");
     assert_eq!(message.content, "ok");
     let requests = server.requests().await;
     assert_eq!(requests.len(), 2);
     assert!(requests[0].contains("stream_options"));
-    assert!(!requests[1].contains("stream_options"), "retry must drop stream_options");
+    assert!(
+        !requests[1].contains("stream_options"),
+        "retry must drop stream_options"
+    );
 }
 
 // Arguments cut off by the token limit must error with the tool named and a
@@ -226,7 +245,10 @@ async fn truncated_tool_arguments_error_with_context() {
     let err = r.outcome.expect_err("truncated arguments must fail");
     let msg = format!("{err:#}");
     assert!(msg.contains("write"), "must name the tool: {msg}");
-    assert!(msg.contains("truncated"), "must hint at the token limit: {msg}");
+    assert!(
+        msg.contains("truncated"),
+        "must hint at the token limit: {msg}"
+    );
 }
 
 // A wire-controlled tool_calls index must be rejected, not allocated.
@@ -282,7 +304,10 @@ async fn reasoning_streams_as_thinking() {
     let (message, ..) = r.outcome.expect("stream should succeed");
     assert_eq!(message.thinking.as_deref(), Some("pondering"));
     assert_eq!(message.content, "answer");
-    assert!(r.deltas.iter().any(|d| matches!(d, StreamDelta::Thinking(t) if t == "pondering")));
+    assert!(r
+        .deltas
+        .iter()
+        .any(|d| matches!(d, StreamDelta::Thinking(t) if t == "pondering")));
 }
 
 // Effort levels travel as `reasoning_effort` + an explicit thinking toggle,
@@ -312,14 +337,26 @@ async fn effort_and_reasoning_content_reach_the_wire() {
     let r = run(&server, &req).await;
     r.outcome.expect("stream should succeed");
     let raw = &server.requests().await[0];
-    assert!(raw.contains("\"reasoning_effort\":\"max\""), "missing reasoning_effort: {raw}");
-    assert!(raw.contains("\"thinking\":{\"type\":\"enabled\"}"), "missing thinking toggle: {raw}");
+    assert!(
+        raw.contains("\"reasoning_effort\":\"max\""),
+        "missing reasoning_effort: {raw}"
+    );
+    assert!(
+        raw.contains("\"thinking\":{\"type\":\"enabled\"}"),
+        "missing thinking toggle: {raw}"
+    );
     assert!(
         raw.contains("\"chat_template_kwargs\":{\"reasoning_effort\":\"max\",\"thinking\":true}"),
         "missing vLLM chat_template_kwargs form: {raw}"
     );
-    assert!(raw.contains("\"reasoning_content\":\"earlier reasoning\""), "reasoning not passed back: {raw}");
-    assert!(!raw.contains("\"temperature\""), "sampling params must drop in thinking mode: {raw}");
+    assert!(
+        raw.contains("\"reasoning_content\":\"earlier reasoning\""),
+        "reasoning not passed back: {raw}"
+    );
+    assert!(
+        !raw.contains("\"temperature\""),
+        "sampling params must drop in thinking mode: {raw}"
+    );
 }
 
 // Servers that reject reasoning params get one retry without them, so an
@@ -327,19 +364,30 @@ async fn effort_and_reasoning_content_reach_the_wire() {
 #[tokio::test]
 async fn reasoning_params_stripped_and_retried_on_400() {
     let server = MockServer::start(vec![
-        MockResponse::json(400, "{\"error\":{\"message\":\"Unrecognized request argument: reasoning_effort\"}}"),
-        MockResponse::stream(&["data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"]),
+        MockResponse::json(
+            400,
+            "{\"error\":{\"message\":\"Unrecognized request argument: reasoning_effort\"}}",
+        ),
+        MockResponse::stream(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ]),
     ])
     .await;
     let mut req = chat_req();
     req.effort = Some("high".into());
     let r = run(&server, &req).await;
-    let (message, ..) = r.outcome.expect("retry without reasoning params should succeed");
+    let (message, ..) = r
+        .outcome
+        .expect("retry without reasoning params should succeed");
     assert_eq!(message.content, "ok");
     let reqs = server.requests().await;
     assert_eq!(reqs.len(), 2);
     assert!(reqs[0].contains("reasoning_effort"));
-    assert!(!reqs[1].contains("reasoning_effort"), "retry must strip the rejected param: {}", reqs[1]);
+    assert!(
+        !reqs[1].contains("reasoning_effort"),
+        "retry must strip the rejected param: {}",
+        reqs[1]
+    );
 }
 
 // Vision attachments: user messages with images become content-part arrays
@@ -357,7 +405,10 @@ async fn image_attachments_become_content_parts() {
     let r = run(&server, &req).await;
     r.outcome.expect("stream should succeed");
     let raw = &server.requests().await[0];
-    assert!(raw.contains("\"type\":\"text\""), "text part missing: {raw}");
+    assert!(
+        raw.contains("\"type\":\"text\""),
+        "text part missing: {raw}"
+    );
     assert!(
         raw.contains("\"image_url\":{\"url\":\"data:image/png;base64,AAAABBBB\"}"),
         "image_url part missing: {raw}"
@@ -483,4 +534,32 @@ async fn reasoning_and_tool_history_round_trip_on_nested_api_root() {
     assert_eq!(replay["messages"][1]["tool_calls"][0]["id"], "call_1");
     assert_eq!(replay["messages"][2]["role"], "tool");
     assert_eq!(replay["messages"][2]["tool_call_id"], "call_1");
+}
+
+// llama.cpp's /models lists the launch window (`meta.n_ctx`) next to the
+// training window (`meta.n_ctx_train`). Only the first is what the server
+// accepts — a 32k server for a 256k model — so it must win.
+#[tokio::test]
+async fn llama_cpp_context_is_the_launch_window_not_training() {
+    let server = MockServer::start(vec![MockResponse::json(
+        200,
+        "{\"object\":\"list\",\"data\":[{\"id\":\"orcacyber-nano\",\"object\":\"model\",\"owned_by\":\"llamacpp\",\"meta\":{\"n_ctx\":32768,\"n_ctx_train\":262144}}]}",
+    )])
+    .await;
+    let client = OpenAiClient::new(&server.base_url, None);
+    let caps = client.show("orcacyber-nano").await.expect("show");
+    assert_eq!(caps.context_length, Some(32768));
+}
+
+// Builds that report only the training window still yield a value.
+#[tokio::test]
+async fn llama_cpp_context_falls_back_to_training_window() {
+    let server = MockServer::start(vec![MockResponse::json(
+        200,
+        "{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"meta\":{\"n_ctx_train\":131072}}]}",
+    )])
+    .await;
+    let client = OpenAiClient::new(&server.base_url, None);
+    let caps = client.show("m").await.expect("show");
+    assert_eq!(caps.context_length, Some(131072));
 }

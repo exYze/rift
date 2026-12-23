@@ -21,7 +21,11 @@ fn changed(dir: &std::path::Path, name: &str, patch: &str) -> CandidateOutcome {
     let path = dir.join(format!("{name}.patch"));
     std::fs::write(&path, patch).expect("write patch");
     CandidateOutcome {
-        candidate: Candidate { name: name.into(), model: "test-model".into(), temperature: None },
+        candidate: Candidate {
+            name: name.into(),
+            model: "test-model".into(),
+            temperature: None,
+        },
         worktree: PathBuf::new(),
         patch_path: Some(path),
         diff_stat: "1 file changed, 1 insertion(+)".into(),
@@ -33,7 +37,11 @@ fn changed(dir: &std::path::Path, name: &str, patch: &str) -> CandidateOutcome {
 
 fn unchanged(name: &str) -> CandidateOutcome {
     CandidateOutcome {
-        candidate: Candidate { name: name.into(), model: "test-model".into(), temperature: None },
+        candidate: Candidate {
+            name: name.into(),
+            model: "test-model".into(),
+            temperature: None,
+        },
         worktree: PathBuf::new(),
         patch_path: None,
         diff_stat: "no changes".into(),
@@ -45,7 +53,11 @@ fn unchanged(name: &str) -> CandidateOutcome {
 
 fn errored(name: &str) -> CandidateOutcome {
     CandidateOutcome {
-        candidate: Candidate { name: name.into(), model: "test-model".into(), temperature: None },
+        candidate: Candidate {
+            name: name.into(),
+            model: "test-model".into(),
+            temperature: None,
+        },
         worktree: PathBuf::new(),
         patch_path: None,
         diff_stat: String::new(),
@@ -100,8 +112,14 @@ async fn judge_asks_one_call_with_both_questions_and_only_eligible_options() {
 
     // Only the candidate that actually changed something is offered. This is
     // what makes an illegal pick unrepresentable instead of merely forbidden.
-    let opts = body["questions"]["winner"]["criteria"].as_object().expect("criteria map");
-    assert_eq!(opts.len(), 1, "only eligible candidates may be options: {opts:?}");
+    let opts = body["questions"]["winner"]["criteria"]
+        .as_object()
+        .expect("criteria map");
+    assert_eq!(
+        opts.len(),
+        1,
+        "only eligible candidates may be options: {opts:?}"
+    );
     assert!(opts.contains_key("0-alpha"));
     assert!(!opts.contains_key("1-beta"));
     assert!(!opts.contains_key("2-gamma"));
@@ -109,7 +127,11 @@ async fn judge_asks_one_call_with_both_questions_and_only_eligible_options() {
     // The state carries the task, every candidate's status, and the patch.
     assert_eq!(body["state"]["task"], "fix the parser");
     let cands = body["state"]["candidates"].as_array().unwrap();
-    assert_eq!(cands.len(), 3, "the judge still sees the failures as context");
+    assert_eq!(
+        cands.len(),
+        3,
+        "the judge still sees the failures as context"
+    );
     assert_eq!(cands[0]["status"], "changed");
     assert!(cands[0]["patch"].as_str().unwrap().contains("+good"));
     assert_eq!(cands[1]["status"], "no changes");
@@ -127,7 +149,10 @@ async fn judge_asks_one_call_with_both_questions_and_only_eligible_options() {
 async fn a_pick_is_discarded_when_no_candidate_is_likely_correct() {
     let dir = std::env::temp_dir().join("rift-so-judge-2");
     std::fs::create_dir_all(&dir).unwrap();
-    let outcomes = vec![changed(&dir, "0-alpha", "patch a"), changed(&dir, "1-beta", "patch b")];
+    let outcomes = vec![
+        changed(&dir, "0-alpha", "patch a"),
+        changed(&dir, "1-beta", "patch b"),
+    ];
     let server = MockServer::start(vec![MockResponse::json(
         200,
         // Confident about which is better; confident that neither works.
@@ -135,23 +160,35 @@ async fn a_pick_is_discarded_when_no_candidate_is_likely_correct() {
     )])
     .await;
 
-    let v = judge_swarm_system_one(&client(&server), "t", &outcomes).await.expect("judge");
-    assert_eq!(v.winner, None, "a high-confidence pick must still fail the correctness gate");
-    assert!(v.text.contains("no candidate is likely to have solved the task"));
+    let v = judge_swarm_system_one(&client(&server), "t", &outcomes)
+        .await
+        .expect("judge");
+    assert_eq!(
+        v.winner, None,
+        "a high-confidence pick must still fail the correctness gate"
+    );
+    assert!(v
+        .text
+        .contains("no candidate is likely to have solved the task"));
 }
 
 #[tokio::test]
 async fn a_pick_survives_when_something_is_probably_correct() {
     let dir = std::env::temp_dir().join("rift-so-judge-3");
     std::fs::create_dir_all(&dir).unwrap();
-    let outcomes = vec![changed(&dir, "0-alpha", "patch a"), changed(&dir, "1-beta", "patch b")];
+    let outcomes = vec![
+        changed(&dir, "0-alpha", "patch a"),
+        changed(&dir, "1-beta", "patch b"),
+    ];
     let server = MockServer::start(vec![MockResponse::json(
         200,
         &verdict("1-beta", 0.42, 0.77, r#"{"0-alpha":0.3,"1-beta":0.7}"#),
     )])
     .await;
 
-    let v = judge_swarm_system_one(&client(&server), "t", &outcomes).await.expect("judge");
+    let v = judge_swarm_system_one(&client(&server), "t", &outcomes)
+        .await
+        .expect("judge");
     assert_eq!(v.winner.as_deref(), Some("1-beta"));
     // Low confidence is reported, not silently swallowed.
     assert!(v.text.contains("low confidence"));
@@ -171,7 +208,9 @@ async fn an_ineligible_or_unknown_pick_is_rejected() {
     )])
     .await;
 
-    let v = judge_swarm_system_one(&client(&server), "t", &outcomes).await.expect("judge");
+    let v = judge_swarm_system_one(&client(&server), "t", &outcomes)
+        .await
+        .expect("judge");
     assert_eq!(v.winner, None, "a candidate with no changes must never win");
 }
 
@@ -189,8 +228,13 @@ async fn a_missing_correctness_answer_blocks_the_winner() {
     )])
     .await;
 
-    let v = judge_swarm_system_one(&client(&server), "t", &outcomes).await.expect("judge");
-    assert_eq!(v.winner, None, "an absent correctness gate must fail closed");
+    let v = judge_swarm_system_one(&client(&server), "t", &outcomes)
+        .await
+        .expect("judge");
+    assert_eq!(
+        v.winner, None,
+        "an absent correctness gate must fail closed"
+    );
 }
 
 // An API failure must surface as an error, not as a silent "no winner" that
@@ -217,8 +261,13 @@ async fn an_api_failure_is_an_error_not_an_empty_verdict() {
 async fn an_empty_race_costs_no_request() {
     let outcomes = vec![unchanged("0-alpha"), errored("1-beta")];
     let server = MockServer::start(vec![MockResponse::json(200, "{}")]).await;
-    let v = judge_swarm_system_one(&client(&server), "t", &outcomes).await.expect("judge");
+    let v = judge_swarm_system_one(&client(&server), "t", &outcomes)
+        .await
+        .expect("judge");
     assert_eq!(v.winner, None);
     assert!(v.text.contains("nothing to judge"));
-    assert!(server.requests().await.is_empty(), "no candidates should mean no request");
+    assert!(
+        server.requests().await.is_empty(),
+        "no candidates should mean no request"
+    );
 }

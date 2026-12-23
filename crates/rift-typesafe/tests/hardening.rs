@@ -29,16 +29,25 @@ const OK_NOUL: &str = r#"{"model":"jev-1.13.0","answers":{"q":{"type":"noul","no
 async fn request_matches_the_documented_shape() {
     let server = MockServer::start(vec![MockResponse::json(200, OK_NOUL)]).await;
     client(&server)
-        .ask(&json!("Help! My payouts have been failing."), "q", Question::noul("Urgent?"))
+        .ask(
+            &json!("Help! My payouts have been failing."),
+            "q",
+            Question::noul("Urgent?"),
+        )
         .await
         .expect("evaluate");
 
     let reqs = server.requests().await;
     assert_eq!(reqs.len(), 1);
     let raw = &reqs[0];
-    assert!(raw.starts_with("POST /v1/systemone "), "wrong method/path: {}", &raw[..40]);
     assert!(
-        raw.to_lowercase().contains("authorization: bearer test-key"),
+        raw.starts_with("POST /v1/systemone "),
+        "wrong method/path: {}",
+        &raw[..40]
+    );
+    assert!(
+        raw.to_lowercase()
+            .contains("authorization: bearer test-key"),
         "bearer token missing"
     );
     let body = body_of(raw);
@@ -54,7 +63,10 @@ async fn request_matches_the_documented_shape() {
 async fn structured_state_is_sent_as_json() {
     let server = MockServer::start(vec![MockResponse::json(200, OK_NOUL)]).await;
     let state = json!({"task": "fix the bug", "candidates": [{"name": "a", "status": "changed"}]});
-    client(&server).ask(&state, "q", Question::noul("Done?")).await.expect("evaluate");
+    client(&server)
+        .ask(&state, "q", Question::noul("Done?"))
+        .await
+        .expect("evaluate");
 
     let body = body_of(&server.requests().await[0]);
     assert!(body["state"].is_object(), "state must stay structured");
@@ -76,13 +88,29 @@ async fn all_questions_go_in_a_single_request() {
         ("a".to_string(), Question::noul("yes?")),
         (
             "b".to_string(),
-            Question::choice("pick", vec![("x".to_string(), None), ("y".to_string(), Some("why".into()))]),
+            Question::choice(
+                "pick",
+                vec![
+                    ("x".to_string(), None),
+                    ("y".to_string(), Some("why".into())),
+                ],
+            ),
         ),
-        ("c".to_string(), Question::score("rate", vec!["lo".into(), "hi".into()])),
+        (
+            "c".to_string(),
+            Question::score("rate", vec!["lo".into(), "hi".into()]),
+        ),
     ];
-    let ev = client(&server).evaluate(&json!("s"), &qs).await.expect("evaluate");
+    let ev = client(&server)
+        .evaluate(&json!("s"), &qs)
+        .await
+        .expect("evaluate");
 
-    assert_eq!(server.requests().await.len(), 1, "questions must not be split across calls");
+    assert_eq!(
+        server.requests().await.len(),
+        1,
+        "questions must not be split across calls"
+    );
     assert_eq!(ev.get("a").unwrap().as_noul(), Some(0.1));
     assert_eq!(ev.get("b").unwrap().as_choice(), Some("x"));
     assert_eq!(ev.get("c").unwrap().as_score(), Some(1.5));
@@ -100,7 +128,11 @@ async fn choice_answer_exposes_distribution_and_confidence() {
         "usage":{"input_tokens":312,"output_tokens":0}}"#;
     let server = MockServer::start(vec![MockResponse::json(200, body)]).await;
     let a = client(&server)
-        .ask(&json!("s"), "d", Question::choice("which?", vec![("technical".to_string(), None)]))
+        .ask(
+            &json!("s"),
+            "d",
+            Question::choice("which?", vec![("technical".to_string(), None)]),
+        )
         .await
         .expect("evaluate");
     assert_eq!(a.as_choice(), Some("technical"));
@@ -113,7 +145,10 @@ async fn choice_answer_exposes_distribution_and_confidence() {
 #[tokio::test]
 async fn noul_answer_has_no_confidence() {
     let server = MockServer::start(vec![MockResponse::json(200, OK_NOUL)]).await;
-    let a = client(&server).ask(&json!("s"), "q", Question::noul("Urgent?")).await.unwrap();
+    let a = client(&server)
+        .ask(&json!("s"), "q", Question::noul("Urgent?"))
+        .await
+        .unwrap();
     assert!(matches!(a, Answer::Noul { .. }));
     assert_eq!(a.confidence(), None);
     assert_eq!(a.as_noul(), Some(0.92));
@@ -140,11 +175,17 @@ async fn auth_failure_is_not_retried() {
 #[tokio::test]
 async fn validation_failure_surfaces_the_offending_field_and_is_not_retried() {
     let server = MockServer::start(vec![
-        MockResponse::json(422, r#"{"error":{"message":"questions.q.criteria: too few levels"}}"#),
+        MockResponse::json(
+            422,
+            r#"{"error":{"message":"questions.q.criteria: too few levels"}}"#,
+        ),
         MockResponse::json(200, OK_NOUL),
     ])
     .await;
-    let e = client(&server).ask(&json!("s"), "q", Question::noul("x")).await.unwrap_err();
+    let e = client(&server)
+        .ask(&json!("s"), "q", Question::noul("x"))
+        .await
+        .unwrap_err();
     assert!(matches!(e, Error::Invalid(_)), "got {e:?}");
     assert!(e.to_string().contains("too few levels"));
     assert_eq!(server.requests().await.len(), 1, "422 must not be retried");
@@ -158,7 +199,10 @@ async fn rate_limit_is_retried_then_succeeds() {
         MockResponse::json(200, OK_NOUL),
     ])
     .await;
-    let a = client(&server).ask(&json!("s"), "q", Question::noul("x")).await.expect("retry");
+    let a = client(&server)
+        .ask(&json!("s"), "q", Question::noul("x"))
+        .await
+        .expect("retry");
     assert_eq!(a.as_noul(), Some(0.92));
     assert_eq!(server.requests().await.len(), 2);
 }
@@ -170,7 +214,10 @@ async fn overloaded_is_retried_then_succeeds() {
         MockResponse::json(200, OK_NOUL),
     ])
     .await;
-    let a = client(&server).ask(&json!("s"), "q", Question::noul("x")).await.expect("retry");
+    let a = client(&server)
+        .ask(&json!("s"), "q", Question::noul("x"))
+        .await
+        .expect("retry");
     assert_eq!(a.as_noul(), Some(0.92));
     assert_eq!(server.requests().await.len(), 2);
 }
@@ -183,9 +230,16 @@ async fn exhausted_retries_report_the_last_status() {
         MockResponse::json(529, r#"{"error":"overloaded"}"#),
     ])
     .await;
-    let e = client(&server).ask(&json!("s"), "q", Question::noul("x")).await.unwrap_err();
+    let e = client(&server)
+        .ask(&json!("s"), "q", Question::noul("x"))
+        .await
+        .unwrap_err();
     assert!(matches!(e, Error::Overloaded(_)), "got {e:?}");
-    assert_eq!(server.requests().await.len(), 3, "should stop after the attempt budget");
+    assert_eq!(
+        server.requests().await.len(),
+        3,
+        "should stop after the attempt budget"
+    );
 }
 
 // A 200 that isn't the documented shape must be a clean typed error, not a
@@ -193,7 +247,10 @@ async fn exhausted_retries_report_the_last_status() {
 #[tokio::test]
 async fn malformed_success_body_is_a_decode_error() {
     let server = MockServer::start(vec![MockResponse::json(200, "not json at all")]).await;
-    let e = client(&server).ask(&json!("s"), "q", Question::noul("x")).await.unwrap_err();
+    let e = client(&server)
+        .ask(&json!("s"), "q", Question::noul("x"))
+        .await
+        .unwrap_err();
     assert!(matches!(e, Error::Decode(_)), "got {e:?}");
 }
 
@@ -205,7 +262,10 @@ async fn a_missing_answer_is_an_error_not_a_default() {
         r#"{"model":"jev-1.13.0","answers":{},"usage":{"input_tokens":1,"output_tokens":0}}"#,
     )])
     .await;
-    let e = client(&server).ask(&json!("s"), "q", Question::noul("x")).await.unwrap_err();
+    let e = client(&server)
+        .ask(&json!("s"), "q", Question::noul("x"))
+        .await
+        .unwrap_err();
     assert!(matches!(e, Error::Decode(_)), "got {e:?}");
     assert!(e.to_string().contains("\"q\""));
 }
@@ -218,13 +278,23 @@ async fn invalid_questions_never_reach_the_wire() {
     let c = client(&server);
 
     let e = c
-        .ask(&json!("s"), "q", Question::score("rate", vec!["only one".into()]))
+        .ask(
+            &json!("s"),
+            "q",
+            Question::score("rate", vec!["only one".into()]),
+        )
         .await
         .unwrap_err();
     assert!(matches!(e, Error::Invalid(_)), "got {e:?}");
 
     let e = c
-        .evaluate(&json!("s"), &[("q".into(), Question::choice("pick", Vec::<(String, Option<String>)>::new()))])
+        .evaluate(
+            &json!("s"),
+            &[(
+                "q".into(),
+                Question::choice("pick", Vec::<(String, Option<String>)>::new()),
+            )],
+        )
         .await
         .unwrap_err();
     assert!(matches!(e, Error::Invalid(_)), "got {e:?}");
@@ -232,7 +302,10 @@ async fn invalid_questions_never_reach_the_wire() {
     let e = c.evaluate(&json!("s"), &[]).await.unwrap_err();
     assert!(matches!(e, Error::Invalid(_)), "got {e:?}");
 
-    assert!(server.requests().await.is_empty(), "nothing should have been sent");
+    assert!(
+        server.requests().await.is_empty(),
+        "nothing should have been sent"
+    );
 }
 
 // Two questions sharing an id would have one silently overwrite the other.
@@ -242,7 +315,10 @@ async fn duplicate_question_ids_are_rejected() {
     let e = client(&server)
         .evaluate(
             &json!("s"),
-            &[("q".into(), Question::noul("a")), ("q".into(), Question::noul("b"))],
+            &[
+                ("q".into(), Question::noul("a")),
+                ("q".into(), Question::noul("b")),
+            ],
         )
         .await
         .unwrap_err();
@@ -270,8 +346,13 @@ async fn model_listing_accepts_a_bare_array_and_an_envelope() {
 async fn with_model_repoints_only_the_model() {
     let server = MockServer::start(vec![MockResponse::json(200, OK_NOUL)]).await;
     let pinned = client(&server).with_model("jev-1.13.0");
-    pinned.ask(&json!("s"), "q", Question::noul("x")).await.expect("evaluate");
+    pinned
+        .ask(&json!("s"), "q", Question::noul("x"))
+        .await
+        .expect("evaluate");
     let raw = &server.requests().await[0];
     assert_eq!(body_of(raw)["model"], "jev-1.13.0");
-    assert!(raw.to_lowercase().contains("authorization: bearer test-key"));
+    assert!(raw
+        .to_lowercase()
+        .contains("authorization: bearer test-key"));
 }

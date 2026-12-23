@@ -339,8 +339,13 @@ pub fn resolve(name: &str, cwd: &std::path::Path) -> Option<Theme> {
 }
 
 fn plugin_theme_paths(plugins_dir: &std::path::Path, file: &str) -> Vec<std::path::PathBuf> {
-    let Ok(entries) = std::fs::read_dir(plugins_dir) else { return vec![] };
-    let mut out: Vec<_> = entries.flatten().map(|e| e.path().join("themes").join(file)).collect();
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return vec![];
+    };
+    let mut out: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path().join("themes").join(file))
+        .collect();
     out.sort();
     out
 }
@@ -358,7 +363,10 @@ fn parse_custom(name: &str, path: &std::path::Path) -> Option<Theme> {
     theme.name = Box::leak(name.to_ascii_lowercase().into_boxed_str());
     let hex = |key: &str| -> Option<Color> {
         let s = obj.get(key)?.as_str()?.trim_start_matches('#');
-        u32::from_str_radix(s, 16).ok().filter(|_| s.len() == 6).map(rgb)
+        u32::from_str_radix(s, 16)
+            .ok()
+            .filter(|_| s.len() == 6)
+            .map(rgb)
     };
     let set = |key: &str, slot: &mut Color| {
         if let Some(c) = hex(key) {
@@ -416,7 +424,11 @@ mod tests {
             let ts = syntect::highlighting::ThemeSet::load_defaults();
             for t in THEMES {
                 if let Some(s) = t.syntax {
-                    assert!(ts.themes.contains_key(s), "theme {} references unknown syntect theme '{s}'", t.name);
+                    assert!(
+                        ts.themes.contains_key(s),
+                        "theme {} references unknown syntect theme '{s}'",
+                        t.name
+                    );
                 }
             }
         }

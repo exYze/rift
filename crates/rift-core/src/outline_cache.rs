@@ -80,7 +80,10 @@ impl OutlineCache {
     /// Load the cache for a repo root (empty cache on any failure or a
     /// version mismatch).
     pub fn load(root: &Path) -> Self {
-        let file = crate::paths::data_dir().map(|d| d.join("rift/outline-cache").join(format!("{}.json", root_key(root))));
+        let file = crate::paths::data_dir().map(|d| {
+            d.join("rift/outline-cache")
+                .join(format!("{}.json", root_key(root)))
+        });
         let mut cache: OutlineCache = file
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -94,7 +97,10 @@ impl OutlineCache {
 
     /// A cache that never touches disk (tests, headless one-offs).
     pub fn in_memory() -> Self {
-        Self { version: CACHE_VERSION, ..Self::default() }
+        Self {
+            version: CACHE_VERSION,
+            ..Self::default()
+        }
     }
 
     /// The cached (outline, imports) for `path` if its (mtime, size) still
@@ -109,10 +115,22 @@ impl OutlineCache {
         Some((entry.outline.clone(), entry.imports.clone()))
     }
 
-    pub fn insert(&mut self, path: &Path, meta: &std::fs::Metadata, outline: String, imports: Vec<String>) {
+    pub fn insert(
+        &mut self,
+        path: &Path,
+        meta: &std::fs::Metadata,
+        outline: String,
+        imports: Vec<String>,
+    ) {
         self.entries.insert(
             path.to_path_buf(),
-            Entry { mtime: mtime_nanos(meta), size: meta.len(), outline, imports, used: now_secs() },
+            Entry {
+                mtime: mtime_nanos(meta),
+                size: meta.len(),
+                outline,
+                imports,
+                used: now_secs(),
+            },
         );
         self.dirty = true;
     }
@@ -123,10 +141,15 @@ impl OutlineCache {
         if !self.dirty {
             return;
         }
-        let Some(file) = self.file.clone() else { return };
+        let Some(file) = self.file.clone() else {
+            return;
+        };
         if self.entries.len() > MAX_ENTRIES {
-            let mut by_age: Vec<(u64, PathBuf)> =
-                self.entries.iter().map(|(p, e)| (e.used, p.clone())).collect();
+            let mut by_age: Vec<(u64, PathBuf)> = self
+                .entries
+                .iter()
+                .map(|(p, e)| (e.used, p.clone()))
+                .collect();
             by_age.sort();
             for (_, path) in by_age.into_iter().take(self.entries.len() - MAX_ENTRIES) {
                 self.entries.remove(&path);
@@ -186,7 +209,8 @@ mod tests {
         cache.save();
 
         let mut reloaded: OutlineCache =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("cache.json")).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.join("cache.json")).unwrap())
+                .unwrap();
         assert_eq!(reloaded.get(&f, &meta).unwrap().0, "SAVED");
 
         let _ = std::fs::remove_dir_all(&dir);

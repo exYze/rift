@@ -22,7 +22,7 @@ jobs:
         include:
           - os: windows-2022
             bundles: nsis
-          - os: macos-14
+          - os: macos-latest
             bundles: dmg
           - os: ubuntu-22.04
             bundles: appimage,deb

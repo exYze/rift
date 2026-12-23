@@ -3,6 +3,74 @@
 All notable changes to rift. Versions follow the roadmap phases in
 [docs/ROADMAP.md](docs/ROADMAP.md); dates are release dates.
 
+## v2.9.3 — 2026-12-09
+
+- Maintenance release — no behavior changes. The two largest source files
+  were split into focused modules (`app.rs` into `app/`, `tools.rs` into
+  `tools/`), making the TUI and tool implementations easier to navigate.
+- Declared MSRV (`rust-version = "1.88"`) and a version-lockstep test so
+  `cargo publish` can't drift on release day.
+- CI now enforces `cargo fmt` (previously advisory) and runs `cargo audit`
+  for dependency vulnerabilities; `clippy::unwrap_used` warns on new
+  panic paths outside tests.
+- `.rift.json.example` now shows the current v2 permissions schema;
+  `tokio` no longer enables every feature.
+
+## v2.9.2 — 2026-10-19
+
+- **Type while the agent works.** Enter during a turn used to answer
+  "agent is running — Esc to cancel first", so the only way to add a detail
+  or change course was to throw the turn away. Messages typed mid-turn are
+  now queued (the status bar shows `N queued`). The agent picks the queue
+  up at the next tool-call boundary — once every call of the current round
+  has its result, so the call/result sequence strict servers check stays
+  intact — and hands it to the model as a user message flagged as sent
+  mid-task. If the model finishes before another tool call, the queue goes
+  out as the next turn instead, ahead of task notifications and `/loop`
+  rounds. Queued text echoes into the transcript where the model actually
+  receives it, not while a reply is still streaming, and Esc cancels the
+  turn and returns undelivered messages to the input box rather than
+  sending them. @-mentions in queued messages expand as usual; images wait
+  for the next message sent.
+- **`/bg <task>` launches a background sub-agent from the chat input.**
+  It is the same detached child the `agent` tool's `background=true` mode
+  starts (full tool set, own context, listed in `/tasks`), and like `/btw`
+  it works while a turn is running. When it finishes, its report is shown
+  in the transcript as-is, and the model gets a `[task notification]` that
+  names the task and says the user started it. That wording matters: in
+  live testing with a 9B model, the generic "act on it if it affects the
+  ongoing work" notification, with no such work in the history, led the
+  model to invent a project and start building it.
+- The sub-agent handle now refreshes after every command, not only at the
+  start of a turn, so a `/bg` launched right after `/model` or `/host`
+  runs on the new model.
+
+## v2.9.1 — 2026-10-19
+
+- **llama.cpp: the context budget is the server's window, not the model's.**
+  llama.cpp's `/v1/models` reports both `meta.n_ctx` (the window the server
+  was launched with, `-c`) and `meta.n_ctx_train` (what the weights were
+  trained on), and rift read the second. Against a 32k server for a 256k
+  model it budgeted 262k: history grew straight past what the server
+  accepts, every request came back `exceed_context_size_error`, and
+  compaction never fired because rift thought it had room. `n_ctx` now wins;
+  `n_ctx_train` is only a fallback for builds that don't report it.
+- **`web_search` says when search is broken rather than empty.** SearXNG
+  answers a blocked upstream (CAPTCHA, rate-limit suspension) the same way it
+  answers a query with no hits — zero results — so the model was told "no
+  results" and could conclude the thing it searched for doesn't exist. When
+  every engine failed, the tool now errors with each engine and its reason
+  (`duckduckgo (CAPTCHA)`, `brave (Suspended: too many requests)`) and says
+  the backend is degraded; when only some failed, results come back flagged
+  as possibly incomplete.
+- **Tool descriptions lost their line-wrap gaps.** Eight wrapped string
+  literals had dropped their `\` continuations, leaving the next line's
+  indent as a run of 9–51 spaces mid-sentence — in the `fetch`, `web_search`
+  and `remember` descriptions the model reads on every request, the swarm
+  judge prompt, and four error messages (the "web search is not configured"
+  one among them). A test now fails if any built-in tool description carries
+  a space run.
+
 ## v2.9.0 — 2026-09-17
 
 - **Typed decisions: TypeSafe System One (Jev) support.** A System One model

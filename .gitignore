@@ -14,3 +14,7 @@ logs/
 *.vsix
 # macOS Finder metadata.
 .DS_Store
+# Local release-watch log.
+release_watch.log
+# Local scratch workbench.
+workbench/

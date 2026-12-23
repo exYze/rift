@@ -78,12 +78,22 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone)]
 pub enum Question {
     /// Yes/no. `criteria` optionally describes what yes and no mean.
-    Noul { instructions: Value, yes: Option<String>, no: Option<String> },
+    Noul {
+        instructions: Value,
+        yes: Option<String>,
+        no: Option<String>,
+    },
     /// One of N. `options` is (name, optional rubric); the API caps a choice
     /// at 255 options.
-    Choice { instructions: Value, options: Vec<(String, Option<String>)> },
+    Choice {
+        instructions: Value,
+        options: Vec<(String, Option<String>)>,
+    },
     /// Ordered rubric; at least two levels, low to high.
-    Score { instructions: Value, levels: Vec<String> },
+    Score {
+        instructions: Value,
+        levels: Vec<String>,
+    },
 }
 
 /// The API's documented ceiling on choice options.
@@ -91,7 +101,11 @@ pub const MAX_CHOICE_OPTIONS: usize = 255;
 
 impl Question {
     pub fn noul(instructions: impl Into<String>) -> Self {
-        Self::Noul { instructions: Value::String(instructions.into()), yes: None, no: None }
+        Self::Noul {
+            instructions: Value::String(instructions.into()),
+            yes: None,
+            no: None,
+        }
     }
 
     /// Noul with explicit rubrics for each pole — worth setting whenever
@@ -120,7 +134,10 @@ impl Question {
     }
 
     pub fn score(instructions: impl Into<String>, levels: Vec<String>) -> Self {
-        Self::Score { instructions: Value::String(instructions.into()), levels }
+        Self::Score {
+            instructions: Value::String(instructions.into()),
+            levels,
+        }
     }
 
     /// Catch malformed questions before they cost a round trip and come back
@@ -130,7 +147,9 @@ impl Question {
         match self {
             Self::Choice { options, .. } => {
                 if options.is_empty() {
-                    return Err(Error::Invalid(format!("question {id:?}: choice needs at least one option")));
+                    return Err(Error::Invalid(format!(
+                        "question {id:?}: choice needs at least one option"
+                    )));
                 }
                 if options.len() > MAX_CHOICE_OPTIONS {
                     return Err(Error::Invalid(format!(
@@ -157,7 +176,11 @@ impl Question {
 impl Serialize for Question {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         match self {
-            Self::Noul { instructions, yes, no } => {
+            Self::Noul {
+                instructions,
+                yes,
+                no,
+            } => {
                 let extra = yes.is_some() || no.is_some();
                 let mut m = s.serialize_map(Some(if extra { 3 } else { 2 }))?;
                 m.serialize_entry("type", "noul")?;
@@ -176,20 +199,29 @@ impl Serialize for Question {
                 }
                 m.end()
             }
-            Self::Choice { instructions, options } => {
+            Self::Choice {
+                instructions,
+                options,
+            } => {
                 let mut m = s.serialize_map(Some(3))?;
                 m.serialize_entry("type", "choice")?;
                 m.serialize_entry("instructions", instructions)?;
                 let c: serde_json::Map<String, Value> = options
                     .iter()
                     .map(|(k, v)| {
-                        (k.clone(), v.clone().map(Value::String).unwrap_or(Value::Null))
+                        (
+                            k.clone(),
+                            v.clone().map(Value::String).unwrap_or(Value::Null),
+                        )
                     })
                     .collect();
                 m.serialize_entry("criteria", &Value::Object(c))?;
                 m.end()
             }
-            Self::Score { instructions, levels } => {
+            Self::Score {
+                instructions,
+                levels,
+            } => {
                 let mut m = s.serialize_map(Some(3))?;
                 m.serialize_entry("type", "score")?;
                 m.serialize_entry("instructions", instructions)?;
@@ -273,7 +305,11 @@ impl Answer {
         };
         let mut v: Vec<(String, f64)> = probs.iter().map(|(k, p)| (k.clone(), *p)).collect();
         // Ties broken by name so the rendering is stable run to run.
-        v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        v.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
         v
     }
 }
@@ -346,7 +382,11 @@ pub struct TypeSafeClient {
 impl TypeSafeClient {
     /// `base_url` is the API root (`https://api.typesafe.ai`); the versioned
     /// path is appended per call.
-    pub fn new(base_url: impl AsRef<str>, api_key: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn new(
+        base_url: impl AsRef<str>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
         Self {
             base_url: normalize_api_base(base_url.as_ref()),
             api_key: api_key.into(),
@@ -362,7 +402,9 @@ impl TypeSafeClient {
     /// key is set — the signal every call site uses to stay on its existing
     /// non-Jev path rather than erroring.
     pub fn from_env() -> Option<Self> {
-        let key = std::env::var(API_KEY_ENV).ok().filter(|k| !k.trim().is_empty())?;
+        let key = std::env::var(API_KEY_ENV)
+            .ok()
+            .filter(|k| !k.trim().is_empty())?;
         Some(Self::new(DEFAULT_BASE_URL, key, DEFAULT_MODEL))
     }
 
@@ -377,7 +419,10 @@ impl TypeSafeClient {
     /// Same endpoint and key, a different model — for a call site that pins
     /// a version (`jev-1.13.0`) while the session default stays on an alias.
     pub fn with_model(&self, model: impl Into<String>) -> Self {
-        Self { model: model.into(), ..self.clone() }
+        Self {
+            model: model.into(),
+            ..self.clone()
+        }
     }
 
     /// Evaluate `state` against `questions`, all in one round trip.
@@ -408,9 +453,8 @@ impl TypeSafeClient {
         });
         let url = format!("{}/v1/systemone", self.base_url);
         let text = self.send(self.http.post(&url).json(&body)).await?;
-        serde_json::from_str::<Evaluation>(&text).map_err(|e| {
-            Error::Decode(format!("{e} (body: {})", truncate(&text, 400)))
-        })
+        serde_json::from_str::<Evaluation>(&text)
+            .map_err(|e| Error::Decode(format!("{e} (body: {})", truncate(&text, 400))))
     }
 
     /// Convenience for the common single-question case.
@@ -432,7 +476,12 @@ impl TypeSafeClient {
             .cloned()
             .or_else(|| v.get("models").and_then(|m| m.as_array()).cloned())
             .or_else(|| v.get("data").and_then(|m| m.as_array()).cloned())
-            .ok_or_else(|| Error::Decode(format!("expected a model array, got {}", truncate(&text, 200))))?;
+            .ok_or_else(|| {
+                Error::Decode(format!(
+                    "expected a model array, got {}",
+                    truncate(&text, 200)
+                ))
+            })?;
         Ok(arr
             .into_iter()
             .filter_map(|m| serde_json::from_value::<ModelCard>(m).ok())
@@ -497,7 +546,10 @@ impl TypeSafeClient {
             422 | 400 => Error::Invalid(msg),
             429 => Error::RateLimited(msg),
             529 | 503 => Error::Overloaded(msg),
-            s => Error::Status { status: s, message: msg },
+            s => Error::Status {
+                status: s,
+                message: msg,
+            },
         })
     }
 }
@@ -517,7 +569,11 @@ fn parse_retry_after(msg: &str) -> Option<Duration> {
     let i = msg.find("[retry-after: ")? + "[retry-after: ".len();
     let rest = &msg[i..];
     let end = rest.find(']')?;
-    rest[..end].trim().parse::<u64>().ok().map(Duration::from_secs)
+    rest[..end]
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
 }
 
 /// Trim a trailing slash and default the scheme to **https**.
@@ -550,7 +606,10 @@ mod tests {
     fn choice_serializes_with_null_rubrics() {
         let q = Question::choice(
             "Which candidate wins?",
-            vec![("a".to_string(), Some("first".to_string())), ("b".to_string(), None)],
+            vec![
+                ("a".to_string(), Some("first".to_string())),
+                ("b".to_string(), None),
+            ],
         );
         let v = serde_json::to_value(&q).unwrap();
         assert_eq!(v["type"], "choice");
@@ -563,7 +622,10 @@ mod tests {
     fn noul_omits_criteria_when_undescribed() {
         let v = serde_json::to_value(Question::noul("Urgent?")).unwrap();
         assert_eq!(v["type"], "noul");
-        assert!(v.get("criteria").is_none(), "empty criteria must not be sent");
+        assert!(
+            v.get("criteria").is_none(),
+            "empty criteria must not be sent"
+        );
 
         let v = serde_json::to_value(Question::noul_with("Urgent?", "yes it is", "no")).unwrap();
         assert_eq!(v["criteria"]["true"], "yes it is");
@@ -572,7 +634,10 @@ mod tests {
 
     #[test]
     fn score_criteria_is_an_ordered_array() {
-        let q = Question::score("How bad?", vec!["calm".into(), "cross".into(), "furious".into()]);
+        let q = Question::score(
+            "How bad?",
+            vec!["calm".into(), "cross".into(), "furious".into()],
+        );
         let v = serde_json::to_value(&q).unwrap();
         assert_eq!(v["criteria"], json!(["calm", "cross", "furious"]));
     }
@@ -580,10 +645,17 @@ mod tests {
     #[test]
     fn malformed_questions_are_caught_before_the_wire() {
         // Score with one level, choice with none: both are 422s if sent.
-        assert!(Question::score("x", vec!["only".into()]).validate("q").is_err());
-        assert!(Question::choice("x", Vec::<(String, Option<String>)>::new()).validate("q").is_err());
-        let many: Vec<(String, Option<String>)> =
-            (0..=MAX_CHOICE_OPTIONS).map(|i| (i.to_string(), None)).collect();
+        assert!(Question::score("x", vec!["only".into()])
+            .validate("q")
+            .is_err());
+        assert!(
+            Question::choice("x", Vec::<(String, Option<String>)>::new())
+                .validate("q")
+                .is_err()
+        );
+        let many: Vec<(String, Option<String>)> = (0..=MAX_CHOICE_OPTIONS)
+            .map(|i| (i.to_string(), None))
+            .collect();
         assert!(Question::choice("x", many).validate("q").is_err());
     }
 
@@ -634,10 +706,19 @@ mod tests {
     #[test]
     fn https_is_the_default_scheme() {
         // A bearer token must never be defaulted onto cleartext.
-        assert_eq!(normalize_api_base("api.typesafe.ai"), "https://api.typesafe.ai");
-        assert_eq!(normalize_api_base("https://api.typesafe.ai/"), "https://api.typesafe.ai");
+        assert_eq!(
+            normalize_api_base("api.typesafe.ai"),
+            "https://api.typesafe.ai"
+        );
+        assert_eq!(
+            normalize_api_base("https://api.typesafe.ai/"),
+            "https://api.typesafe.ai"
+        );
         // An explicit http:// stays — a user proxying locally meant it.
-        assert_eq!(normalize_api_base("http://localhost:8080"), "http://localhost:8080");
+        assert_eq!(
+            normalize_api_base("http://localhost:8080"),
+            "http://localhost:8080"
+        );
     }
 
     #[test]
@@ -645,15 +726,24 @@ mod tests {
         assert!(retryable(&Error::RateLimited("x".into())));
         assert!(retryable(&Error::Overloaded("x".into())));
         assert!(retryable(&Error::Transport("x".into())));
-        assert!(retryable(&Error::Status { status: 500, message: "x".into() }));
+        assert!(retryable(&Error::Status {
+            status: 500,
+            message: "x".into()
+        }));
         assert!(!retryable(&Error::Auth("x".into())));
         assert!(!retryable(&Error::Invalid("x".into())));
-        assert!(!retryable(&Error::Status { status: 404, message: "x".into() }));
+        assert!(!retryable(&Error::Status {
+            status: 404,
+            message: "x".into()
+        }));
     }
 
     #[test]
     fn retry_after_is_parsed_from_the_carried_marker() {
-        assert_eq!(parse_retry_after("rate limited [retry-after: 3]"), Some(Duration::from_secs(3)));
+        assert_eq!(
+            parse_retry_after("rate limited [retry-after: 3]"),
+            Some(Duration::from_secs(3))
+        );
         assert_eq!(parse_retry_after("rate limited"), None);
     }
 

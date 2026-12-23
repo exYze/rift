@@ -21,7 +21,7 @@ class Rift < Formula
   desc "Fast terminal coding agent for local models — one binary, no runtimes"
   homepage "https://github.com/exYze/rift"
   version "${VERSION}"
-  license "MIT"
+  license "LicenseRef-MITNC-1.0"
 
   on_macos do
     if Hardware::CPU.arm?

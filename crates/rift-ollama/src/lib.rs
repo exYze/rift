@@ -6,6 +6,7 @@
 //! front-truncates prompts over num_ctx; see `ChatOutcome::truncation_suspected`).
 
 use anyhow::Result;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
@@ -77,7 +78,10 @@ pub struct OllamaClient {
 
 impl OllamaClient {
     pub fn new(base_url: impl AsRef<str>) -> Self {
-        Self { base_url: normalize_base_url(base_url.as_ref()), http: http_client() }
+        Self {
+            base_url: normalize_base_url(base_url.as_ref()),
+            http: http_client(),
+        }
     }
 
     async fn check(resp: reqwest::Response) -> Result<reqwest::Response, OllamaError> {
@@ -88,7 +92,10 @@ impl OllamaClient {
         let body = resp.text().await.unwrap_or_default();
         // Keep the HTTP status: an HTML 502 from a reverse proxy carries no
         // JSON error, so the status is the only useful signal.
-        Err(OllamaError::Api(format!("{status}: {}", api_error_message(&body))))
+        Err(OllamaError::Api(format!(
+            "{status}: {}",
+            api_error_message(&body)
+        )))
     }
 }
 
@@ -114,7 +121,10 @@ impl Provider for OllamaClient {
         .await?;
         let resp = Self::check(resp).await?;
         let show: ShowResponse = resp.json().await?;
-        Ok(ModelCapabilities { context_length: show.context_length(), capabilities: show.capabilities })
+        Ok(ModelCapabilities {
+            context_length: show.context_length(),
+            capabilities: show.capabilities,
+        })
     }
 
     /// Streaming chat. `on_delta` fires for every thinking/content fragment and
@@ -146,7 +156,12 @@ impl Provider for OllamaClient {
                 }
             }
         }
-        let resp = send_with_retry(self.http.post(format!("{}/api/chat", self.base_url)).json(&body)).await?;
+        let resp = send_with_retry(
+            self.http
+                .post(format!("{}/api/chat", self.base_url))
+                .json(&body),
+        )
+        .await?;
         let resp = Self::check(resp).await?;
 
         let mut acc = Message {
@@ -206,9 +221,14 @@ impl Provider for OllamaClient {
         let num_ctx = req.options.as_ref().and_then(|o| o.num_ctx).unwrap_or(4096);
         // prompt_eval_count within ~2% of num_ctx ⇒ the prompt almost certainly
         // overflowed and was front-truncated by the server.
-        let truncation_suspected =
-            stats.prompt_eval_count > 0 && stats.prompt_eval_count >= num_ctx.saturating_sub(num_ctx / 50);
+        let truncation_suspected = stats.prompt_eval_count > 0
+            && stats.prompt_eval_count >= num_ctx.saturating_sub(num_ctx / 50);
 
-        Ok(ChatOutcome { message: acc, done_reason, stats, truncation_suspected })
+        Ok(ChatOutcome {
+            message: acc,
+            done_reason,
+            stats,
+            truncation_suspected,
+        })
     }
 }

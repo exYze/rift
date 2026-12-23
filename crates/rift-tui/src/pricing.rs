@@ -72,7 +72,10 @@ mod tests {
     #[test]
     fn builtin_rates_resolve_by_substring() {
         let none = HashMap::new();
-        assert_eq!(lookup("anthropic/claude-opus-4-8", &none), Some((5.0, 25.0)));
+        assert_eq!(
+            lookup("anthropic/claude-opus-4-8", &none),
+            Some((5.0, 25.0))
+        );
         assert_eq!(lookup("claude-sonnet-4-6", &none), Some((3.0, 15.0)));
         assert_eq!(lookup("gemma4:26b", &none), None);
         assert_eq!(lookup("gpt-5", &none), None);
@@ -81,9 +84,27 @@ mod tests {
     #[test]
     fn config_pricing_beats_builtin_and_longest_match_wins() {
         let mut user = HashMap::new();
-        user.insert("claude-opus-4-8".into(), Pricing { input: 4.0, output: 20.0 });
-        user.insert("qwen".into(), Pricing { input: 0.2, output: 0.6 });
-        user.insert("qwen3.6:35b".into(), Pricing { input: 0.5, output: 1.5 });
+        user.insert(
+            "claude-opus-4-8".into(),
+            Pricing {
+                input: 4.0,
+                output: 20.0,
+            },
+        );
+        user.insert(
+            "qwen".into(),
+            Pricing {
+                input: 0.2,
+                output: 0.6,
+            },
+        );
+        user.insert(
+            "qwen3.6:35b".into(),
+            Pricing {
+                input: 0.5,
+                output: 1.5,
+            },
+        );
         assert_eq!(lookup("claude-opus-4-8", &user), Some((4.0, 20.0)));
         assert_eq!(lookup("openrouter/qwen3.6:35b", &user), Some((0.5, 1.5)));
         assert_eq!(lookup("qwen3.6:27b", &user), Some((0.2, 0.6)));

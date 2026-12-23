@@ -35,7 +35,10 @@ pub fn normalize_tool_call_ids(messages: &mut [Message]) {
         // (name, id) of this message's calls, in order, unanswered so far.
         let mut pending: Vec<(String, String)> = Vec::new();
         for (i, call) in messages[idx].tool_calls.iter_mut().enumerate() {
-            let id = call.id.get_or_insert_with(|| format!("call_{idx}_{i}")).clone();
+            let id = call
+                .id
+                .get_or_insert_with(|| format!("call_{idx}_{i}"))
+                .clone();
             pending.push((call.function.name.clone(), id));
         }
         // The results for these calls are the role=tool messages directly
@@ -125,10 +128,16 @@ pub fn resume_brief(messages: &[Message]) -> Option<String> {
          re-explore the project (no fresh ls/glob/grep/repo_map sweeps) to reorient yourself."
     );
     if !read.is_empty() {
-        brief.push_str(&format!("\nFiles you already read or outlined: {}", file_list(&read)));
+        brief.push_str(&format!(
+            "\nFiles you already read or outlined: {}",
+            file_list(&read)
+        ));
     }
     if !changed.is_empty() {
-        brief.push_str(&format!("\nFiles you created or edited: {}", file_list(&changed)));
+        brief.push_str(&format!(
+            "\nFiles you created or edited: {}",
+            file_list(&changed)
+        ));
     }
     if searches + commands > 0 {
         brief.push_str(&format!(
@@ -166,13 +175,18 @@ const MAX_SESSION_BYTES: usize = 10 * 1024 * 1024;
 /// tool call is never separated from its role=tool results) until the
 /// serialized size fits. The final turn is always kept whatever its size.
 fn cap_history(messages: &[Message]) -> Vec<Message> {
-    let sizes: Vec<usize> =
-        messages.iter().map(|m| serde_json::to_vec(m).map_or(0, |v| v.len())).collect();
+    let sizes: Vec<usize> = messages
+        .iter()
+        .map(|m| serde_json::to_vec(m).map_or(0, |v| v.len()))
+        .collect();
     let mut total: usize = sizes.iter().sum();
     if total <= MAX_SESSION_BYTES {
         return messages.to_vec();
     }
-    let sys_end = messages.iter().position(|m| m.role != Role::System).unwrap_or(messages.len());
+    let sys_end = messages
+        .iter()
+        .position(|m| m.role != Role::System)
+        .unwrap_or(messages.len());
     let mut start = sys_end;
     while total > MAX_SESSION_BYTES {
         let Some(next) = (start + 1..messages.len()).find(|&i| messages[i].role == Role::User)
@@ -185,7 +199,11 @@ fn cap_history(messages: &[Message]) -> Vec<Message> {
     if start == sys_end {
         return messages.to_vec();
     }
-    messages[..sys_end].iter().chain(&messages[start..]).cloned().collect()
+    messages[..sys_end]
+        .iter()
+        .chain(&messages[start..])
+        .cloned()
+        .collect()
 }
 
 fn sessions_dir() -> Result<PathBuf> {
@@ -210,11 +228,16 @@ impl SessionStore {
             } else {
                 dir.join(format!("{stamp}-{n}.json"))
             };
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
                 Ok(_) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
                 Err(e) => {
-                    return Err(e).with_context(|| format!("cannot create session file {}", path.display()))
+                    return Err(e)
+                        .with_context(|| format!("cannot create session file {}", path.display()))
                 }
             }
         }
@@ -278,7 +301,8 @@ impl SessionStore {
     }
 
     pub fn load(path: &std::path::Path) -> Result<SavedSession> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read session {}", path.display()))?;
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read session {}", path.display()))?;
         let mut saved: SavedSession = serde_json::from_str(&text)?;
         normalize_tool_call_ids(&mut saved.messages);
         strip_stale_briefs(&mut saved.messages);
@@ -333,10 +357,22 @@ impl SessionStore {
 
     /// Give this session a friendly name: future autosaves go to `<name>.json`
     /// and the old (usually timestamped) file is removed. Returns the new path.
-    pub fn save_as(&mut self, name: &str, model: &str, cwd: &str, messages: &[Message]) -> Result<PathBuf> {
+    pub fn save_as(
+        &mut self,
+        name: &str,
+        model: &str,
+        cwd: &str,
+        messages: &[Message],
+    ) -> Result<PathBuf> {
         let safe: String = name
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect();
         let safe = safe.trim_matches('-').to_string();
         if safe.is_empty() {
@@ -377,7 +413,11 @@ mod tests {
     fn call(name: &str, id: Option<&str>) -> ToolCall {
         ToolCall {
             id: id.map(str::to_string),
-            function: ToolCallFunction { index: None, name: name.into(), arguments: Default::default() },
+            function: ToolCallFunction {
+                index: None,
+                name: name.into(),
+                arguments: Default::default(),
+            },
         }
     }
 
@@ -432,8 +472,11 @@ mod tests {
         ];
         normalize_tool_call_ids(&mut messages);
 
-        let ids: Vec<String> =
-            messages[2].tool_calls.iter().map(|c| c.id.clone().unwrap()).collect();
+        let ids: Vec<String> = messages[2]
+            .tool_calls
+            .iter()
+            .map(|c| c.id.clone().unwrap())
+            .collect();
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
         // Each result answers the call with the matching name.
@@ -446,7 +489,11 @@ mod tests {
         args.insert("path".into(), serde_json::Value::String(path.into()));
         ToolCall {
             id: None,
-            function: ToolCallFunction { index: None, name: name.into(), arguments: args },
+            function: ToolCallFunction {
+                index: None,
+                name: name.into(),
+                arguments: args,
+            },
         }
     }
 
@@ -490,7 +537,10 @@ mod tests {
         let paths: Vec<String> = (0..25).map(|i| format!("src/file{i}.rs")).collect();
         let mut pruned = Message::tool_result(
             "read",
-            format!("head\n{}5000 bytes to save context; re-run the tool if you need this again]", crate::compact::ELIDE_NOTE),
+            format!(
+                "head\n{}5000 bytes to save context; re-run the tool if you need this again]",
+                crate::compact::ELIDE_NOTE
+            ),
         );
         pruned.tool_call_id = Some("c0".into());
         let messages = vec![
@@ -500,7 +550,10 @@ mod tests {
         ];
         let brief = resume_brief(&messages).unwrap();
         assert!(brief.contains("file19.rs"));
-        assert!(!brief.contains("file20.rs"), "list must cap at {BRIEF_MAX_LISTED}");
+        assert!(
+            !brief.contains("file20.rs"),
+            "list must cap at {BRIEF_MAX_LISTED}"
+        );
         assert!(brief.contains("(+5 more)"));
         assert!(brief.contains("Some older tool outputs"));
     }
@@ -513,7 +566,9 @@ mod tests {
         let store = SessionStore::at(path.clone());
         let messages = vec![
             Message::user("hi"),
-            Message::user(format!("{RESUME_BRIEF_PREFIX} note from an earlier restart")),
+            Message::user(format!(
+                "{RESUME_BRIEF_PREFIX} note from an earlier restart"
+            )),
         ];
         store.save("m", "/tmp", &messages).unwrap();
 
@@ -556,7 +611,10 @@ mod tests {
         assert!(notice.unwrap().contains("unreadable"));
         assert_eq!(store.path(), corrupt.as_path());
         let backup = corrupt.with_extension("json.corrupt");
-        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{definitely not json");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "{definitely not json"
+        );
         assert!(!corrupt.exists(), "corrupt original moved aside");
 
         // A valid file round-trips with no notice.
@@ -586,6 +644,9 @@ mod tests {
         let synthesized = messages[0].tool_calls[1].id.clone().unwrap();
         assert_eq!(messages[1].tool_call_id.as_deref(), Some("srv_1"));
         // The id-less result pairs with the remaining (synthesized) call.
-        assert_eq!(messages[2].tool_call_id.as_deref(), Some(synthesized.as_str()));
+        assert_eq!(
+            messages[2].tool_call_id.as_deref(),
+            Some(synthesized.as_str())
+        );
     }
 }

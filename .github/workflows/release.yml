@@ -51,10 +51,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
           # Intel runners are deprecated/scarce — cross-compile from arm64.
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
@@ -140,14 +140,14 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           cd target/${{ matrix.target }}/release
-          tar czf "$GITHUB_WORKSPACE/rift-${{ matrix.target }}.tar.gz" rift
+          tar czf "$GITHUB_WORKSPACE/rift-${{ matrix.target }}.tar.gz" rift -C "$GITHUB_WORKSPACE" LICENSE
           cp rift "$GITHUB_WORKSPACE/rift-${{ matrix.target }}"
 
       - name: package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path "target/${{ matrix.target }}/release/rift.exe" -DestinationPath "rift-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/rift.exe", "LICENSE" -DestinationPath "rift-${{ matrix.target }}.zip"
           Copy-Item "target/${{ matrix.target }}/release/rift.exe" "rift-${{ matrix.target }}.exe"
 
       - uses: actions/upload-artifact@v7
@@ -181,7 +181,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: rift-vscode
-          path: rift-vscode.vsix
+          path: |
+            rift-vscode.vsix
+            LICENSE
           if-no-files-found: error
 
   # Transient-flake recovery. The per-step retries above cover the network

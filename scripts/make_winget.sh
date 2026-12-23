@@ -49,8 +49,8 @@ Publisher: exYze
 PublisherUrl: https://github.com/exYze
 PackageName: rift
 PackageUrl: https://github.com/exYze/rift
-License: MIT
-LicenseUrl: https://github.com/exYze/rift/blob/master/LICENSE
+License: MITNC-1.0
+LicenseUrl: https://github.com/exYze/rift/blob/${TAG}/LICENSE
 ShortDescription: Fast terminal coding agent for local models — one binary, no runtimes
 Tags:
   - ai
