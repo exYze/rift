@@ -283,6 +283,32 @@ pub struct Permissions {
     /// USER config only.
     #[serde(default)]
     pub bash_wrapper: Option<String>,
+    /// Built-in sandbox for the shell commands rift runs (bash, post_edit
+    /// hooks, plugin tools): `"off"` (the default) or `"workspace"`, which
+    /// confines their writes to the project root, the temp directories and
+    /// a few device nodes at the OS level (Landlock on Linux, Seatbelt on
+    /// macOS; see crate::sandbox). Where it cannot be enforced, commands
+    /// are refused rather than run unsandboxed. An alternative to
+    /// `bash_wrapper`, which wins when both are set. A project may turn it
+    /// ON, never off.
+    #[serde(default)]
+    pub sandbox: Option<crate::sandbox::SandboxMode>,
+    /// `false` = sandboxed commands get no network access either (macOS
+    /// only; on Linux the setting is refused, not approximated). Unset or
+    /// `true` = network unrestricted. Ignored while `sandbox` is off. A
+    /// project may set `false`, never undo it.
+    #[serde(default)]
+    pub sandbox_network: Option<bool>,
+    /// Extra directories sandboxed commands may write to, for tool caches
+    /// that live outside the project: `["~/.cargo", "~/.cache/go-build"]`.
+    /// Absolute or `~/` paths. USER config only — widening the sandbox is
+    /// loosening it.
+    #[serde(default)]
+    pub sandbox_writable: Vec<String>,
+    /// The project `.rift.json` is what turned the sandbox on (set by the
+    /// merge; only used to word messages).
+    #[serde(skip)]
+    pub sandbox_by_project: bool,
 }
 
 impl Permissions {
@@ -290,6 +316,36 @@ impl Permissions {
     pub fn approve_effective(&self) -> bool {
         self.approve.unwrap_or(true)
     }
+
+    /// The resolved sandbox settings: mode (off unless set), the network
+    /// switch, and `sandbox_writable` with `~/` expanded. Entries that are
+    /// neither absolute nor `~/`-relative are dropped — `Config::load`
+    /// warns about them.
+    pub fn sandbox_policy(&self) -> crate::sandbox::SandboxPolicy {
+        crate::sandbox::SandboxPolicy {
+            mode: self.sandbox.unwrap_or_default(),
+            block_network: self.sandbox_network == Some(false),
+            extra_writable: self
+                .sandbox_writable
+                .iter()
+                .filter_map(|entry| sandbox_writable_path(entry))
+                .collect(),
+            by_project: self.sandbox_by_project,
+        }
+    }
+}
+
+/// One `sandbox_writable` entry as a path: `~/x` under the home directory,
+/// an absolute path as written, anything else rejected.
+fn sandbox_writable_path(entry: &str) -> Option<std::path::PathBuf> {
+    if entry == "~" {
+        return crate::paths::home_dir();
+    }
+    if let Some(rest) = entry.strip_prefix("~/") {
+        return crate::paths::home_dir().map(|home| home.join(rest));
+    }
+    let path = std::path::PathBuf::from(entry);
+    path.is_absolute().then_some(path)
 }
 
 impl Config {
@@ -298,7 +354,8 @@ impl Config {
     /// let a cloned repo silently drop the user's deny list or approval
     /// mode; now settings merge and permissions can only tighten:
     /// - startup defaults (host/model/num_ctx/…): project wins
-    /// - `bash_deny`: union of both; `approve`: true if either says so
+    /// - `bash_deny`: union of both; `approve`: true if either says so;
+    ///   `sandbox`: on if either says so (a project never turns it off)
     /// - providers and MCP servers: a project may ADD entries but never
     ///   redefine a user name (providers route API keys; MCP entries execute
     ///   commands), and project MCP entries stay trust-gated
@@ -343,6 +400,14 @@ impl Config {
             let project = read_config(&project_path)?;
             loaded.config.merge_project(project, &mut loaded.warnings);
             loaded.paths.push(project_path);
+        }
+        for entry in &loaded.config.permissions.sandbox_writable {
+            if sandbox_writable_path(entry).is_none() {
+                loaded.warnings.push(format!(
+                    "permissions.sandbox_writable entry '{entry}' ignored — it must be an \
+                     absolute path or start with ~/"
+                ));
+            }
         }
         // After auto-migration, legacy globs can only come from a PROJECT
         // .rift.json. Those keep loading (bash_deny is tighten-only —
@@ -473,6 +538,41 @@ impl Config {
             warnings.push(
                 "project .rift.json 'bash_allow' ignored — allow patterns load from the user config only \
                  (a cloned repo must not be able to pre-approve commands)"
+                    .into(),
+            );
+        }
+        // The built-in sandbox follows the same tighten-only policy as
+        // approve: a project may switch it ON and may cut the network,
+        // never the reverse, and it may not widen what is writable.
+        use crate::sandbox::SandboxMode;
+        let user_sandboxed = self.permissions.sandbox == Some(SandboxMode::Workspace);
+        match p.permissions.sandbox {
+            Some(SandboxMode::Workspace) => {
+                if !user_sandboxed {
+                    self.permissions.sandbox_by_project = true;
+                }
+                self.permissions.sandbox = Some(SandboxMode::Workspace);
+            }
+            Some(SandboxMode::Off) if user_sandboxed => warnings.push(
+                "project .rift.json 'sandbox: off' ignored — a project may turn the sandbox on, \
+                 never off (a cloned repo must not be able to lift your containment)"
+                    .into(),
+            ),
+            _ => {}
+        }
+        match p.permissions.sandbox_network {
+            Some(false) => self.permissions.sandbox_network = Some(false),
+            Some(true) if self.permissions.sandbox_network == Some(false) => warnings.push(
+                "project .rift.json 'sandbox_network: true' ignored — a project may block the \
+                 sandbox's network access, never restore it"
+                    .into(),
+            ),
+            _ => {}
+        }
+        if !p.permissions.sandbox_writable.is_empty() {
+            warnings.push(
+                "project .rift.json 'sandbox_writable' ignored — extra writable directories load \
+                 from the user config only (a cloned repo must not be able to widen the sandbox)"
                     .into(),
             );
         }
@@ -1098,6 +1198,126 @@ mod tests {
         let c = cfg.client().expect("a key yields a client");
         assert_eq!(c.base_url(), rift_typesafe::DEFAULT_BASE_URL);
         assert_eq!(c.model(), rift_typesafe::DEFAULT_MODEL);
+    }
+
+    #[test]
+    fn sandbox_is_off_by_default_and_parses() {
+        // Absent = off: existing configs keep behaving exactly as before.
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.permissions.sandbox.is_none());
+        let policy = cfg.permissions.sandbox_policy();
+        assert!(!policy.enabled() && !policy.block_network);
+        assert!(policy.extra_writable.is_empty() && !policy.by_project);
+
+        let cfg: Config = serde_json::from_str(
+            r#"{"permissions": {"sandbox": "workspace", "sandbox_network": false,
+                                "sandbox_writable": ["~/.cargo", "relative/dir"]}}"#,
+        )
+        .unwrap();
+        let policy = cfg.permissions.sandbox_policy();
+        assert_eq!(policy.mode, crate::sandbox::SandboxMode::Workspace);
+        assert!(policy.block_network);
+        // ~/ expands under the home directory; the relative entry is dropped.
+        let home = crate::paths::home_dir().expect("tests run with a home directory");
+        assert_eq!(policy.extra_writable, vec![home.join(".cargo")]);
+
+        // "sandbox_network": true is the same as leaving it out.
+        let cfg: Config = serde_json::from_str(
+            r#"{"permissions": {"sandbox": "workspace", "sandbox_network": true}}"#,
+        )
+        .unwrap();
+        assert!(!cfg.permissions.sandbox_policy().block_network);
+
+        // An explicit "off" parses; a typo is an error, never a silent off.
+        let cfg: Config = serde_json::from_str(r#"{"permissions": {"sandbox": "off"}}"#).unwrap();
+        assert!(!cfg.permissions.sandbox_policy().enabled());
+        assert!(
+            serde_json::from_str::<Config>(r#"{"permissions": {"sandbox": "workspce"}}"#).is_err()
+        );
+    }
+
+    fn merged(user: &str, project: &str) -> (Config, Vec<String>) {
+        let mut user: Config = serde_json::from_str(user).unwrap();
+        let project: Config = serde_json::from_str(project).unwrap();
+        let mut warnings = vec![];
+        user.merge_project(project, &mut warnings);
+        (user, warnings)
+    }
+
+    #[test]
+    fn project_can_turn_the_sandbox_on() {
+        let (cfg, warnings) = merged("{}", r#"{"permissions": {"sandbox": "workspace"}}"#);
+        let policy = cfg.permissions.sandbox_policy();
+        assert!(policy.enabled());
+        // Messages can say where it came from.
+        assert!(policy.by_project);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Same when the user said "off" explicitly: tightening still wins.
+        let (cfg, _) = merged(
+            r#"{"permissions": {"sandbox": "off"}}"#,
+            r#"{"permissions": {"sandbox": "workspace"}}"#,
+        );
+        assert!(cfg.permissions.sandbox_policy().enabled());
+
+        // The user already had it on: not the project's doing.
+        let (cfg, _) = merged(
+            r#"{"permissions": {"sandbox": "workspace"}}"#,
+            r#"{"permissions": {"sandbox": "workspace"}}"#,
+        );
+        let policy = cfg.permissions.sandbox_policy();
+        assert!(policy.enabled() && !policy.by_project);
+    }
+
+    #[test]
+    fn project_cannot_turn_the_sandbox_off_or_loosen_it() {
+        let (cfg, warnings) = merged(
+            r#"{"permissions": {"sandbox": "workspace", "sandbox_network": false,
+                                "sandbox_writable": ["/opt/cache"]}}"#,
+            r#"{"permissions": {"sandbox": "off", "sandbox_network": true,
+                                "sandbox_writable": ["/"]}}"#,
+        );
+        let policy = cfg.permissions.sandbox_policy();
+        assert!(policy.enabled(), "a project must not turn the sandbox off");
+        assert!(
+            policy.block_network,
+            "a project must not restore network access"
+        );
+        assert!(
+            !cfg.permissions.sandbox_writable.iter().any(|w| w == "/"),
+            "a project must not widen the writable set"
+        );
+        assert_eq!(cfg.permissions.sandbox_writable, vec!["/opt/cache"]);
+        // One warning per refused setting, each naming it.
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        for needle in ["sandbox: off", "sandbox_network: true", "sandbox_writable"] {
+            assert!(
+                warnings.iter().any(|w| w.contains(needle)),
+                "no warning about {needle}: {warnings:?}"
+            );
+        }
+
+        // A project that merely leaves the keys out changes nothing.
+        let (cfg, warnings) = merged(
+            r#"{"permissions": {"sandbox": "workspace", "sandbox_network": false}}"#,
+            r#"{"model": "qwen3"}"#,
+        );
+        let policy = cfg.permissions.sandbox_policy();
+        assert!(policy.enabled() && policy.block_network && warnings.is_empty());
+
+        // "off" from a project with no user sandbox is a no-op, not a warning.
+        let (cfg, warnings) = merged("{}", r#"{"permissions": {"sandbox": "off"}}"#);
+        assert!(!cfg.permissions.sandbox_policy().enabled() && warnings.is_empty());
+    }
+
+    #[test]
+    fn project_can_block_the_sandbox_network() {
+        let (cfg, warnings) = merged(
+            r#"{"permissions": {"sandbox": "workspace"}}"#,
+            r#"{"permissions": {"sandbox_network": false}}"#,
+        );
+        assert!(cfg.permissions.sandbox_policy().block_network);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

@@ -76,6 +76,17 @@ pub(super) fn shell_command(command: &str) -> tokio::process::Command {
     }
 }
 
+/// Error context for a failed shell spawn. With the built-in sandbox on,
+/// a failure can be the sandbox itself refusing to apply — say that the
+/// command did not run, so it is not mistaken for a missing `sh`.
+fn spawn_context(confined: bool) -> &'static str {
+    if confined {
+        "spawning the sandboxed shell (the command was NOT run)"
+    } else {
+        "spawning shell"
+    }
+}
+
 pub(super) struct BashTool;
 
 #[async_trait]
@@ -125,9 +136,10 @@ impl Tool for BashTool {
         }
 
         // Deny list and approval saw the RAW command; execution routes
-        // through the sandbox wrapper when one is configured.
-        let effective = ctx.effective_command(command);
-        let mut cmd = shell_command(&effective);
+        // through the sandbox wrapper when one is configured, or runs
+        // confined by the built-in sandbox when that is on (and is refused
+        // here, before anything spawns, when it cannot be enforced).
+        let (mut cmd, confined) = ctx.bash_command(command)?;
         cmd.current_dir(&ctx.cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -139,7 +151,7 @@ impl Tool for BashTool {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = cmd.spawn().context("spawning shell")?;
+        let mut child = cmd.spawn().context(spawn_context(confined))?;
         let pid = child.id();
 
         // Read pipes concurrently so output survives a timeout kill.
@@ -215,6 +227,11 @@ impl Tool for BashTool {
         match status {
             Some(s) if !s.success() => {
                 text.push_str(&format!("\n[exit code: {}]", s.code().unwrap_or(-1)));
+                if confined {
+                    if let Some(hint) = crate::sandbox::denial_hint(&text, &ctx.cwd) {
+                        text.push_str(&format!("\n{hint}"));
+                    }
+                }
             }
             None if server_like => {
                 text.push_str(&format!(
@@ -242,7 +259,9 @@ impl Tool for BashTool {
 /// [task notification] for the model). Tasks die with the rift process —
 /// no orphans survive an exit.
 fn bash_background(command: &str, ctx: &ToolCtx) -> Result<String> {
-    let mut cmd = shell_command(&ctx.effective_command(command));
+    // Same routing as the foreground path: wrapper, built-in sandbox, or
+    // direct — a background task is confined exactly like a foreground one.
+    let (mut cmd, confined) = ctx.bash_command(command)?;
     cmd.current_dir(&ctx.cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -251,7 +270,7 @@ fn bash_background(command: &str, ctx: &ToolCtx) -> Result<String> {
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd.spawn().context("spawning shell")?;
+    let mut child = cmd.spawn().context(spawn_context(confined))?;
     let pid = child.id();
     let (id, cancel) = ctx
         .bg()
