@@ -1001,13 +1001,21 @@ impl Snapshots {
         // Two-tree update from "now" to the goal: git computes exactly which
         // files to rewrite and which to delete, and leaves every path the
         // two trees agree on alone — whatever the working tree holds there.
+        // From here on a failure can leave the tree half-way: the error
+        // says where the state before the attempt is kept.
+        let partway = |why: String| {
+            RestoreError::Failed(format!(
+                "{why} — some files may already be restored; {}",
+                self.way_back(&pre)
+            ))
+        };
         let moved = self
             .shadow(&["read-tree", "--reset", "-u", pre.as_str(), goal.as_str()])
             .held(&held)
             .run(None)
-            .map_err(|e| RestoreError::Failed(self.describe(&e)))?;
+            .map_err(|e| partway(self.describe(&e)))?;
         if !moved.ok {
-            return Err(RestoreError::Failed(format!(
+            return Err(partway(format!(
                 "git could not update the working tree: {}",
                 moved.stderr.trim()
             )));
@@ -1017,6 +1025,17 @@ impl Snapshots {
             pre,
             tracked,
         })
+    }
+
+    /// How to get at the state a restore replaced (or was replacing when
+    /// it failed): told to the user with every restore.
+    pub(crate) fn way_back(&self, pre: &TreeId) -> String {
+        format!(
+            "the state before this attempt is snapshot {id}: `git --git-dir \"{}\" show \
+             {id}:<file>` gets a file back from it",
+            self.0.git_dir.display(),
+            id = pre.short()
+        )
     }
 
     /// Would putting a file back at `rel` destroy anything besides the

@@ -525,7 +525,10 @@ impl ToolCtx {
             }
         }
         if let Some(why) = failed {
-            return Err(RestoreError::Failed(why));
+            return Err(RestoreError::Failed(format!(
+                "{why} — the other files were restored; {}",
+                engine.way_back(&applied.pre)
+            )));
         }
         files.extend(
             applied

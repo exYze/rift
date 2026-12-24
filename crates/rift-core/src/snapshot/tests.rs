@@ -1718,6 +1718,90 @@ fn a_file_where_a_directory_is_needed_is_not_removed() {
     assert_eq!(sb.read("e/inner.txt"), b"e was a directory\n");
 }
 
+/// Keep git from replacing `rel` until the returned guard is called: the
+/// file is held open without write/delete sharing (Windows), or its
+/// directory is made read-only (elsewhere). `None` where that stops nobody
+/// (root).
+fn block_changes_to(sb: &Sandbox, rel: &str) -> Option<Box<dyn FnOnce()>> {
+    let path = sb.path(rel);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .ok()?;
+        Some(Box::new(move || drop(held)))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = path.parent()?.to_path_buf();
+        let was = std::fs::metadata(&dir).ok()?.permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).ok()?;
+        let release = {
+            let dir = dir.clone();
+            move || {
+                let _ = std::fs::set_permissions(&dir, was);
+            }
+        };
+        let probe = dir.join("rift-probe");
+        if std::fs::write(&probe, "x").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            release();
+            return None;
+        }
+        Some(Box::new(release))
+    }
+}
+
+/// A restore git cannot finish says so and names the snapshot of the state
+/// it was replacing; nothing is lost, and the same restore goes through
+/// once the obstacle is gone.
+#[test]
+fn a_restore_that_cannot_finish_names_its_snapshot() {
+    let Some(sb) = Sandbox::new("stuck") else {
+        return;
+    };
+    sb.write("d/f.txt", "one\n");
+    let snaps = sb.open();
+    let changes = turn(&snaps, || sb.write("d/f.txt", "two\n"));
+    let Some(release) = block_changes_to(&sb, "d/f.txt") else {
+        return;
+    };
+    let failed = snaps.restore(&plan_from(&changes), &[]);
+    release();
+    let why = match failed {
+        Err(RestoreError::Failed(why)) => why,
+        other => panic!(
+            "expected a restore that stops partway, got {:?}",
+            other.map(|a| a.items)
+        ),
+    };
+    assert!(
+        why.contains("the state before this attempt is snapshot "),
+        "{why}"
+    );
+    let id = why
+        .split("is snapshot ")
+        .nth(1)
+        .and_then(|rest| rest.split(':').next())
+        .expect("a snapshot id");
+    let kept = snaps
+        .shadow(&["cat-file", "-p", &format!("{id}:d/f.txt")])
+        .run(None)
+        .map(|out| out.stdout)
+        .unwrap_or_default();
+    assert_eq!(kept, b"two\n", "{why}");
+
+    snaps
+        .restore(&plan_from(&changes), &[])
+        .expect("second attempt");
+    assert_eq!(sb.read("d/f.txt"), b"one\n");
+}
+
 /// Read-only files are restored and removed like any other.
 #[test]
 fn read_only_files_are_restored() {
