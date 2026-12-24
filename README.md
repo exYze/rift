@@ -277,9 +277,39 @@ Three lists of `Tool(pattern)` rules with precedence **deny > ask > allow > the 
 
 A bare tool name (`Fetch`) matches every use. `Edit(...)` covers both the edit and write tools; `Read(...)` covers every file-reading tool; `Write(...)` scopes to just writes. Path patterns match relative and absolute paths (`*` stays in one directory, `**` crosses, `~/` expands); bash patterns are flat globs matched against every chained segment — `git status && curl evil` still prompts when only `git status` is allowed. Manage them with `/permissions add|remove <allow|ask|deny> <rule>` or in the config (hot-reloads via `/config edit`). The legacy `bash_allow`/`bash_deny` glob lists still load, folded in as `Bash(...)` rules. The built-in deny list (sudo, rm -rf /, …) is always enforced.
 
+### Built-in sandbox
+
+`"permissions": {"sandbox": "workspace"}` confines the commands rift runs with the operating system's own sandbox: they can **read** everything they could before, but **create, change or delete files** only inside the project (the directory rift was started in), the temp directories (`/tmp`, `/var/tmp`, `$TMPDIR`; `/dev/shm` on Linux) and the usual device nodes. A model that runs `rm -rf ~/Documents` or appends to `~/.bashrc` is refused by the kernel, in YOLO mode and headless runs too. It is **off by default** — nothing changes until you set it.
+
+| | |
+|---|---|
+| **Linux** | [Landlock](https://docs.kernel.org/userspace-api/landlock.html), applied to the child process only (rift itself is never restricted). Needs kernel 6.2+ with Landlock enabled (ABI 3, the first that can also deny truncation); no root, no extra packages, works in the static musl builds. |
+| **macOS** | `/usr/bin/sandbox-exec` with a generated Seatbelt profile. |
+| **Windows** | Not supported — use the [sandbox wrapper](#sandbox-wrapper) below with WSL or Docker. |
+
+- **It fails closed.** If the sandbox is on and cannot be enforced — Windows, a kernel without Landlock, a container that filters the Landlock syscalls — the command is **not run** and the model gets a tool error saying why. rift never falls back to running it unsandboxed.
+- **What is confined:** the `bash` tool (foreground and `run_in_background`), `post_edit` hooks and plugin subprocess tools — in the session, its sub-agents and `/swarm` candidates (each confined to its own worktree).
+- **`"sandbox_network": false`** additionally blocks all network access (every socket, loopback included) for those commands. macOS only: Landlock can filter TCP but not UDP or other sockets, which is not a network block, so on Linux this setting is refused (commands do not run) rather than half-applied.
+- **`"sandbox_writable": ["~/.cargo", "~/.cache/go-build"]`** opens extra directories for writing — build tools keep caches outside the project. User config only; entries are absolute or `~/` paths.
+- **A project `.rift.json` can turn the sandbox on, never off.** `"sandbox": "off"`, `"sandbox_network": true` and `sandbox_writable` in a project file are ignored with a warning when they would loosen your user config.
+- **`/permissions` shows the truth:** the mode, what enforces it on this machine, the writable directories, or why it is unavailable. With the sandbox on, every start (headless `-p` and `--serve` included) also prints that state to stderr.
+
+What it does **not** do — this is damage limitation for a model's shell commands, not a jail for hostile code:
+
+- **On Linux, a file's permissions and timestamps are not protected.** Landlock controls creating, deleting, renaming and writing to files; it has nothing for `chmod`, `chown`, timestamps or extended attributes. A confined command cannot alter or remove your files outside the project, but it can still `chmod` them. (On macOS, Seatbelt's write rule covers these.)
+- **Reads are not restricted.** A confined command can still read `~/.ssh`; `Read(...)` deny rules bind rift's own file tools, not what a shell command reads. On Linux the network is not restricted either, so a command can still send what it reads somewhere.
+- **rift's own `write`/`edit` tools are not sandboxed** — they run inside rift, governed by the permission rules and approval mode above. Add `deny` rules for the paths they must never touch (`Edit(~/.ssh/**)`, `Edit(~/.config/**)`).
+- **MCP servers and LSP servers are not confined.** They are long-lived processes started outside the shell path (and their launchers write caches outside the project). A language server may run project code — rust-analyzer runs build scripts — so set `"lsp": false` for a repo you do not trust.
+- **Everything inside the project stays writable**, including `.git/hooks`, `.git/config` and build scripts — so what a command plants there runs unconfined the next time you, or anything outside the sandbox (rift's own `git` calls included), run git or the build.
+- **Processes outside the sandbox can be asked to do things:** a reachable Docker socket, `systemd-run --user`, or `ssh localhost` runs code that is not confined. Signals to your other processes are not blocked.
+- In a git *worktree*, git's metadata lives outside the directory, so `git add`/`git commit` fail inside the sandbox unless the main repo's `.git` is listed in `sandbox_writable`. (`/swarm` candidates work in worktrees: rift collects their changes itself, but a candidate's own `git add`/`git commit` fail.)
+- On Linux, confined commands run with `no_new_privs`, so setuid programs (`sudo`, `ping` on some distros) do not gain privileges inside.
+
+If `bash_wrapper` is also set, **the wrapper wins** and the built-in sandbox is not applied on top (hooks and plugin tools then run directly, as they always have) — `/permissions` says so. Use one or the other.
+
 ### Sandbox wrapper
 
-`"permissions": {"bash_wrapper": "wsl -e sh -c '{cmd}'"}` routes **every** bash command through a containment tool — WSL, Docker (`docker run --rm -v {cwd}:/w -w /w alpine sh -c '{cmd}'`), firejail, bwrap. rift stays honest about what it is: the deny list and approval prompts are *policy*; real isolation comes from the wrapped tool, which is built for it. `{cmd}` is single-quote-escaped for `sh -c '{cmd}'` forms, `{cwd}` substitutes the project path. User config only (a cloned repo can't re-route your shell), shown in `/permissions`, applies to background tasks and sub-agents too.
+`"permissions": {"bash_wrapper": "wsl -e sh -c '{cmd}'"}` routes **every** bash command through a containment tool — WSL, Docker (`docker run --rm -v {cwd}:/w -w /w alpine sh -c '{cmd}'`), firejail, bwrap. The deny list and approval prompts are *policy*; the wrapper is the stronger alternative to the built-in sandbox above — a container or VM also isolates reads, the network and processes, which the built-in sandbox does not — and the only option on Windows. `{cmd}` is single-quote-escaped for `sh -c '{cmd}'` forms, `{cwd}` substitutes the project path. User config only (a cloned repo can't re-route your shell), shown in `/permissions`, applies to background tasks and sub-agents too.
 
 ### Hooks
 

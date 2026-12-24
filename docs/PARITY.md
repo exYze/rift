@@ -18,7 +18,7 @@ better task success (150/150 vs 149/150).
 | Subagents | concurrent `agent` tool, model roles, personas (`.rift/agents/*.md`), background tasks | task tool, agent definitions, subagent depth | comparable; rift adds cross-model roles |
 | Parallel exploration | **WarpDrive**: worktree racing, judge, side-by-side merge TUI | not shipped (worktrees not wired into desktop; community plugins) | rift ahead |
 | MCP | stdio + remote HTTP, project/user config, trust flow, `/mcp` | stdio + remote, OAuth, `mcp` CLI | opencode adds OAuth; rift roadmap |
-| Permissions | allow/ask/deny `Tool(pattern)` rules, approval mode, bash wrapper (WSL/Docker/firejail), deny floor | allow/ask/deny per tool with patterns, doom-loop ask | comparable |
+| Permissions | allow/ask/deny `Tool(pattern)` rules, approval mode, built-in write sandbox for shell commands (Landlock on Linux, Seatbelt on macOS; opt-in), bash wrapper (WSL/Docker/firejail), deny floor | allow/ask/deny per tool with patterns, doom-loop ask | comparable |
 | Custom commands / skills | plugin commands, skills (`SKILL.md`), `/skill:<name>` | markdown commands, Agent Skills (Claude-compatible dirs) | comparable |
 | Plugins | `plugin.json`: commands, subprocess tools, hooks | JS plugins (Bun), rich hook surface | different philosophies: subprocess vs JS-in-process |
 | Themes | 13 built-in + custom JSON | ~13 built-in + custom JSON | parity |
