@@ -109,9 +109,13 @@ pub enum AgentEvent {
     Plan(Vec<crate::tools::PlanItem>),
     /// A write/edit was applied: the file and a capped ± preview of the
     /// change, so frontends can render a red/green diff in the transcript.
+    /// `old`/`new` are the full before/after text (`old` None = the file
+    /// was created) for frontends that render their own diff.
     EditDiff {
         path: String,
         diff: Vec<String>,
+        old: Option<String>,
+        new: String,
     },
     /// A delegated sub-agent (the `task` tool) started. `tag` names its
     /// lane for frontends that group per-agent activity ("agent 1" for
@@ -912,11 +916,13 @@ impl Agent {
                     let _ = tx.send(AgentEvent::Plan(self.ctx.plan_snapshot()));
                 }
                 if ok && matches!(canonical.as_str(), "write" | "edit") {
-                    if let Some((path, diff)) = self.ctx.take_last_diff() {
-                        if !diff.is_empty() {
+                    if let Some(edit) = self.ctx.take_last_edit() {
+                        if !edit.diff.is_empty() {
                             let _ = tx.send(AgentEvent::EditDiff {
-                                path: path.display().to_string(),
-                                diff,
+                                path: edit.path.display().to_string(),
+                                diff: edit.diff,
+                                old: edit.old,
+                                new: edit.new,
                             });
                         }
                     }
