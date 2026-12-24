@@ -25,7 +25,7 @@ better task success (150/150 vs 149/150).
 | Images/attachments | `@photo.png`, `/paste`, `--attach` | attachments, resize config | parity |
 | Headless / scripting | `-p` one-shot, `--output-format json`, `--trace` JSONL | `run` with formats, stdin, sessions | parity for CI use |
 | Providers | Ollama native, OpenAI-compat, Anthropic native; `provider/model` routing | many via npm SDKs + Zen gateway | rift is local-first by design |
-| Editor integration | VS Code extension (sidebar chat, inline per-hunk diff review, terminal) | VS Code-family extension, JetBrains/Zed via ACP | ACP on roadmap |
+| Editor integration | VS Code extension (sidebar chat, inline per-hunk diff review, terminal); `rift acp` for Zed/JetBrains/Neovim and any other ACP client | VS Code-family extension, JetBrains/Zed via ACP | parity on paper: rift's ACP mode is new and not yet tried in each editor |
 | Update | `rift update`, startup check, winget/scoop/brew | `upgrade`, autoupdate config | parity |
 
 ## Gaps closed (this branch)
@@ -35,6 +35,7 @@ better task success (150/150 vs 149/150).
 | **Desktop app** | Electron app (migrated *from* Tauri), tabs-primary UI, sessions sidebar, diff review, onboarding | ✅ **Tauri 2** app over the serve protocol — no Node runtime, one small binary; tabs, sessions sidebar, in-app per-hunk diff review (`desktop/`) |
 | **LSP diagnostics** | 30+ auto-detected servers, diagnostics feed the agent | ✅ zero-dep LSP client (rust-analyzer, pyright, typescript-language-server, gopls, clangd auto-detected); post-edit diagnostics appended to tool results, token-capped |
 | **GitHub integration** | GitHub App, `/opencode` comment triggers, PR reviews | ✅ `rift github install` writes a self-hosted Actions workflow: `/rift` comment triggers headless rift on your runner/model, pushes a branch, opens a PR — no hosted app needed (docs/GITHUB.md) |
+| **ACP agent mode** | ACP agent for Zed, JetBrains and other ACP clients | ✅ `rift acp`: a zero-dependency ACP v1 agent on stdio — streamed replies/thinking, tool calls, diffs reviewed before they are written, approval prompts wired to rift's permission rules, plans, cancellation, saved sessions, the editor's MCP servers (docs/ACP.md). Client-side file system/terminal methods are not used |
 | **Share** | cloud share links (opncd.ai) | ✅ `/share`: self-contained HTML transcript export; optional GitHub gist upload via `gh`. No rift cloud service — local-first |
 
 ## Deliberate non-goals
@@ -49,7 +50,6 @@ better task success (150/150 vs 149/150).
 
 ## Known remaining gaps (roadmap candidates)
 
-- ACP (Agent Client Protocol) server mode for Zed/JetBrains/Neovim.
 - HTTP server + web UI (`opencode web`, mDNS, remote attach). The serve
   protocol is transport-agnostic; an HTTP/SSE bridge is a contained follow-up.
 - Built-in formatter registry (rift covers this today via `post_edit` hooks).

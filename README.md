@@ -87,10 +87,33 @@ File/Selection to Prompt").
 
 See [vscode/README.md](vscode/README.md) for install and settings.
 
-Building your own integration (Neovim, JetBrains, anything that can spawn
-a process)? `rift --serve` speaks a versioned line-JSON protocol —
+Building your own integration (anything that can spawn a process)?
+`rift --serve` speaks a versioned line-JSON protocol —
 [docs/SERVE.md](docs/SERVE.md) is the contract, and
-`scripts/serve_client.py` is a minimal reference client.
+`scripts/serve_client.py` is a minimal reference client. Editors that
+already speak ACP need no integration at all — see the next section.
+
+## Zed, JetBrains and other ACP editors
+
+`rift acp` runs rift as an [Agent Client Protocol](https://agentclientprotocol.com)
+agent on stdio, so any editor with ACP support drives it with no
+rift-specific extension: streamed replies and thinking, tool activity,
+diffs to review before they are written, approval prompts, plans,
+cancellation and saved sessions — under the same permission rules as the
+terminal. In Zed, add it as a custom agent in your settings:
+
+```json
+{
+  "agent_servers": {
+    "rift": { "type": "custom", "command": "rift", "args": ["acp"], "env": {} }
+  }
+}
+```
+
+JetBrains setup, what is and isn't implemented, and troubleshooting are in
+[docs/ACP.md](docs/ACP.md). ACP mode is new: it has a conformance suite
+and was checked against the protocol's published schema, but has not yet
+been tried in each editor — reports welcome.
 
 ## Desktop app
 
