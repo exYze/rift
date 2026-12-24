@@ -229,6 +229,10 @@ attribute are not reproduced on Windows.
 is not a git repository (the working directory becomes the root — a home
 directory or a filesystem root is refused).
 
+This is a user-config setting. A project `.rift.json` may turn snapshots on
+where your user config says nothing, never off, and it never overrides your
+own setting: a cloned repo cannot remove the way back from what a turn does.
+
 ## Usage
 
 ```sh
