@@ -921,6 +921,44 @@ async fn build_agent(
     // shows the registry; `"lsp": false` in config turns it off.
     ctx.set_lsp(rift_core::LspManager::from_config(&cwd, config.lsp.clone()));
 
+    // Working-tree snapshots: what lets /undo and /rewind put back bash-made
+    // changes too. A shadow git repository under the user data dir — never
+    // the project's own .git. On when the project is a git repository (its
+    // ignore rules bound what gets copied) unless `"snapshots": false`;
+    // `true` also covers a non-git directory. Headless runs end with their
+    // one turn, so there is nothing to undo into — they skip it.
+    if (interactive || cli.serve) && config.snapshots != Some(false) {
+        let forced = config.snapshots == Some(true);
+        let opened = match rift_core::paths::data_dir() {
+            Some(data) => {
+                let mut opts = rift_core::SnapshotOptions::new(data.join("rift/snapshots"));
+                opts.force = forced;
+                rift_core::Snapshots::open(&cwd, opts)
+            }
+            None => Err(rift_core::snapshot::Unavailable::Failed(
+                "no home directory to keep them in".into(),
+            )),
+        };
+        match opened {
+            Ok(snapshots) => {
+                eprintln!(
+                    "snapshots: /undo and /rewind also restore bash-made changes under {} \
+                     (ignored files excluded)",
+                    snapshots.root().display()
+                );
+                // The first snapshot of a project hashes the whole tree —
+                // do it now, in the background, not inside the first turn.
+                snapshots.prewarm();
+                ctx.enable_snapshots(snapshots);
+            }
+            // The default outside a git repository: stay quiet, stay off.
+            Err(rift_core::snapshot::Unavailable::NotARepository) if !forced => {}
+            Err(why) => eprintln!(
+                "snapshots: off ({why}) — /undo and /rewind cover write/edit changes only"
+            ),
+        }
+    }
+
     let (mut prompt_text, guide_files) = rift_core::system_prompt_with_guide(&model, &cwd);
     if !guide_files.is_empty() {
         eprintln!("loaded project context: {}", guide_files.join(", "));

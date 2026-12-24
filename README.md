@@ -193,6 +193,69 @@ bonus, never an error. `/lsp` shows detected languages and server status.
 Server commands load from the user config only — a project `.rift.json` may
 only set `"lsp": false`.
 
+## Snapshots
+
+`/undo` and `/rewind` put back everything a turn changed — files a `bash`
+command modified, deleted or created, not only what the write/edit tools
+touched. When a turn starts (and again when it ends, if it ran a tool) rift
+records the working tree in a shadow git repository of its own under
+`~/.local/share/rift/snapshots/`. Your repository is not involved: nothing is
+written to the project's `.git`, and your index, HEAD, refs, stash, hooks and
+git config play no part. A snapshot is two short git calls (about 60 ms on
+this repository); the one at the start of a turn runs alongside the model's
+first reply, and a project's very first snapshot, which hashes every file,
+is built in the background at startup.
+
+- **On by default** when the working directory is inside a git repository
+  and `git` is installed. Wherever there is no snapshot — git missing,
+  snapshots off, a turn whose snapshot failed or was not ready when its
+  first tool call came (a turn waits at most 3 seconds for one) — `/undo`
+  and `/rewind` fall back to the write/edit journal, and their output says
+  which of the two did the restoring.
+- **Ignore rules apply** (`.gitignore`, `.git/info/exclude`, your global
+  excludes file): `target/`, `node_modules/` and the like are never copied
+  and never touched by a restore. Files your repository tracks in spite of
+  an ignore rule are covered. `.rift/`, other version-control directories
+  (`.hg/`, `.svn/`, `.jj/`, `.sl/`) and the contents of nested repositories
+  and submodules are left out.
+- **Only what the rewound turns changed is restored** — each path goes back
+  to how it was when the first of those turns started. Edits you made by
+  hand between turns stay. A file is deleted only if a rewound turn created
+  it, and a restore that would have to destroy something no snapshot holds
+  (an ignored file that took a deleted file's name, say) leaves that path
+  alone and reports it.
+- **Byte-exact**: no line-ending, encoding or filter conversion, whatever
+  your git config or `.gitattributes` asks for.
+- **A way back**: every restore first snapshots the state it replaces and
+  prints the id — `git --git-dir <store> show <id>:<file>` reads a file out
+  of it.
+- **Bounded**: a project with more than 50,000 files or 1 GB outside its
+  ignore rules is not snapshotted, and a snapshot that overruns its time
+  budget turns the feature off for the session — one note either way.
+  Unreferenced snapshot data is pruned after 14 days, a project's store is
+  capped at 2 GB, and the stores of projects not opened for 30 days are
+  removed.
+
+One limit follows from how this works: a snapshot sees the tree, not who
+changed it. Whatever else writes to the project *while a turn is running* —
+your editor, a file watcher, a second rift session — is recorded as part of
+that turn and goes back with it. Changes made while no turn runs (by hand,
+by a background task that outlives its turn) belong to no turn and are never
+reverted. Empty directories are not recorded, and symlinks and the read-only
+attribute are not reproduced on Windows.
+
+```json
+{"snapshots": false}
+```
+
+`false` turns snapshots off; `true` also enables them in a directory that
+is not a git repository (the working directory becomes the root — a home
+directory or a filesystem root is refused).
+
+This is a user-config setting. A project `.rift.json` may turn snapshots on
+where your user config says nothing, never off, and it never overrides your
+own setting: a cloned repo cannot remove the way back from what a turn does.
+
 ## Usage
 
 ```sh
@@ -244,8 +307,8 @@ Env vars: `RIFT_HOST`, `RIFT_MODEL`. Flags: `--num-ctx` (default 32768), `--max-
 | `/tools` · `/mcp` · `/permissions` | what the model can call, MCP server status, permission rules + approval state. `/permissions add\|remove <allow\|ask\|deny> <Tool(pattern)>` edits the rules live — `Bash(git push *)`, `Edit(src/**)`, `Read(~/.ssh/**)` |
 | `/swarm <task> [--models a,b] [--judge m] [--explore]` | WarpDrive race without leaving the chat — models may span providers; the optional judge scores the diffs and recommends a winner. `--judge jev` (or `typesafe/jev-latest`) referees with a TypeSafe System One model instead: only candidates that actually changed something are offered as options, so the pick is always a real candidate, and it arrives with a calibrated confidence |
 | `/merge <name> [--cleanup]` | apply a swarm candidate's patch |
-| `/undo` | revert the last turn's write/edit changes |
-| `/rewind [n]` | checkpoint restore: rewind n turns (default 1) — write/edit changes AND the conversation roll back together (up to 20 turns; bash-made changes are outside the journal) |
+| `/undo` | revert the last turn's file changes — everything the turn changed, `bash`-made changes included, when [snapshots](#snapshots) are on; otherwise its write/edit changes |
+| `/rewind [n]` | checkpoint restore: rewind n turns (default 1) — files AND the conversation roll back together (up to 20 turns). With [snapshots](#snapshots) that is every file those turns modified, deleted or created, whichever tool did it; without, the write/edit changes |
 | `/remember [fact]` | save a durable fact to project memory (`.rift/memory.md`, loaded into the system prompt every session); bare shows the memory. The model saves its own learnings with its `remember` tool |
 | `/search [url\|off]` | show or set the SearXNG endpoint powering the model's `web_search` tool (probed before adoption, persisted to the user config; also `"search_url"` in JSON) |
 | `/deep-research <question>` | research workflow: fan out `web_search` queries across angles, delegate source-reading to concurrent sub-agents (`fetch` + verbatim quotes), cross-check claims across sources, and synthesize a cited markdown report with a numbered source list |

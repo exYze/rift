@@ -4,6 +4,7 @@
 //! on local models.
 
 mod bash;
+mod checkpoint;
 mod control;
 mod diff;
 mod fs;
@@ -11,6 +12,8 @@ mod net;
 mod search;
 
 pub use bash::builtin_bash_deny;
+pub(crate) use checkpoint::PendingSnapshot;
+pub use checkpoint::{Mechanism, Restore};
 pub use control::AskUserTool;
 pub use diff::{diff_segments, preview_diff, DiffSegment};
 
@@ -91,6 +94,10 @@ pub struct ToolCtx {
     /// globs folded in). Deny always wins; see crate::permissions.
     rules: std::sync::Arc<std::sync::Mutex<crate::permissions::RuleSet>>,
     journal: std::sync::Arc<std::sync::Mutex<Vec<EditRecord>>>,
+    /// Working-tree snapshots per turn (see tools/checkpoint.rs): what lets
+    /// /undo and /rewind cover bash-made changes. Empty unless a frontend
+    /// called `enable_snapshots`.
+    checkpoints: std::sync::Arc<std::sync::Mutex<checkpoint::Checkpoints>>,
     turn: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ask: Option<tokio::sync::mpsc::UnboundedSender<AskRequest>>,
     plan: std::sync::Arc<std::sync::Mutex<Vec<PlanItem>>>,
@@ -187,6 +194,7 @@ impl ToolCtx {
             cwd: cwd.into(),
             rules: std::sync::Arc::new(std::sync::Mutex::new(rules)),
             journal: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
+            checkpoints: Default::default(),
             turn: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ask: None,
             plan: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
@@ -423,6 +431,10 @@ impl ToolCtx {
             cwd: self.cwd.clone(),
             rules: self.rules.clone(),
             journal: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
+            // No snapshots of its own: it shares the parent's working tree,
+            // so the parent's turn snapshots are what record its changes (a
+            // background sub-agent is recorded only while a turn is running).
+            checkpoints: Default::default(),
             turn: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             ask: self.ask.clone(),
             plan: std::sync::Arc::new(std::sync::Mutex::new(vec![])),

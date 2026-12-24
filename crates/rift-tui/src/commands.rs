@@ -147,10 +147,10 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/release-notes", "", "show what's new in this version (closable popup)"),
     ("/retry", "", "re-run the last prompt"),
     ("/fork", "", "open a second rift window continuing a COPY of this conversation"),
-    ("/rewind", "[n]", "rewind n turns (default 1): restore write/edit changes AND the conversation"),
+    ("/rewind", "[n]", "rewind n turns (default 1): restore the files those turns changed AND the conversation"),
     ("/quit", "", "exit rift"),
     ("/tools", "", "tools the model can call (builtin + MCP)"),
-    ("/undo", "", "revert last turn's write/edit changes"),
+    ("/undo", "", "revert the last turn's file changes (bash-made ones too, when snapshots are on)"),
     ("/restart", "", "relaunch rift and resume this session (loads updates)"),
     ("/update", "", "update rift to the latest release"),
 ];
@@ -1431,9 +1431,10 @@ async fn cmd_merge(rest: &str, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Re
     Ok(msg)
 }
 
-/// /rewind [n] — the checkpoint restore: files (via the edit journal) and
-/// conversation truncate together, then the transcript reseeds and the
-/// session file is rewritten so the rewind survives a /restart.
+/// /rewind [n] — the checkpoint restore: files (from the turn snapshots,
+/// else the edit journal) and conversation go back together, then the
+/// transcript reseeds and the session file is rewritten so the rewind
+/// survives a /restart.
 fn cmd_rewind(
     arg: &str,
     agent: &mut Agent,
@@ -1450,22 +1451,12 @@ fn cmd_rewind(
     let cwd = cx.cwd.display().to_string();
     cx.store.save(&agent.cfg.model, &cwd, &agent.messages)?;
     let _ = fx.send(UiEffect::Seed(agent.messages.clone()));
-    let mut msg = format!("⏪ rewound {n} turn(s)");
-    if restored.is_empty() {
-        msg.push_str(" — no write/edit changes to restore");
-    } else {
-        msg.push_str(&format!(" — restored {} file(s):", restored.len()));
-        for p in &restored {
-            msg.push_str(&format!("\n  {}", p.display()));
-        }
-    }
-    msg.push_str(
-        "\n(bash-made changes are outside the journal — check /diff if the turn ran scripts)",
-    );
-    let _ = fx.send(UiEffect::Out(Kind::Info, msg.clone()));
+    // The report says which mechanism did the restoring: snapshots (every
+    // change, bash included) or the write/edit journal.
+    let _ = fx.send(UiEffect::Out(Kind::Info, restored.rewind_report(n)));
     Ok(format!(
         "rewound {n} turn(s), {} file(s) restored",
-        restored.len()
+        restored.changed()
     ))
 }
 
@@ -1951,17 +1942,20 @@ async fn cmd_update(fx: &UnboundedSender<UiEffect>, cancel: &CancellationToken) 
 }
 
 fn cmd_undo(agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
-    let restored = agent.ctx().undo_last_turn()?;
+    let restored = agent.ctx().restore_last_turn()?;
     if restored.is_empty() {
-        bail!("nothing to undo (only write/edit tool changes are tracked)");
+        bail!("{}", nothing_to_undo(agent.ctx()));
     }
-    let mut out = String::from("restored to pre-turn state:\n");
-    for p in &restored {
-        out.push_str(&format!("  {}\n", p.display()));
+    let _ = fx.send(UiEffect::Out(Kind::Info, restored.undo_report()));
+    Ok(format!("undid {} file(s)", restored.changed()))
+}
+
+/// What "/undo found nothing" means depends on what is being tracked.
+pub(crate) fn nothing_to_undo(ctx: &rift_core::ToolCtx) -> &'static str {
+    match ctx.snapshots() {
+        Some(s) if s.disabled().is_none() => "nothing to undo (no recent turn changed a file)",
+        _ => "nothing to undo (only write/edit tool changes are tracked)",
     }
-    out.push_str("(note: changes made via bash are not tracked)");
-    let _ = fx.send(UiEffect::Out(Kind::Info, out.trim_end().into()));
-    Ok(format!("undid {} file(s)", restored.len()))
 }
 
 async fn cmd_diff(cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {

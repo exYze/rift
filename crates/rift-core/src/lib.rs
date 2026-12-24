@@ -13,6 +13,7 @@ pub mod prompts;
 pub mod sandbox;
 pub mod session;
 pub mod skills;
+pub mod snapshot;
 pub mod subagent;
 pub mod swarm;
 pub mod tasks;
@@ -36,6 +37,7 @@ pub use plugins::{
 pub use sandbox::{SandboxMode, SandboxPolicy};
 pub use session::{SavedSession, SessionStore};
 pub use skills::{load_skills, skills_prompt_section, Skill, SkillTool};
+pub use snapshot::{SnapshotOptions, Snapshots};
 pub use subagent::{launch_background, AgentPersona, AgentTool, SubAgentHandle};
 pub use swarm::{
     is_system_one_judge, judge_race, judge_swarm, judge_swarm_system_one, run_swarm, Candidate,
@@ -44,7 +46,8 @@ pub use swarm::{
 pub use tasks::{BgTasks, TaskKind, TaskStatus, TaskView};
 pub use tools::{
     builtin_bash_deny, diff_segments, AppliedEdit, AskRequest, AskUserTool, DiffSegment,
-    EditRecord, EditReviewReply, EditReviewRequest, PlanItem, Tool, ToolCtx, ToolRegistry,
+    EditRecord, EditReviewReply, EditReviewRequest, Mechanism, PlanItem, Restore, Tool, ToolCtx,
+    ToolRegistry,
 };
 pub use trace::{FailureCounters, TraceWriter};
 
