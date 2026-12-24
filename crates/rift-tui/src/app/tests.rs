@@ -840,3 +840,274 @@ fn head_of_caps_long_files() {
     assert!(!head.contains("line 80\n"));
     assert!(head.contains("120 more lines"));
 }
+
+// ── "rift needs you" notifications ──────────────────────────────────────
+// The handlers only *request* a notification; `poll` is what the event loop
+// calls once per pass to decide whether bytes go to the terminal. These
+// drive the real handlers and read the decision off `poll`.
+
+/// A finished turn with `iterations` model steps.
+fn turn_done(iterations: usize) -> AgentEvent {
+    AgentEvent::Done(TurnStats {
+        iterations,
+        ..Default::default()
+    })
+}
+
+/// An App in the given mode whose terminal has just reported losing focus.
+fn app_away(mode: crate::notify::NotifyMode) -> App {
+    let mut app = App::new("m".into(), vec![], theme::DARK, std::env::temp_dir());
+    app.notify = Notifier::new(NotifyHandle::new(mode), std::path::Path::new("/src/demo"));
+    app.notify.focus_changed(false);
+    app
+}
+
+#[test]
+fn turn_end_notifies_once_while_unfocused_and_not_at_all_when_focused() {
+    use crate::notify::NotifyMode;
+    let mut app = app_away(NotifyMode::Auto);
+
+    // Focus lost → turn done → exactly one notification.
+    app.begin_turn();
+    app.handle_agent_event(turn_done(3));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::TurnDone));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+
+    // Focus regained → the next turn ends silently.
+    app.notify.focus_changed(true);
+    app.begin_turn();
+    app.handle_agent_event(turn_done(3));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+
+    // A terminal that never reports focus: silent under "auto".
+    let mut app = App::new("m".into(), vec![], theme::DARK, std::env::temp_dir());
+    app.begin_turn();
+    app.handle_agent_event(turn_done(3));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+
+    // "off" stays silent even with the user known to be away.
+    let mut app = app_away(NotifyMode::Off);
+    app.begin_turn();
+    app.handle_agent_event(turn_done(3));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+}
+
+#[test]
+fn turn_end_notification_says_how_the_turn_ended() {
+    let mut app = app_away(crate::notify::NotifyMode::Auto);
+
+    // The error path: the agent task reports a failed turn as a warning
+    // plus a Done with default (zero-step) stats.
+    app.begin_turn();
+    app.handle_agent_event(AgentEvent::Warning("error: connection refused".into()));
+    app.handle_agent_event(turn_done(0));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::TurnFailed));
+
+    // Cancelled (Esc): the cancel token is set when Done arrives.
+    let cancel = app.begin_turn();
+    cancel.cancel();
+    app.handle_agent_event(turn_done(2));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::TurnStopped));
+}
+
+#[test]
+fn a_typing_user_is_never_notified_under_auto() {
+    // The terminal said "unfocused" and never said "focused" again — but a
+    // key press arrived, so someone is here.
+    let mut app = app_away(crate::notify::NotifyMode::Auto);
+    app.notify.user_input(Instant::now());
+    app.begin_turn();
+    app.handle_agent_event(turn_done(1));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+}
+
+#[test]
+fn always_mode_notifies_without_focus_reports_but_not_right_after_a_key() {
+    let mut app = App::new("m".into(), vec![], theme::DARK, std::env::temp_dir());
+    app.notify = Notifier::new(
+        NotifyHandle::new(crate::notify::NotifyMode::Always),
+        std::path::Path::new("."),
+    );
+    // Enter, and the answer is back at once: the user is still looking.
+    let pressed = Instant::now();
+    app.notify.user_input(pressed);
+    app.begin_turn();
+    app.handle_agent_event(turn_done(1));
+    assert_eq!(app.notify.poll(pressed + Duration::from_secs(1)), None);
+    // A long turn: notify, focus reports or not.
+    app.begin_turn();
+    app.handle_agent_event(turn_done(1));
+    assert_eq!(
+        app.notify.poll(pressed + Duration::from_secs(300)),
+        Some(Reason::TurnDone)
+    );
+}
+
+#[test]
+fn prompts_that_wait_on_the_user_notify_as_approval_or_question() {
+    let mut app = app_away(crate::notify::NotifyMode::Auto);
+    let ask = |question: &str, choices: &[&str]| {
+        let (reply, _rx) = oneshot::channel();
+        AskRequest {
+            question: question.into(),
+            detail: vec![],
+            choices: choices.iter().map(|c| c.to_string()).collect(),
+            reply,
+        }
+    };
+
+    // The shapes the tool layer builds for bash and write/edit approvals.
+    app.handle_ask(ask(
+        "Allow bash: cargo test",
+        &[
+            "allow once",
+            "always allow 'cargo *'",
+            "allow all bash this session",
+            "deny",
+        ],
+    ));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::Approval));
+    app.picker = None;
+    app.handle_ask(ask("Allow edit: src/main.rs", &["allow", "deny"]));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::Approval));
+    app.picker = None;
+
+    // ask_user: with choices, and free-text.
+    app.handle_ask(ask("Which database?", &["postgres", "sqlite"]));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::Question));
+    app.picker = None;
+    app.handle_ask(ask("What should the endpoint be called?", &[]));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::Question));
+    assert!(app.answering.is_some());
+
+    // One per prompt — and none while the user is looking.
+    assert_eq!(app.notify.poll(Instant::now()), None);
+    app.notify.focus_changed(true);
+    app.handle_ask(ask("Allow bash: ls", &["allow once", "deny"]));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+}
+
+#[test]
+fn the_notification_text_never_carries_the_prompt() {
+    // The question comes from the model and the diff from the repository;
+    // neither may reach the raw terminal write.
+    let mut app = app_away(crate::notify::NotifyMode::Auto);
+    let (reply, _rx) = oneshot::channel();
+    app.handle_ask(AskRequest {
+        question: "Allow bash: printf '\x1b]52;c;ZXZpbA==\x07' # SECRET-MARKER".into(),
+        detail: vec!["+ SECRET-MARKER".into()],
+        choices: vec!["allow once".into(), "deny".into()],
+        reply,
+    });
+    let reason = app.notify.poll(Instant::now()).expect("a notification");
+    let bytes = app.notify.render(reason);
+    assert!(
+        bytes.contains("rift: waiting for approval (demo)"),
+        "{bytes:?}"
+    );
+    assert!(
+        !bytes.contains("SECRET-MARKER") && !bytes.contains("52;c"),
+        "{bytes:?}"
+    );
+}
+
+#[test]
+fn turns_that_continue_on_their_own_do_not_notify_until_the_last_one() {
+    let mut app = app_away(crate::notify::NotifyMode::Auto);
+
+    // /goal: an unmet goal queues its own continuation — rift isn't waiting
+    // on anyone yet.
+    app.goal = Some(GoalState {
+        condition: "tests pass".into(),
+        runs: 1,
+    });
+    app.begin_turn();
+    app.handle_agent_event(AgentEvent::Iteration(1));
+    app.handle_agent_event(AgentEvent::Content("still two failures".into()));
+    app.handle_agent_event(turn_done(1));
+    assert!(app.pending_auto.is_some(), "the goal should continue");
+    assert_eq!(app.notify.poll(Instant::now()), None);
+    // The turn that meets the goal ends the run: now it notifies.
+    app.pending_auto = None;
+    app.begin_turn();
+    app.handle_agent_event(AgentEvent::Iteration(1));
+    app.handle_agent_event(AgentEvent::Content("GOAL MET — all green".into()));
+    app.handle_agent_event(turn_done(1));
+    assert!(app.goal.is_none() && app.pending_auto.is_none());
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::TurnDone));
+
+    // A message queued mid-turn goes out as the next turn by itself.
+    app.queue.push(rift_core::QueuedInput {
+        text: "also update the docs".into(),
+        raw: "also update the docs".into(),
+        images: vec![],
+    });
+    app.begin_turn();
+    app.handle_agent_event(turn_done(1));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+    app.queue.take_all();
+
+    // A finished background task is reported to the model in a turn of its
+    // own; that turn's end is the notification, not this one's.
+    app.begin_turn();
+    app.handle_agent_event(AgentEvent::TaskFinished {
+        id: 7,
+        label: "cargo build".into(),
+        ok: true,
+        preview: "Finished".into(),
+    });
+    app.handle_agent_event(turn_done(1));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+    // …the event loop turns the note into the notification turn; it ends.
+    app.task_notes.clear();
+    app.begin_turn();
+    app.handle_agent_event(turn_done(1));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::TurnDone));
+
+    // /loop back-to-back: the next round is already due.
+    app.loop_state = Some(LoopState {
+        body: "check the build".into(),
+        every: None,
+        next_at: Instant::now(),
+        runs: 1,
+    });
+    app.begin_turn();
+    app.handle_agent_event(turn_done(1));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+    // /loop on an interval: between rounds rift is idle and the reply is
+    // ready to read.
+    app.loop_state = Some(LoopState {
+        body: "check the build".into(),
+        every: Some(Duration::from_secs(3600)),
+        next_at: Instant::now() + Duration::from_secs(3600),
+        runs: 1,
+    });
+    app.begin_turn();
+    app.handle_agent_event(turn_done(1));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::TurnDone));
+}
+
+#[test]
+fn only_commands_that_ran_a_while_notify() {
+    let mut app = app_away(crate::notify::NotifyMode::Auto);
+
+    // An instant command (/help, a picker opening).
+    app.begin_turn();
+    app.handle_ui_effect(UiEffect::Done("ready".into()));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+    assert!(!app.busy);
+
+    // rift's own follow-up with no turn clock: the reload after /config edit.
+    app.handle_ui_effect(UiEffect::Done("config reloaded".into()));
+    assert_eq!(app.notify.poll(Instant::now()), None);
+
+    // A command that took minutes (/swarm, /compact).
+    app.begin_turn();
+    app.turn_started = Instant::now().checked_sub(Duration::from_secs(120));
+    assert!(
+        app.turn_started.is_some(),
+        "host clock too young for the test"
+    );
+    app.handle_ui_effect(UiEffect::Done("race finished".into()));
+    assert_eq!(app.notify.poll(Instant::now()), Some(Reason::CommandDone));
+}

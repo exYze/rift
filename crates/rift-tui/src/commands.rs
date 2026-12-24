@@ -97,6 +97,9 @@ pub struct CmdCx {
     /// The ADDRESSABLE model name (provider prefix intact) — what /fork
     /// relaunches with; updated on /model switches.
     pub model_addr: String,
+    /// Notification mode + the terminal focus the UI loop last saw: shown
+    /// by /config, and /config reload applies an edited `notify` through it.
+    pub notify: crate::notify::NotifyHandle,
 }
 
 /// (name, argument hint, one-line description) — the single source of truth
@@ -171,7 +174,10 @@ fn help_text() -> String {
          paste: Ctrl+V or right-click drops the clipboard into the input — text at the cursor, an image \
          staged as an attachment\n\
          @path in a prompt attaches a file outline; @photo.png attaches the image itself \
-         (vision models) — Tab completes either",
+         (vision models) — Tab completes either\n\
+         notifications: when a turn ends or rift is waiting on an approval or an answer while its \
+         terminal is unfocused, it rings the bell and posts a desktop notification (OSC 9) — \
+         \"notify\": \"auto\" | \"always\" | \"off\" in the user config",
     );
     out
 }
@@ -1744,9 +1750,10 @@ fn cmd_config(
                 ),
             }
             out.push_str(&format!(
-                "\n\nruntime: approval {}, {} user deny pattern(s)\nedit with /config edit (permissions hot-reload; MCP changes need a restart)",
+                "\n\nruntime: approval {}, {} user deny pattern(s)\n{}\nedit with /config edit (permissions and notify hot-reload; MCP changes need a restart)",
                 if agent.ctx().approval_enabled() { "ON" } else { "off" },
                 agent.ctx().user_deny_patterns().len(),
+                cx.notify.describe(),
             ));
             let _ = fx.send(UiEffect::Out(Kind::Info, out.trim().into()));
             Ok("config shown".into())
@@ -1806,6 +1813,7 @@ fn cmd_config(
                 .set_bash_wrapper(config.permissions.bash_wrapper.clone());
             agent.ctx().set_search_url(config.search_url.clone());
             crate::app::set_config_editor(config.editor.clone());
+            cx.notify.set_mode(config.notify.unwrap_or_default());
             agent
                 .ctx()
                 .set_approval(config.permissions.approve_effective());
@@ -2340,6 +2348,7 @@ mod share_tests {
             host: "http://unused:11434".into(),
             providers: Default::default(),
             model_addr: "kimi/kimi-for-coding".into(),
+            notify: Default::default(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         cmd_model("", &mut agent, &mut cx, &tx).await.unwrap();
