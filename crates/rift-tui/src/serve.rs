@@ -468,21 +468,15 @@ pub async fn run_serve(
                         }
                     }
                 }
-                // Same semantics as the TUI's /undo: revert the write/edit
-                // journal's most recent turn; conversation stays intact.
+                // Same semantics as the TUI's /undo: revert the most recent
+                // turn that changed files (from its snapshot, else the
+                // write/edit journal); conversation stays intact.
                 ServeCmd::Undo => {
-                    let ev = match agent.ctx().undo_last_turn() {
+                    let ev = match agent.ctx().restore_last_turn() {
                         Ok(restored) if restored.is_empty() => AgentEvent::Warning(
-                            "nothing to undo (only write/edit tool changes are tracked)".into(),
+                            crate::commands::nothing_to_undo(agent.ctx()).into(),
                         ),
-                        Ok(restored) => {
-                            let mut out = String::from("restored to pre-turn state:\n");
-                            for p in &restored {
-                                out.push_str(&format!("  {}\n", p.display()));
-                            }
-                            out.push_str("(note: changes made via bash are not tracked)");
-                            AgentEvent::Info(out)
-                        }
+                        Ok(restored) => AgentEvent::Info(restored.undo_report()),
                         Err(e) => AgentEvent::Warning(format!("undo failed: {e:#}")),
                     };
                     let _ = turn_ev.send(ev);

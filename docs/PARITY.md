@@ -13,7 +13,7 @@ better task success (150/150 vs 149/150).
 
 | area | rift | opencode | notes |
 |---|---|---|---|
-| Sessions | resume/continue, fork, rewind (files+conversation), undo, named saves, picker, autosave | resume/fork, snapshots+revert, undo/redo | rift's `/rewind` restores files *and* conversation |
+| Sessions | resume/continue, fork, rewind (files+conversation), undo, named saves, picker, autosave | resume/fork, snapshots+revert, undo/redo | rift's `/rewind` restores files *and* conversation; since full-tree snapshots (shadow git repo) both sides also revert shell-made changes. opencode has redo; rift prints the pre-restore snapshot id instead |
 | Context management | two-stage compaction, calibrated token estimator, hydrate-on-demand reads, explicit num_ctx | auto-compaction (`compaction.auto/prune`) | rift's is the benchmarked differentiator |
 | Subagents | concurrent `agent` tool, model roles, personas (`.rift/agents/*.md`), background tasks | task tool, agent definitions, subagent depth | comparable; rift adds cross-model roles |
 | Parallel exploration | **WarpDrive**: worktree racing, judge, side-by-side merge TUI | not shipped (worktrees not wired into desktop; community plugins) | rift ahead |

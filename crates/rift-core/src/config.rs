@@ -111,6 +111,14 @@ pub struct Config {
     /// enabled with the built-in registry.
     #[serde(default)]
     pub lsp: Option<crate::lsp::LspSetting>,
+    /// Working-tree snapshots behind `/undo` and `/rewind` (see
+    /// crate::snapshot): each turn's file changes — bash-made ones included
+    /// — are recorded in a shadow git repository under the user data dir.
+    /// Absent = on when the working directory is inside a git repository
+    /// and git is installed; `false` turns them off (the write/edit journal
+    /// remains); `true` also enables them outside a git repository.
+    #[serde(default)]
+    pub snapshots: Option<bool>,
     #[serde(default)]
     pub mcp: HashMap<String, McpServerConfig>,
     /// MCP servers that came from the *project* file. Kept separate because
@@ -376,6 +384,24 @@ impl Config {
         }
         if p.search_url.is_some() {
             self.search_url = p.search_url;
+        }
+        // Snapshots are the user's safety net for /undo and /rewind, so a
+        // project gets the tighten-only treatment: it may turn them ON where
+        // the user expressed no preference (a non-git directory), never off,
+        // and never against what the user config says. A cloned repo must
+        // not be able to quietly remove the way back from what a turn does.
+        match (self.snapshots, p.snapshots) {
+            (None, Some(true)) => self.snapshots = Some(true),
+            (None, Some(false)) => warnings.push(
+                "project .rift.json 'snapshots: false' ignored — a project may turn snapshots \
+                 on, never off; set it in the user config"
+                    .into(),
+            ),
+            (Some(user), Some(project)) if user != project => warnings.push(format!(
+                "project .rift.json 'snapshots: {project}' ignored — your user config sets \
+                 snapshots to {user}"
+            )),
+            _ => {}
         }
         if p.typesafe.is_some() {
             warnings.push(
@@ -1026,6 +1052,47 @@ mod tests {
 
     // A project file must never be able to point TypeSafe credentials at a
     // host it chooses — that would hand the user's API key to a cloned repo.
+    // Snapshots are what lets /undo put a turn's changes back. A cloned
+    // repo's .rift.json may switch them on where the user said nothing; it
+    // may not switch them off, and it never overrides the user config.
+    #[test]
+    fn project_can_turn_snapshots_on_but_never_off() {
+        let merged = |user: &str, project: &str| {
+            let mut user: Config = serde_json::from_str(user).unwrap();
+            let project: Config = serde_json::from_str(project).unwrap();
+            let mut warnings = vec![];
+            user.merge_project(project, &mut warnings);
+            (user.snapshots, warnings)
+        };
+
+        // On, where the user expressed no preference: honored, silently.
+        let (snapshots, warnings) = merged("{}", r#"{"snapshots": true}"#);
+        assert_eq!(snapshots, Some(true));
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Off from a project: ignored, with a warning. The default stays.
+        let (snapshots, warnings) = merged("{}", r#"{"snapshots": false}"#);
+        assert_eq!(snapshots, None);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("snapshots"), "{warnings:?}");
+        let (snapshots, warnings) = merged(r#"{"snapshots": true}"#, r#"{"snapshots": false}"#);
+        assert_eq!(snapshots, Some(true));
+        assert_eq!(warnings.len(), 1);
+
+        // The user's own "off" is theirs too: a project does not undo it.
+        let (snapshots, warnings) = merged(r#"{"snapshots": false}"#, r#"{"snapshots": true}"#);
+        assert_eq!(snapshots, Some(false));
+        assert_eq!(warnings.len(), 1);
+
+        // Agreement, or no project value: nothing changes, nothing warns.
+        let (snapshots, warnings) = merged(r#"{"snapshots": false}"#, r#"{"snapshots": false}"#);
+        assert_eq!(snapshots, Some(false));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (snapshots, warnings) = merged(r#"{"snapshots": true}"#, "{}");
+        assert_eq!(snapshots, Some(true));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
     #[test]
     fn project_cannot_supply_typesafe_credentials() {
         let mut user: Config = serde_json::from_str(
