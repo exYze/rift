@@ -362,10 +362,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
             // clipboard escape, neither moves the cursor, so the frame
             // stays intact.
             if let Some(reason) = app.notify.poll(Instant::now()) {
-                use std::io::Write;
-                let mut out = stdout();
-                let _ = out.write_all(app.notify.render(reason).as_bytes());
-                let _ = out.flush();
+                crate::notify::emit(&mut stdout(), &app.notify.render(reason));
             }
 
             if !event::poll(Duration::from_millis(16))? {

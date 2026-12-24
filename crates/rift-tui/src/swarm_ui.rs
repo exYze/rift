@@ -442,10 +442,7 @@ pub async fn run_swarm_tui(
         // Bell + desktop notification for a finished race, if the mode and
         // the terminal's focus say the user isn't looking.
         if let Some(reason) = notifier.poll(std::time::Instant::now()) {
-            use std::io::Write;
-            let mut out = stdout();
-            let _ = out.write_all(notifier.render(reason).as_bytes());
-            let _ = out.flush();
+            crate::notify::emit(&mut stdout(), &notifier.render(reason));
         }
 
         if !event::poll(Duration::from_millis(33))? {

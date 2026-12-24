@@ -183,6 +183,38 @@ fn in_tmux() -> bool {
     std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
 }
 
+/// Does the terminal interpret escape sequences at all? Everywhere except a
+/// legacy Windows console without virtual-terminal processing — the same
+/// probe crossterm uses before it writes an ANSI code there.
+fn takes_escape_sequences() -> bool {
+    #[cfg(windows)]
+    {
+        ratatui::crossterm::ansi_support::supports_ansi()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// What to write for a rendered notification: all of it, or — on a console
+/// that would print an OSC as literal text over the TUI — only the bell,
+/// which every console understands.
+fn terminal_bytes(seq: &str, escapes: bool) -> &str {
+    if escapes {
+        seq
+    } else {
+        "\x07"
+    }
+}
+
+/// Write a rendered notification ([`sequence`]) to the terminal. Failures
+/// are ignored: a notification is never worth an error.
+pub fn emit(out: &mut impl std::io::Write, seq: &str) {
+    let _ = out.write_all(terminal_bytes(seq, takes_escape_sequences()).as_bytes());
+    let _ = out.flush();
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Shared {
     mode: NotifyMode,
@@ -346,7 +378,7 @@ impl Startup {
     /// stderr, where those prompts go — and only when stderr is the
     /// terminal, so a redirected log never collects escape sequences.
     pub fn prompt_waiting(&self) {
-        use std::io::{IsTerminal, Write};
+        use std::io::IsTerminal;
         let since_input = Some(self.last_input.get().elapsed());
         if !should_notify(self.mode, TermFocus::Unknown, since_input) {
             return;
@@ -356,8 +388,7 @@ impl Startup {
             return;
         }
         let text = message(Reason::Trust, &self.label);
-        let _ = err.write_all(sequence(&text, in_tmux()).as_bytes());
-        let _ = err.flush();
+        emit(&mut err, &sequence(&text, in_tmux()));
     }
 
     /// The user answered a startup prompt: they are here, so the next
@@ -694,5 +725,16 @@ mod tests {
         // Whatever the environment (tmux or not), the only BELs are the OSC
         // terminator and the bell itself.
         assert_eq!(seq.matches('\x07').count(), 2, "{seq:?}");
+    }
+
+    #[test]
+    fn a_console_without_escape_support_gets_only_the_bell() {
+        let seq = sequence("rift: turn finished", false);
+        assert_eq!(terminal_bytes(&seq, true), seq);
+        assert_eq!(terminal_bytes(&seq, false), "\x07");
+        // emit writes one or the other, whole, and nothing else.
+        let mut out = Vec::new();
+        emit(&mut out, &seq);
+        assert!(out == seq.as_bytes() || out == b"\x07", "{out:?}");
     }
 }
