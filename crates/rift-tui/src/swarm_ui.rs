@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout};
@@ -28,6 +28,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::{diff_kind, Kind, Pane};
+use crate::notify::{Notifier, NotifyHandle, NotifyMode, Reason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -75,7 +76,7 @@ impl SwarmApp {
                 let args: String = args.chars().take(120).collect();
                 c.log.push_line(Kind::Tool, format!("→ {name} {args}"));
             }
-            AgentEvent::EditDiff { path, diff } => {
+            AgentEvent::EditDiff { path, diff, .. } => {
                 c.log
                     .push_line(Kind::Tool, format!("✎ {path} ({} diff lines)", diff.len()));
             }
@@ -315,11 +316,15 @@ pub async fn run_swarm_tui(
     candidates: Vec<Candidate>,
     task: String,
     judge: JudgeSetup,
+    notify: NotifyMode,
 ) -> Result<()> {
     let JudgeSetup {
         model: judge,
         typesafe,
     } = judge;
+    // A race is the longest wait rift has: signal its end the same way the
+    // chat TUI signals a finished turn (see crate::notify).
+    let mut notifier = Notifier::new(NotifyHandle::new(notify), swarm.root());
     let swarm = Arc::new(swarm);
     let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
     let cancel = CancellationToken::new();
@@ -360,11 +365,17 @@ pub async fn run_swarm_tui(
 
     let mut terminal = ratatui::init();
     let _ = execute!(stdout(), EnableMouseCapture);
+    // Focus reports tell the notifier whether anyone is looking; not asked
+    // for when notifications are off.
+    if notifier.wants_focus_reports() {
+        let _ = execute!(stdout(), EnableFocusChange);
+    }
     // ratatui's panic hook restores raw mode/alt screen only; also turn off
-    // mouse capture so a panic doesn't leave the shell spewing mouse escapes.
+    // mouse capture and focus reporting so a panic doesn't leave the shell
+    // spewing mouse escapes or ^[[I / ^[[O on every window switch.
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableFocusChange);
         prev_hook(info);
     }));
 
@@ -401,6 +412,11 @@ pub async fn run_swarm_tui(
                 }
                 Err(e) => app.message = format!("race task failed: {e}"),
             }
+            // With a judge still to come, the verdict is the moment worth
+            // a notification; without one, this is.
+            if judge_handle.is_none() {
+                notifier.request(Reason::RaceDone);
+            }
             needs_redraw = true;
         }
         // Judge finished? Surface the verdict once.
@@ -410,6 +426,7 @@ pub async fn run_swarm_tui(
                 Ok(Err(e)) => app.message = format!("judge failed: {e:#}"),
                 Err(e) => app.message = format!("judge task failed: {e}"),
             }
+            notifier.request(Reason::RaceDone);
             needs_redraw = true;
         }
 
@@ -422,12 +439,20 @@ pub async fn run_swarm_tui(
         if app.quit {
             break Ok(());
         }
+        // Bell + desktop notification for a finished race, if the mode and
+        // the terminal's focus say the user isn't looking.
+        if let Some(reason) = notifier.poll(std::time::Instant::now()) {
+            crate::notify::emit(&mut stdout(), &notifier.render(reason));
+        }
 
         if !event::poll(Duration::from_millis(33))? {
             continue;
         }
         match event::read()? {
+            Event::FocusGained => notifier.focus_changed(true),
+            Event::FocusLost => notifier.focus_changed(false),
             Event::Key(key) if key.kind == KeyEventKind::Press => {
+                notifier.user_input(std::time::Instant::now());
                 needs_redraw = true;
                 match key.code {
                     KeyCode::Char('q') => app.quit = true,
@@ -531,7 +556,7 @@ pub async fn run_swarm_tui(
         }
     };
 
-    let _ = execute!(stdout(), DisableMouseCapture);
+    let _ = execute!(stdout(), DisableMouseCapture, DisableFocusChange);
     ratatui::restore();
     cancel.cancel();
     if let Some(handle) = race_handle {

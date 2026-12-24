@@ -109,9 +109,13 @@ pub enum AgentEvent {
     Plan(Vec<crate::tools::PlanItem>),
     /// A write/edit was applied: the file and a capped ± preview of the
     /// change, so frontends can render a red/green diff in the transcript.
+    /// `old`/`new` are the full before/after text (`old` None = the file
+    /// was created) for frontends that render their own diff.
     EditDiff {
         path: String,
         diff: Vec<String>,
+        old: Option<String>,
+        new: String,
     },
     /// A delegated sub-agent (the `task` tool) started. `tag` names its
     /// lane for frontends that group per-agent activity ("agent 1" for
@@ -264,11 +268,18 @@ pub struct Agent {
     /// message — @-mentioned images and --attach files land here.
     pending_images: Vec<String>,
     /// Checkpoint per turn: (ctx turn number, message index of the turn's
-    /// user message). /rewind pops these to restore files (via the edit
-    /// journal) and truncate the conversation together.
+    /// user message). /rewind pops these to restore files (from the turn
+    /// snapshots, else the edit journal) and truncate the conversation
+    /// together.
     turn_marks: Vec<(u64, usize)>,
     /// Mid-turn user input (see InputQueue); shared with the frontend.
     queue: InputQueue,
+    /// The running turn's start snapshot of the working tree, still being
+    /// taken — awaited before the first tool call (see tools/checkpoint.rs).
+    pending_snapshot: Option<crate::tools::PendingSnapshot>,
+    /// The running turn reached a tool call — only then can it have changed
+    /// files, and only then is an end snapshot worth taking.
+    turn_ran_tools: bool,
 }
 
 impl Agent {
@@ -291,6 +302,8 @@ impl Agent {
             pending_images: vec![],
             turn_marks: vec![],
             queue: InputQueue::default(),
+            pending_snapshot: None,
+            turn_ran_tools: false,
         }
     }
 
@@ -305,11 +318,12 @@ impl Agent {
         self.turn_marks.len()
     }
 
-    /// Rewind `n` turns: restore every file the write/edit tools touched in
-    /// those turns (bash-made changes are outside the journal) and truncate
-    /// the conversation to just before the first rewound turn. Returns the
-    /// restored paths.
-    pub fn rewind(&mut self, n: usize) -> Result<Vec<std::path::PathBuf>> {
+    /// Rewind `n` turns: restore the files those turns changed and truncate
+    /// the conversation to just before the first rewound turn. With turn
+    /// snapshots (see tools/checkpoint.rs) that is everything the turns
+    /// changed, bash-made changes included; without them, what the
+    /// write/edit tools touched. Returns what was restored, and how.
+    pub fn rewind(&mut self, n: usize) -> Result<crate::tools::Restore> {
         if n == 0 {
             anyhow::bail!("rewind how far? /rewind <n> with n >= 1");
         }
@@ -320,7 +334,7 @@ impl Agent {
             );
         }
         let (turn, msg_index) = self.turn_marks[self.turn_marks.len() - n];
-        let restored = self.ctx.undo_to_turn(turn.saturating_sub(1))?;
+        let restored = self.ctx.restore_to_turn(turn.saturating_sub(1))?;
         self.messages.truncate(msg_index.min(self.messages.len()));
         self.turn_marks.truncate(self.turn_marks.len() - n);
         self.interrupted = false;
@@ -497,6 +511,67 @@ impl Agent {
         tx: &UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Result<TurnStats> {
+        let outcome = self.run_turn_inner(user_input, tx, cancel).await;
+        // However the turn ended — answer, error, Esc — close its working-
+        // tree checkpoint, so /undo and /rewind know what it changed.
+        self.close_turn_snapshot().await;
+        outcome
+    }
+
+    /// The turn's start snapshot must be in before anything can change a
+    /// file. It has been running since the turn began, alongside the
+    /// model's reply, so this rarely waits — and never long: past
+    /// `ToolCtx::snapshot_wait` the tools go ahead without it, and the turn
+    /// is left to the edit journal. (The late snapshot may see the tree
+    /// mid-turn, so it cannot serve as this turn's start; it still warms
+    /// the index.)
+    async fn settle_turn_snapshot(
+        &mut self,
+        tx: &UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) {
+        if let Some(mut pending) = self.pending_snapshot.take() {
+            let wait = self.ctx.snapshot_wait();
+            let joined = tokio::select! {
+                biased;
+                // Esc: no tool of this turn runs any more, so it changes
+                // nothing and needs no snapshot.
+                _ = cancel.cancelled() => return,
+                joined = tokio::time::timeout(wait, &mut pending.done) => joined,
+            };
+            match joined {
+                Ok(Ok(Ok(start))) => self.ctx.record_turn_start(pending.turn, start),
+                Ok(_) => {}
+                Err(_) => self.ctx.note_snapshot_not_ready(),
+            }
+        }
+        self.turn_ran_tools = true;
+        if let Some(note) = self.ctx.take_snapshot_note() {
+            let _ = tx.send(AgentEvent::Warning(note));
+        }
+    }
+
+    /// End of turn: record what it changed. Runs after the turn's Done
+    /// event, so a note goes out on the session-wide channel.
+    async fn close_turn_snapshot(&mut self) {
+        // A start snapshot nobody waited for is not needed any more.
+        self.pending_snapshot = None;
+        if self.turn_ran_tools {
+            self.ctx.end_turn_snapshot().await;
+        } else {
+            self.ctx.record_idle_turn();
+        }
+        if let Some(note) = self.ctx.take_snapshot_note() {
+            self.ctx.bg().emit(AgentEvent::Warning(note));
+        }
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        user_input: &str,
+        tx: &UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<TurnStats> {
         // After an Esc-cancelled turn, tell the model the interruption was
         // deliberate — the abandoned task must not be resumed on its own.
         let user_input: String = if std::mem::take(&mut self.interrupted) {
@@ -516,6 +591,11 @@ impl Agent {
         self.messages.push(user_msg);
         self.ctx.begin_turn();
         self.turn_marks.push((self.ctx.current_turn(), mark_index));
+        // The file side of the same checkpoint: snapshot the working tree as
+        // this turn finds it. Started now so it overlaps the model's first
+        // reply; nothing can change a file until a tool runs.
+        self.turn_ran_tools = false;
+        self.pending_snapshot = self.ctx.begin_turn_snapshot();
         const REWIND_KEEP: usize = 20;
         if self.turn_marks.len() > REWIND_KEEP {
             let drop = self.turn_marks.len() - REWIND_KEEP;
@@ -804,6 +884,9 @@ impl Agent {
                 return Ok(stats);
             }
             used_tools = true;
+            if !self.turn_ran_tools {
+                self.settle_turn_snapshot(tx, cancel).await;
+            }
 
             for call in tool_calls {
                 let requested_name = call.function.name.clone();
@@ -912,11 +995,13 @@ impl Agent {
                     let _ = tx.send(AgentEvent::Plan(self.ctx.plan_snapshot()));
                 }
                 if ok && matches!(canonical.as_str(), "write" | "edit") {
-                    if let Some((path, diff)) = self.ctx.take_last_diff() {
-                        if !diff.is_empty() {
+                    if let Some(edit) = self.ctx.take_last_edit() {
+                        if !edit.diff.is_empty() {
                             let _ = tx.send(AgentEvent::EditDiff {
-                                path: path.display().to_string(),
-                                diff,
+                                path: edit.path.display().to_string(),
+                                diff: edit.diff,
+                                old: edit.old,
+                                new: edit.new,
                             });
                         }
                     }

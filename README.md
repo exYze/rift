@@ -87,10 +87,33 @@ File/Selection to Prompt").
 
 See [vscode/README.md](vscode/README.md) for install and settings.
 
-Building your own integration (Neovim, JetBrains, anything that can spawn
-a process)? `rift --serve` speaks a versioned line-JSON protocol —
+Building your own integration (anything that can spawn a process)?
+`rift --serve` speaks a versioned line-JSON protocol —
 [docs/SERVE.md](docs/SERVE.md) is the contract, and
-`scripts/serve_client.py` is a minimal reference client.
+`scripts/serve_client.py` is a minimal reference client. Editors that
+already speak ACP need no integration at all — see the next section.
+
+## Zed, JetBrains and other ACP editors
+
+`rift acp` runs rift as an [Agent Client Protocol](https://agentclientprotocol.com)
+agent on stdio, so any editor with ACP support drives it with no
+rift-specific extension: streamed replies and thinking, tool activity,
+diffs to review before they are written, approval prompts, plans,
+cancellation and saved sessions — under the same permission rules as the
+terminal. In Zed, add it as a custom agent in your settings:
+
+```json
+{
+  "agent_servers": {
+    "rift": { "type": "custom", "command": "rift", "args": ["acp"], "env": {} }
+  }
+}
+```
+
+JetBrains setup, what is and isn't implemented, and troubleshooting are in
+[docs/ACP.md](docs/ACP.md). ACP mode is new: it has a conformance suite
+and was checked against the protocol's published schema, but has not yet
+been tried in each editor — reports welcome.
 
 ## Desktop app
 
@@ -170,6 +193,69 @@ bonus, never an error. `/lsp` shows detected languages and server status.
 Server commands load from the user config only — a project `.rift.json` may
 only set `"lsp": false`.
 
+## Snapshots
+
+`/undo` and `/rewind` put back everything a turn changed — files a `bash`
+command modified, deleted or created, not only what the write/edit tools
+touched. When a turn starts (and again when it ends, if it ran a tool) rift
+records the working tree in a shadow git repository of its own under
+`~/.local/share/rift/snapshots/`. Your repository is not involved: nothing is
+written to the project's `.git`, and your index, HEAD, refs, stash, hooks and
+git config play no part. A snapshot is two short git calls (about 60 ms on
+this repository); the one at the start of a turn runs alongside the model's
+first reply, and a project's very first snapshot, which hashes every file,
+is built in the background at startup.
+
+- **On by default** when the working directory is inside a git repository
+  and `git` is installed. Wherever there is no snapshot — git missing,
+  snapshots off, a turn whose snapshot failed or was not ready when its
+  first tool call came (a turn waits at most 3 seconds for one) — `/undo`
+  and `/rewind` fall back to the write/edit journal, and their output says
+  which of the two did the restoring.
+- **Ignore rules apply** (`.gitignore`, `.git/info/exclude`, your global
+  excludes file): `target/`, `node_modules/` and the like are never copied
+  and never touched by a restore. Files your repository tracks in spite of
+  an ignore rule are covered. `.rift/`, other version-control directories
+  (`.hg/`, `.svn/`, `.jj/`, `.sl/`) and the contents of nested repositories
+  and submodules are left out.
+- **Only what the rewound turns changed is restored** — each path goes back
+  to how it was when the first of those turns started. Edits you made by
+  hand between turns stay. A file is deleted only if a rewound turn created
+  it, and a restore that would have to destroy something no snapshot holds
+  (an ignored file that took a deleted file's name, say) leaves that path
+  alone and reports it.
+- **Byte-exact**: no line-ending, encoding or filter conversion, whatever
+  your git config or `.gitattributes` asks for.
+- **A way back**: every restore first snapshots the state it replaces and
+  prints the id — `git --git-dir <store> show <id>:<file>` reads a file out
+  of it.
+- **Bounded**: a project with more than 50,000 files or 1 GB outside its
+  ignore rules is not snapshotted, and a snapshot that overruns its time
+  budget turns the feature off for the session — one note either way.
+  Unreferenced snapshot data is pruned after 14 days, a project's store is
+  capped at 2 GB, and the stores of projects not opened for 30 days are
+  removed.
+
+One limit follows from how this works: a snapshot sees the tree, not who
+changed it. Whatever else writes to the project *while a turn is running* —
+your editor, a file watcher, a second rift session — is recorded as part of
+that turn and goes back with it. Changes made while no turn runs (by hand,
+by a background task that outlives its turn) belong to no turn and are never
+reverted. Empty directories are not recorded, and symlinks and the read-only
+attribute are not reproduced on Windows.
+
+```json
+{"snapshots": false}
+```
+
+`false` turns snapshots off; `true` also enables them in a directory that
+is not a git repository (the working directory becomes the root — a home
+directory or a filesystem root is refused).
+
+This is a user-config setting. A project `.rift.json` may turn snapshots on
+where your user config says nothing, never off, and it never overrides your
+own setting: a cloned repo cannot remove the way back from what a turn does.
+
 ## Usage
 
 ```sh
@@ -221,8 +307,8 @@ Env vars: `RIFT_HOST`, `RIFT_MODEL`. Flags: `--num-ctx` (default 32768), `--max-
 | `/tools` · `/mcp` · `/permissions` | what the model can call, MCP server status, permission rules + approval state. `/permissions add\|remove <allow\|ask\|deny> <Tool(pattern)>` edits the rules live — `Bash(git push *)`, `Edit(src/**)`, `Read(~/.ssh/**)` |
 | `/swarm <task> [--models a,b] [--judge m] [--explore]` | WarpDrive race without leaving the chat — models may span providers; the optional judge scores the diffs and recommends a winner. `--judge jev` (or `typesafe/jev-latest`) referees with a TypeSafe System One model instead: only candidates that actually changed something are offered as options, so the pick is always a real candidate, and it arrives with a calibrated confidence |
 | `/merge <name> [--cleanup]` | apply a swarm candidate's patch |
-| `/undo` | revert the last turn's write/edit changes |
-| `/rewind [n]` | checkpoint restore: rewind n turns (default 1) — write/edit changes AND the conversation roll back together (up to 20 turns; bash-made changes are outside the journal) |
+| `/undo` | revert the last turn's file changes — everything the turn changed, `bash`-made changes included, when [snapshots](#snapshots) are on; otherwise its write/edit changes |
+| `/rewind [n]` | checkpoint restore: rewind n turns (default 1) — files AND the conversation roll back together (up to 20 turns). With [snapshots](#snapshots) that is every file those turns modified, deleted or created, whichever tool did it; without, the write/edit changes |
 | `/remember [fact]` | save a durable fact to project memory (`.rift/memory.md`, loaded into the system prompt every session); bare shows the memory. The model saves its own learnings with its `remember` tool |
 | `/search [url\|off]` | show or set the SearXNG endpoint powering the model's `web_search` tool (probed before adoption, persisted to the user config; also `"search_url"` in JSON) |
 | `/deep-research <question>` | research workflow: fan out `web_search` queries across angles, delegate source-reading to concurrent sub-agents (`fetch` + verbatim quotes), cross-check claims across sources, and synthesize a cited markdown report with a numbered source list |
@@ -275,15 +361,55 @@ Three lists of `Tool(pattern)` rules with precedence **deny > ask > allow > the 
 - **`ask`** — always prompts while approval mode is on, even where a broad `allow` rule would cover it (`Bash(git push *)`). In a run with no interactive user, an ask rule denies. YOLO/auto-approve is all-or-nothing and suppresses these too — put anything that must hold regardless of mode in `deny`.
 - **`allow`** — skips the approval prompt when approval mode is on. User config only; grown automatically by the "always allow" choices on prompts.
 
-A bare tool name (`Fetch`) matches every use. `Edit(...)` covers both the edit and write tools; `Read(...)` covers every file-reading tool; `Write(...)` scopes to just writes. Path patterns match relative and absolute paths (`*` stays in one directory, `**` crosses, `~/` expands); bash patterns are flat globs matched against every chained segment — `git status && curl evil` still prompts when only `git status` is allowed. Manage them with `/permissions add|remove <allow|ask|deny> <rule>` or in the config (hot-reloads via `/config edit`). The legacy `bash_allow`/`bash_deny` glob lists still load, folded in as `Bash(...)` rules. The built-in deny list (sudo, rm -rf /, …) is always enforced.
+A bare tool name (`Fetch`) matches every use. `Edit(...)` covers both the edit and write tools; `Read(...)` covers every file-reading tool; `Write(...)` scopes to just writes. Path patterns match relative and absolute paths (`*` stays in one directory, `**` crosses, `~/` expands); bash patterns are flat globs matched against every chained segment — `git status && curl evil` still prompts when only `git status` is allowed. Manage them with `/permissions add|remove <allow|ask|deny> <rule>` or in the config (hot-reloads via `/config edit`). The legacy `bash_allow`/`bash_deny` glob lists still load, folded in as `Bash(...)` rules. The built-in deny list (sudo, rm -rf /, …) is always enforced. Deny and ask path rules also cover the copies of your files inside rift's own worktrees (`.rift/worktrees/<name>/`, where `/swarm` candidates run): `Read(secrets/**)` blocks `.rift/worktrees/<name>/secrets/` from the main session, and blocks the main tree's `secrets/` for an agent working inside a worktree. Allow rules are not extended this way.
+
+### Built-in sandbox
+
+`"permissions": {"sandbox": "workspace"}` confines the commands rift runs with the operating system's own sandbox: they can **read** everything they could before, but **create, change or delete files** only inside the project (the directory rift was started in), the temp directories (`/tmp`, `/var/tmp`, `$TMPDIR`; `/dev/shm` on Linux) and the usual device nodes. A model that runs `rm -rf ~/Documents` or appends to `~/.bashrc` is refused by the kernel, in YOLO mode and headless runs too. It is **off by default** — nothing changes until you set it.
+
+| | |
+|---|---|
+| **Linux** | [Landlock](https://docs.kernel.org/userspace-api/landlock.html), applied to the child process only (rift itself is never restricted). Needs kernel 6.2+ with Landlock enabled (ABI 3, the first that can also deny truncation); no root, no extra packages, works in the static musl builds. |
+| **macOS** | `/usr/bin/sandbox-exec` with a generated Seatbelt profile. |
+| **Windows** | Not supported — use the [sandbox wrapper](#sandbox-wrapper) below with WSL or Docker. |
+
+- **It fails closed.** If the sandbox is on and cannot be enforced — Windows, a kernel without Landlock, a container that filters the Landlock syscalls — the command is **not run** and the model gets a tool error saying why. rift never falls back to running it unsandboxed.
+- **What is confined:** the `bash` tool (foreground and `run_in_background`), `post_edit` hooks and plugin subprocess tools — in the session, its sub-agents and `/swarm` candidates (each confined to its own worktree).
+- **`"sandbox_network": false`** additionally blocks all network access (every socket, loopback included) for those commands. macOS only: Landlock can filter TCP but not UDP or other sockets, which is not a network block, so on Linux this setting is refused (commands do not run) rather than half-applied.
+- **`"sandbox_writable": ["~/.cargo", "~/.cache/go-build"]`** opens extra directories for writing — build tools keep caches outside the project. User config only; entries are absolute or `~/` paths.
+- **A project `.rift.json` can turn the sandbox on, never off.** `"sandbox": "off"`, `"sandbox_network": true` and `sandbox_writable` in a project file are ignored with a warning when they would loosen your user config.
+- **`/permissions` shows the truth:** the mode, what enforces it on this machine, the writable directories, or why it is unavailable. With the sandbox on, every start (headless `-p` and `--serve` included) also prints that state to stderr.
+
+What it does **not** do — this is damage limitation for a model's shell commands, not a jail for hostile code:
+
+- **On Linux, a file's permissions and timestamps are not protected.** Landlock controls creating, deleting, renaming and writing to files; it has nothing for `chmod`, `chown`, timestamps or extended attributes. A confined command cannot alter or remove your files outside the project, but it can still `chmod` them. (On macOS, Seatbelt's write rule covers these.)
+- **Reads are not restricted.** A confined command can still read `~/.ssh`; `Read(...)` deny rules bind rift's own file tools, not what a shell command reads. On Linux the network is not restricted either, so a command can still send what it reads somewhere.
+- **rift's own `write`/`edit` tools are not sandboxed** — they run inside rift, governed by the permission rules and approval mode above. Add `deny` rules for the paths they must never touch (`Edit(~/.ssh/**)`, `Edit(~/.config/**)`).
+- **MCP servers and LSP servers are not confined.** They are long-lived processes started outside the shell path (and their launchers write caches outside the project). A language server may run project code — rust-analyzer runs build scripts — so set `"lsp": false` for a repo you do not trust.
+- **Everything inside the project stays writable**, including `.git/hooks`, `.git/config` and build scripts — so what a command plants there runs unconfined the next time you, or anything outside the sandbox (rift's own `git` calls included), run git or the build.
+- **Processes outside the sandbox can be asked to do things:** a reachable Docker socket, `systemd-run --user`, or `ssh localhost` runs code that is not confined. Signals to your other processes are not blocked.
+- In a git *worktree*, git's metadata lives outside the directory, so `git add`/`git commit` fail inside the sandbox unless the main repo's `.git` is listed in `sandbox_writable`. (`/swarm` candidates work in worktrees: rift collects their changes itself, but a candidate's own `git add`/`git commit` fail.)
+- On Linux, confined commands run with `no_new_privs`, so setuid programs (`sudo`, `ping` on some distros) do not gain privileges inside.
+
+If `bash_wrapper` is also set, **the wrapper wins** and the built-in sandbox is not applied on top (hooks and plugin tools then run directly, as they always have) — `/permissions` says so. Use one or the other.
 
 ### Sandbox wrapper
 
-`"permissions": {"bash_wrapper": "wsl -e sh -c '{cmd}'"}` routes **every** bash command through a containment tool — WSL, Docker (`docker run --rm -v {cwd}:/w -w /w alpine sh -c '{cmd}'`), firejail, bwrap. rift stays honest about what it is: the deny list and approval prompts are *policy*; real isolation comes from the wrapped tool, which is built for it. `{cmd}` is single-quote-escaped for `sh -c '{cmd}'` forms, `{cwd}` substitutes the project path. User config only (a cloned repo can't re-route your shell), shown in `/permissions`, applies to background tasks and sub-agents too.
+`"permissions": {"bash_wrapper": "wsl -e sh -c '{cmd}'"}` routes **every** bash command through a containment tool — WSL, Docker (`docker run --rm -v {cwd}:/w -w /w alpine sh -c '{cmd}'`), firejail, bwrap. The deny list and approval prompts are *policy*; the wrapper is the stronger alternative to the built-in sandbox above — a container or VM also isolates reads, the network and processes, which the built-in sandbox does not — and the only option on Windows. `{cmd}` is single-quote-escaped for `sh -c '{cmd}'` forms, `{cwd}` substitutes the project path. User config only (a cloned repo can't re-route your shell), shown in `/permissions`, applies to background tasks and sub-agents too.
 
 ### Hooks
 
 `"hooks": {"post_edit": ["cargo check --quiet"]}` runs each command after every successful write/edit. A failing hook's output is appended to the **tool result**, so the model sees broken builds/tests immediately and fixes them in the same turn — verification stops depending on the model remembering to check. Successes just log a `hook ✓` line. Hooks in a project `.rift.json` need one-time trust at startup (they execute automatically; a cloned repo must not get that for free); user-config hooks apply as-is. Sub-agents run the same hooks.
+
+### Notifications
+
+Turns on local models are long, so rift tells you when it needs you. When a turn ends (answer ready, failed, or stopped), when a slash command that ran for a while finishes, or when a prompt starts waiting on you (a write/edit/bash approval, an `ask_user` question), the TUI rings the terminal bell and sends an OSC 9 desktop notification with a fixed message such as `rift: waiting for approval (myproject)`. A `/goal` run or a back-to-back `/loop` notifies once, when it stops — not after every turn (an interval `/loop` notifies after each round) — and the `rift swarm` TUI signals the end of the race the same way. `"notify"` in the **user** config picks when:
+
+- `"auto"` (default) — only while the terminal has reported losing focus. rift turns on the terminal's focus reporting to find out; a terminal that never reports focus changes never notifies in this mode, because rift won't ring at someone who may be watching. `/config` shows whether yours has reported one yet.
+- `"always"` — focused or not, except within a few seconds of your own last key press. For terminals without focus reporting. Also the only mode that can signal the startup trust prompts (project MCP servers, hooks, plugins): they run before the TUI can track focus, and ring only when startup was slow enough for you to have looked away.
+- `"off"` — never.
+
+What you get depends on the terminal. The bell is the portable part, and what it does (a sound, a window or taskbar flash) is the terminal's own setting — `bellStyle` in Windows Terminal, for example. The desktop notification shows in terminals that support OSC 9 notifications: iTerm2, kitty, WezTerm and Ghostty document it. Windows Terminal documents OSC 9 only for its progress-bar and working-directory sub-commands, so expect just the bell there. Inside tmux, `set -g focus-events on` lets `auto` see focus changes and `set -g allow-passthrough on` (tmux 3.3+) lets the desktop notification through. A project `.rift.json` can only make notifications quieter than your setting, never louder. TUI only: `--prompt`, `--serve` and `rift swarm --no-tui` never notify.
 
 ### Agent personas
 
@@ -315,6 +441,8 @@ rift --model openrouter/qwen/qwen3-30b-a3b       # one-off
 ```
 
 Each provider takes a `base_url` (a `/v1` suffix is added if you omit it) and, if the endpoint needs auth, either `api_key_env` (name of an environment variable to read — keeps the secret out of the file) or a literal `api_key`. `/model provider/model` switches providers live within a session; a bare model name always routes to the Ollama `host`.
+
+HTTPS endpoints are verified against your operating system's certificate store plus rift's bundled public roots, so a self-hosted gateway with a certificate from your organization's own CA works as soon as the OS trusts that CA. For a CA the OS doesn't know, set `SSL_CERT_FILE` to a PEM file (or `SSL_CERT_DIR` to a directory of them); rift then reads that instead of the OS store, and public certificates keep working through the bundled roots.
 
 #### Kimi Code subscription
 

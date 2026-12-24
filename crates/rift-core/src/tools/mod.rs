@@ -4,6 +4,7 @@
 //! on local models.
 
 mod bash;
+mod checkpoint;
 mod control;
 mod diff;
 mod fs;
@@ -11,6 +12,8 @@ mod net;
 mod search;
 
 pub use bash::builtin_bash_deny;
+pub(crate) use checkpoint::PendingSnapshot;
+pub use checkpoint::{Mechanism, Restore};
 pub use control::AskUserTool;
 pub use diff::{diff_segments, preview_diff, DiffSegment};
 
@@ -91,6 +94,10 @@ pub struct ToolCtx {
     /// globs folded in). Deny always wins; see crate::permissions.
     rules: std::sync::Arc<std::sync::Mutex<crate::permissions::RuleSet>>,
     journal: std::sync::Arc<std::sync::Mutex<Vec<EditRecord>>>,
+    /// Working-tree snapshots per turn (see tools/checkpoint.rs): what lets
+    /// /undo and /rewind cover bash-made changes. Empty unless a frontend
+    /// called `enable_snapshots`.
+    checkpoints: std::sync::Arc<std::sync::Mutex<checkpoint::Checkpoints>>,
     turn: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ask: Option<tokio::sync::mpsc::UnboundedSender<AskRequest>>,
     plan: std::sync::Arc<std::sync::Mutex<Vec<PlanItem>>>,
@@ -111,6 +118,10 @@ pub struct ToolCtx {
     /// Sandbox wrapper template ({cmd}/{cwd} placeholders) every bash
     /// invocation routes through; None = run directly.
     bash_wrapper: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Built-in sandbox settings (config `permissions.sandbox`): when on,
+    /// shell commands run confined at the OS level or not at all. Shared
+    /// into sub-agent ctxs like the wrapper. See crate::sandbox.
+    sandbox: std::sync::Arc<std::sync::Mutex<crate::sandbox::SandboxPolicy>>,
     /// Interactive diff-review channel (the VS Code inline diff): when
     /// installed, write/edit proposals route here instead of the plain
     /// approval prompt. Shared into sub-agent ctxs like `ask`.
@@ -134,8 +145,22 @@ pub struct ToolCtx {
     last_diff: LastDiffSlot,
 }
 
-/// (edited file, capped ± preview lines) of the most recent write/edit.
-type LastDiffSlot = std::sync::Arc<std::sync::Mutex<Option<(PathBuf, Vec<String>)>>>;
+/// What the most recent successful write/edit applied: the capped ± preview
+/// every frontend shows, plus the full before/after text for frontends that
+/// render their own diff (ACP's `diff` tool-call content).
+#[derive(Debug, Clone)]
+pub struct AppliedEdit {
+    pub path: PathBuf,
+    /// Capped ± preview lines.
+    pub diff: Vec<String>,
+    /// The file's text before the change; None = the file was created.
+    pub old: Option<String>,
+    /// The text that was written.
+    pub new: String,
+}
+
+/// The most recent write/edit, until the agent loop takes it.
+type LastDiffSlot = std::sync::Arc<std::sync::Mutex<Option<AppliedEdit>>>;
 
 /// The "always allow" pattern offered for a command: program + subcommand
 /// when the second token looks like one (`git push …` → `git push *`),
@@ -169,6 +194,7 @@ impl ToolCtx {
             cwd: cwd.into(),
             rules: std::sync::Arc::new(std::sync::Mutex::new(rules)),
             journal: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
+            checkpoints: Default::default(),
             turn: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ask: None,
             plan: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
@@ -180,6 +206,9 @@ impl ToolCtx {
             subagent: std::sync::Arc::new(std::sync::RwLock::new(None)),
             hooks: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
             bash_wrapper: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            sandbox: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::sandbox::SandboxPolicy::default(),
+            )),
             edit_review: std::sync::Arc::new(std::sync::Mutex::new(None)),
             search_url: std::sync::Arc::new(std::sync::Mutex::new(None)),
             typesafe: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -188,15 +217,26 @@ impl ToolCtx {
         }
     }
 
-    /// Record the ± preview of a just-applied write/edit (see `last_diff`).
-    fn record_last_diff(&self, path: &Path, diff: Vec<String>) {
+    /// Record a just-applied write/edit (see `last_diff`): the ± preview
+    /// and the full before/after text (`old` None = new file).
+    fn record_last_diff(&self, path: &Path, diff: Vec<String>, old: Option<&str>, new: &str) {
         if let Ok(mut d) = self.last_diff.lock() {
-            *d = Some((path.to_path_buf(), diff));
+            *d = Some(AppliedEdit {
+                path: path.to_path_buf(),
+                diff,
+                old: old.map(str::to_string),
+                new: new.to_string(),
+            });
         }
     }
 
     /// Take the pending change preview, leaving None.
     pub fn take_last_diff(&self) -> Option<(PathBuf, Vec<String>)> {
+        self.take_last_edit().map(|e| (e.path, e.diff))
+    }
+
+    /// Take the pending change with its full before/after text, leaving None.
+    pub fn take_last_edit(&self) -> Option<AppliedEdit> {
         self.last_diff.lock().ok().and_then(|mut d| d.take())
     }
 
@@ -255,12 +295,87 @@ impl ToolCtx {
 
     /// The command bash actually executes: the raw command (what the deny
     /// list and approval saw) routed through the sandbox wrapper when one
-    /// is configured.
+    /// is configured. The bash tool builds its process with `bash_command`;
+    /// this is the wrapper substitution on its own, for the tests.
+    #[cfg(test)]
     pub(crate) fn effective_command(&self, command: &str) -> String {
         match self.bash_wrapper() {
             Some(tpl) => wrap_sandbox(&tpl, command, &self.cwd),
             None => command.to_string(),
         }
+    }
+
+    /// Set the built-in sandbox policy. `set_permissions` does this as part
+    /// of applying a config; this is for callers that carry a policy
+    /// without one (swarm candidates, tests).
+    pub fn set_sandbox(&self, policy: crate::sandbox::SandboxPolicy) {
+        if let Ok(mut p) = self.sandbox.lock() {
+            *p = policy;
+        }
+    }
+
+    /// The built-in sandbox policy. A poisoned lock reads as the strictest
+    /// answer available — sandbox on — never as "off".
+    pub fn sandbox_policy(&self) -> crate::sandbox::SandboxPolicy {
+        match self.sandbox.lock() {
+            Ok(p) => p.clone(),
+            Err(_) => crate::sandbox::SandboxPolicy::workspace(),
+        }
+    }
+
+    /// The sandbox state as the user should see it (`/permissions`,
+    /// startup): what is enforced on this machine, or why nothing is.
+    pub fn sandbox_status(&self) -> crate::sandbox::Status {
+        crate::sandbox::status(
+            &self.sandbox_policy(),
+            self.bash_wrapper().as_deref(),
+            &self.cwd,
+        )
+    }
+
+    /// `command` as a confined `sh -c` when the built-in sandbox is in
+    /// effect. `Ok(None)` = it is not (sandbox off, or `bash_wrapper` set —
+    /// the two are alternatives and the wrapper wins), so the caller spawns
+    /// the way it always did. `Err` = the sandbox is on and cannot be
+    /// enforced here: the command must NOT run. Every shell spawn rift
+    /// makes on the model's behalf goes through this.
+    pub(crate) fn sandboxed_command(
+        &self,
+        command: &str,
+    ) -> Result<Option<tokio::process::Command>> {
+        self.confine(command, self.bash_wrapper().is_some())
+    }
+
+    /// `sandboxed_command` with the wrapper question already answered, so
+    /// a caller that read the wrapper acts on that one reading (a config
+    /// reload in between must not open a gap where neither applies).
+    fn confine(&self, command: &str, wrapper_set: bool) -> Result<Option<tokio::process::Command>> {
+        use crate::sandbox::Plan;
+        let policy = self.sandbox_policy();
+        match crate::sandbox::plan(&policy, wrapper_set, &crate::sandbox::probe()) {
+            Plan::Direct | Plan::Wrapper => Ok(None),
+            Plan::Refuse(why) => bail!("{}", crate::sandbox::refusal(&policy, &why)),
+            Plan::Confine(_) => crate::sandbox::confined_shell(&policy, &self.cwd, command)
+                .map(Some)
+                .map_err(|e| anyhow!("{}", crate::sandbox::refusal(&policy, &format!("{e:#}")))),
+        }
+    }
+
+    /// The process the bash tool spawns for `command`, and whether it is
+    /// confined by the built-in sandbox: through the wrapper when one is
+    /// configured, else confined when the sandbox is on, else directly.
+    /// (The deny list and approval already saw the RAW command.)
+    pub(crate) fn bash_command(&self, command: &str) -> Result<(tokio::process::Command, bool)> {
+        if let Some(tpl) = self.bash_wrapper() {
+            return Ok((
+                shell_command(&wrap_sandbox(&tpl, command, &self.cwd)),
+                false,
+            ));
+        }
+        Ok(match self.confine(command, false)? {
+            Some(cmd) => (cmd, true),
+            None => (shell_command(command), false),
+        })
     }
 
     /// Replace the post_edit hook commands (startup, /config reload).
@@ -316,6 +431,10 @@ impl ToolCtx {
             cwd: self.cwd.clone(),
             rules: self.rules.clone(),
             journal: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
+            // No snapshots of its own: it shares the parent's working tree,
+            // so the parent's turn snapshots are what record its changes (a
+            // background sub-agent is recorded only while a turn is running).
+            checkpoints: Default::default(),
             turn: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             ask: self.ask.clone(),
             plan: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
@@ -326,6 +445,9 @@ impl ToolCtx {
             // Sub-agents edit files too — the same verification applies.
             hooks: self.hooks.clone(),
             bash_wrapper: self.bash_wrapper.clone(),
+            // One policy for the whole session: a sub-agent's commands are
+            // confined exactly like the root's.
+            sandbox: self.sandbox.clone(),
             // Sub-agent edits go through the same interactive diff review.
             edit_review: self.edit_review.clone(),
             // Research sub-agents search too.
@@ -351,8 +473,24 @@ impl ToolCtx {
             return None;
         }
         let mut failures = String::new();
+        // Hooks that did not run at all because the sandbox is on and
+        // cannot be enforced — reported, but not as a broken build.
+        let mut refused = String::new();
+        let mut any_confined = false;
         for hook in hooks {
-            let mut cmd = shell_command(&hook);
+            // Hooks never routed through bash_wrapper; with the built-in
+            // sandbox on they are confined like any other command.
+            let mut cmd = match self.sandboxed_command(&hook) {
+                Ok(Some(cmd)) => {
+                    any_confined = true;
+                    cmd
+                }
+                Ok(None) => shell_command(&hook),
+                Err(e) => {
+                    refused.push_str(&format!("\n\n[post-edit hook NOT RUN: {hook}]\n{e:#}"));
+                    continue;
+                }
+            };
             cmd.current_dir(&self.cwd)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
@@ -399,12 +537,28 @@ impl ToolCtx {
                 }
             }
         }
-        (!failures.is_empty()).then(|| {
-            format!(
-                "{failures}\n\nThe edit to {} is applied, but the checks above now fail — fix them before moving on.",
+        if failures.is_empty() && refused.is_empty() {
+            return None;
+        }
+        let mut report = format!("{failures}{refused}");
+        if !failures.is_empty() {
+            if any_confined {
+                if let Some(hint) = crate::sandbox::denial_hint(&failures, &self.cwd) {
+                    report.push_str(&format!("\n\n{hint}"));
+                }
+            }
+            report.push_str(&format!(
+                "\n\nThe edit to {} is applied, but the checks above now fail — fix them before moving on.",
                 edited.display()
-            )
-        })
+            ));
+        } else {
+            report.push_str(&format!(
+                "\n\nThe edit to {} is applied. Its post-edit checks did not run — that is the \
+                 sandbox configuration, not your edit; tell the user and carry on.",
+                edited.display()
+            ));
+        }
+        Some(report)
     }
 
     /// Require user approval before write/edit/bash execute. Only effective
@@ -423,14 +577,17 @@ impl ToolCtx {
         self.approve.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Rebuild the whole rule set from config (startup, /config reload).
-    /// Returned warnings name any malformed rules that were skipped.
+    /// Rebuild the whole rule set from config (startup, /config reload),
+    /// and apply the config's built-in sandbox policy with it — one call,
+    /// so no caller can load new rules and leave a stale sandbox setting
+    /// behind. Returned warnings name any malformed rules that were skipped.
     pub fn set_permissions(&self, perms: &crate::config::Permissions) -> Vec<String> {
         let mut warnings = vec![];
         let rules = crate::permissions::RuleSet::compile(perms, BASH_DENY_BUILTIN, &mut warnings);
         if let Ok(mut r) = self.rules.lock() {
             *r = rules;
         }
+        self.set_sandbox(perms.sandbox_policy());
         warnings
     }
 
@@ -466,8 +623,7 @@ impl ToolCtx {
         tool: &str,
         path: &Path,
     ) -> Option<(crate::permissions::Decision, String)> {
-        let candidates = crate::permissions::path_candidates(path, &self.cwd);
-        self.rules.lock().ok()?.decide(tool, &candidates)
+        self.rules.lock().ok()?.decide_path(tool, path, &self.cwd)
     }
 
     /// A copy of the current rules, for blocking walkers (grep/glob) that
@@ -734,6 +890,17 @@ impl ToolCtx {
                 Ok(())
             }
             _ => bail!("the user DENIED this {kind} action. Do not retry it; ask them how to proceed or choose another approach."),
+        }
+    }
+
+    /// Stop asking about `kind` ("write" / "edit" / "bash") for the rest of
+    /// the session — what the "always allow … this session" answer to an
+    /// approval prompt records. For frontends whose diff review has its own
+    /// "always allow" choice (ACP): a review reply can only apply or deny.
+    /// Permission rules are untouched: deny still refuses, ask still prompts.
+    pub fn approve_kind_for_session(&self, kind: &str) {
+        if let Ok(mut kinds) = self.approved_kinds.lock() {
+            kinds.insert(kind.to_string());
         }
     }
 
@@ -1289,5 +1456,7 @@ fn closest_line(text: &str, target: &str) -> Option<(usize, String)> {
     })
 }
 
+#[cfg(test)]
+mod sandbox_tests;
 #[cfg(test)]
 mod tests;

@@ -82,6 +82,86 @@ async fn write_and_edit_record_a_last_diff() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Frontends that render their own diff (ACP) need the whole before/after
+// text, not the capped preview — and must be able to tell a created file
+// (no "before") from one that was emptied.
+#[tokio::test]
+async fn last_edit_carries_the_full_before_and_after_text() {
+    let dir = std::env::temp_dir().join(format!("rift-lastedit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctx = ToolCtx::new(&dir);
+    let reg = ToolRegistry::standard();
+
+    let args: Map<String, Value> =
+        serde_json::from_value(serde_json::json!({"path": "f.txt", "content": "a\nb\n"})).unwrap();
+    reg.get("write")
+        .unwrap()
+        .execute(&args, &ctx)
+        .await
+        .unwrap();
+    let edit = ctx.take_last_edit().expect("write records the edit");
+    assert!(edit.path.ends_with("f.txt"));
+    assert_eq!(edit.old, None, "a created file has no before text");
+    assert_eq!(edit.new, "a\nb\n");
+    assert!(ctx.take_last_edit().is_none(), "take drains");
+
+    let args: Map<String, Value> = serde_json::from_value(
+        serde_json::json!({"path": "f.txt", "old_string": "b", "new_string": "c"}),
+    )
+    .unwrap();
+    reg.get("edit").unwrap().execute(&args, &ctx).await.unwrap();
+    let edit = ctx.take_last_edit().expect("edit records the edit");
+    assert_eq!(edit.old.as_deref(), Some("a\nb\n"));
+    assert_eq!(edit.new, "a\nc\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A diff review can only answer apply/deny, so a frontend offering "always
+// allow edits this session" from its review records the grant here — the
+// same grant the plain prompt's session answer makes. Later edits of that
+// kind then apply without raising a review.
+#[tokio::test]
+async fn session_grant_stops_later_reviews_of_that_kind() {
+    let dir = std::env::temp_dir().join(format!("rift-sessiongrant-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctx = ToolCtx::new(&dir).with_approval(true);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<EditReviewRequest>();
+    ctx.set_edit_review(Some(tx));
+    ctx.approve_kind_for_session("write");
+    let reg = ToolRegistry::standard();
+
+    let args: Map<String, Value> =
+        serde_json::from_value(serde_json::json!({"path": "g.txt", "content": "x\n"})).unwrap();
+    reg.get("write")
+        .unwrap()
+        .execute(&args, &ctx)
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err(), "a granted kind raises no review");
+    assert_eq!(std::fs::read_to_string(dir.join("g.txt")).unwrap(), "x\n");
+
+    // The grant is per kind: an edit still goes to review (and is denied
+    // here by dropping the request unanswered).
+    let args: Map<String, Value> = serde_json::from_value(
+        serde_json::json!({"path": "g.txt", "old_string": "x", "new_string": "y"}),
+    )
+    .unwrap();
+    let edit = reg.get("edit").unwrap();
+    let run = edit.execute(&args, &ctx);
+    tokio::pin!(run);
+    let req = tokio::select! {
+        r = rx.recv() => r.expect("an ungranted kind is still reviewed"),
+        _ = &mut run => panic!("edit applied without review"),
+    };
+    assert_eq!(req.tool, "edit");
+    drop(req);
+    assert!(run.await.is_err(), "an unanswered review denies");
+    assert_eq!(std::fs::read_to_string(dir.join("g.txt")).unwrap(), "x\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn web_search_parses_searxng_results() {
     // Unconfigured -> a clear, actionable error for the model.
@@ -493,6 +573,57 @@ fn ctx_with_rules(cwd: &Path, allow: &[&str], ask: &[&str], deny: &[&str]) -> To
     };
     assert!(ctx.set_permissions(&perms).is_empty());
     ctx
+}
+
+/// A deny rule also covers the copy of a file inside one of rift's own
+/// worktrees: `.rift/worktrees/<name>/` is a checkout of the same repository,
+/// and reading or changing the copy there is reading or changing that file.
+#[tokio::test]
+async fn deny_rule_covers_worktree_copies() {
+    let dir = std::env::temp_dir().join(format!("rift-rules-wt-test-{}", std::process::id()));
+    let wt = dir.join(".rift/worktrees/w1");
+    for root in [&dir, &wt] {
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join("secrets/key.pem"), "PRIVATE").unwrap();
+    }
+    let rules = ["Edit(secrets/**)", "Read(secrets/**)"];
+
+    // The main session, pointed at the worktree's copy.
+    let ctx = ctx_with_rules(&dir, &[], &[], &rules);
+    let mut args = Map::new();
+    args.insert(
+        "path".into(),
+        Value::String(".rift/worktrees/w1/secrets/key.pem".into()),
+    );
+    args.insert("content".into(), Value::String("overwritten".into()));
+    let err = ReadTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("permission rule"), "got: {err}");
+    let err = WriteTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("permission rule"), "got: {err}");
+    let mut gargs = Map::new();
+    gargs.insert("pattern".into(), Value::String("PRIVATE".into()));
+    gargs.insert("path".into(), Value::String(".rift/worktrees/w1".into()));
+    let out = GrepTool.execute(&gargs, &ctx).await.unwrap();
+    assert_eq!(out, "no matches");
+
+    // An agent working inside the worktree, pointed at the main tree.
+    let ctx = ctx_with_rules(&wt, &[], &[], &rules);
+    let main_file = dir.join("secrets/key.pem").display().to_string();
+    let mut args = Map::new();
+    args.insert("path".into(), Value::String(main_file));
+    args.insert("content".into(), Value::String("overwritten".into()));
+    let err = ReadTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("permission rule"), "got: {err}");
+    let err = WriteTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("permission rule"), "got: {err}");
+
+    for root in [&dir, &wt] {
+        assert_eq!(
+            std::fs::read_to_string(root.join("secrets/key.pem")).unwrap(),
+            "PRIVATE"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

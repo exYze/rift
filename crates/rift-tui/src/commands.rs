@@ -97,6 +97,9 @@ pub struct CmdCx {
     /// The ADDRESSABLE model name (provider prefix intact) — what /fork
     /// relaunches with; updated on /model switches.
     pub model_addr: String,
+    /// Notification mode + the terminal focus the UI loop last saw: shown
+    /// by /config, and /config reload applies an edited `notify` through it.
+    pub notify: crate::notify::NotifyHandle,
 }
 
 /// (name, argument hint, one-line description) — the single source of truth
@@ -144,10 +147,10 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/release-notes", "", "show what's new in this version (closable popup)"),
     ("/retry", "", "re-run the last prompt"),
     ("/fork", "", "open a second rift window continuing a COPY of this conversation"),
-    ("/rewind", "[n]", "rewind n turns (default 1): restore write/edit changes AND the conversation"),
+    ("/rewind", "[n]", "rewind n turns (default 1): restore the files those turns changed AND the conversation"),
     ("/quit", "", "exit rift"),
     ("/tools", "", "tools the model can call (builtin + MCP)"),
-    ("/undo", "", "revert last turn's write/edit changes"),
+    ("/undo", "", "revert the last turn's file changes (bash-made ones too, when snapshots are on)"),
     ("/restart", "", "relaunch rift and resume this session (loads updates)"),
     ("/update", "", "update rift to the latest release"),
 ];
@@ -171,7 +174,10 @@ fn help_text() -> String {
          paste: Ctrl+V or right-click drops the clipboard into the input — text at the cursor, an image \
          staged as an attachment\n\
          @path in a prompt attaches a file outline; @photo.png attaches the image itself \
-         (vision models) — Tab completes either",
+         (vision models) — Tab completes either\n\
+         notifications: when a turn ends or rift is waiting on an approval or an answer while its \
+         terminal is unfocused, it rings the bell and posts a desktop notification (OSC 9) — \
+         \"notify\": \"auto\" | \"always\" | \"off\" in the user config",
     );
     out
 }
@@ -1200,12 +1206,10 @@ fn cmd_permissions(
             "off (YOLO) — write/edit/bash run without asking (/yolo off restores prompts)"
         },
     );
-    match agent.ctx().bash_wrapper() {
-        Some(w) => out.push_str(&format!("sandbox wrapper (permissions.bash_wrapper): {w}\n\n")),
-        None => out.push_str(
-            "sandbox wrapper: none — bash runs directly (set permissions.bash_wrapper to route through WSL/Docker/firejail)\n\n",
-        ),
-    }
+    // Containment, as it actually is on this machine: the built-in sandbox
+    // (enforced, refused, or displaced by the wrapper) or the wrapper.
+    out.push_str(&agent.ctx().sandbox_status().lines().join("\n"));
+    out.push_str("\n\n");
     out.push_str("allow (skip the approval prompt; user config only, grown by 'always allow'):\n");
     if allow.is_empty() {
         out.push_str("  none yet — choose \"always allow '<rule>'\" on an approval prompt, or /permissions add allow Bash(cargo *)\n");
@@ -1285,7 +1289,11 @@ async fn cmd_swarm(
         bail!("usage: /swarm <task> [--models a,b] [--judge model] [--explore]");
     }
 
-    let swarm = Swarm::discover(&cx.cwd).await?;
+    // Candidates get the session's sandbox policy (each confined to its
+    // own worktree) — they run unattended, on a fresh ToolCtx.
+    let swarm = Swarm::discover(&cx.cwd)
+        .await?
+        .with_sandbox(agent.ctx().sandbox_policy());
     let mut candidates: Vec<Candidate> = models
         .split(',')
         .map(str::trim)
@@ -1423,9 +1431,10 @@ async fn cmd_merge(rest: &str, cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Re
     Ok(msg)
 }
 
-/// /rewind [n] — the checkpoint restore: files (via the edit journal) and
-/// conversation truncate together, then the transcript reseeds and the
-/// session file is rewritten so the rewind survives a /restart.
+/// /rewind [n] — the checkpoint restore: files (from the turn snapshots,
+/// else the edit journal) and conversation go back together, then the
+/// transcript reseeds and the session file is rewritten so the rewind
+/// survives a /restart.
 fn cmd_rewind(
     arg: &str,
     agent: &mut Agent,
@@ -1442,22 +1451,12 @@ fn cmd_rewind(
     let cwd = cx.cwd.display().to_string();
     cx.store.save(&agent.cfg.model, &cwd, &agent.messages)?;
     let _ = fx.send(UiEffect::Seed(agent.messages.clone()));
-    let mut msg = format!("⏪ rewound {n} turn(s)");
-    if restored.is_empty() {
-        msg.push_str(" — no write/edit changes to restore");
-    } else {
-        msg.push_str(&format!(" — restored {} file(s):", restored.len()));
-        for p in &restored {
-            msg.push_str(&format!("\n  {}", p.display()));
-        }
-    }
-    msg.push_str(
-        "\n(bash-made changes are outside the journal — check /diff if the turn ran scripts)",
-    );
-    let _ = fx.send(UiEffect::Out(Kind::Info, msg.clone()));
+    // The report says which mechanism did the restoring: snapshots (every
+    // change, bash included) or the write/edit journal.
+    let _ = fx.send(UiEffect::Out(Kind::Info, restored.rewind_report(n)));
     Ok(format!(
         "rewound {n} turn(s), {} file(s) restored",
-        restored.len()
+        restored.changed()
     ))
 }
 
@@ -1744,9 +1743,10 @@ fn cmd_config(
                 ),
             }
             out.push_str(&format!(
-                "\n\nruntime: approval {}, {} user deny pattern(s)\nedit with /config edit (permissions hot-reload; MCP changes need a restart)",
+                "\n\nruntime: approval {}, {} user deny pattern(s)\n{}\nedit with /config edit (permissions and notify hot-reload; MCP changes need a restart)",
                 if agent.ctx().approval_enabled() { "ON" } else { "off" },
                 agent.ctx().user_deny_patterns().len(),
+                cx.notify.describe(),
             ));
             let _ = fx.send(UiEffect::Out(Kind::Info, out.trim().into()));
             Ok("config shown".into())
@@ -1804,8 +1804,19 @@ fn cmd_config(
             agent
                 .ctx()
                 .set_bash_wrapper(config.permissions.bash_wrapper.clone());
+            // The built-in sandbox policy came in with set_permissions. If
+            // it is set but not in effect here (unavailable, or displaced
+            // by the wrapper), say so now rather than at the first command.
+            let sandbox = agent.ctx().sandbox_status();
+            if sandbox.problem {
+                let _ = fx.send(UiEffect::Out(
+                    Kind::Warn,
+                    format!("! {}", sandbox.lines().join("\n")),
+                ));
+            }
             agent.ctx().set_search_url(config.search_url.clone());
             crate::app::set_config_editor(config.editor.clone());
+            cx.notify.set_mode(config.notify.unwrap_or_default());
             agent
                 .ctx()
                 .set_approval(config.permissions.approve_effective());
@@ -1827,8 +1838,9 @@ fn cmd_config(
                 (a.len(), k.len(), d.len())
             };
             let msg = format!(
-                "config reloaded — approval {}, {} allow / {} ask / {} deny rule(s) (host/model/MCP changes need a restart)",
+                "config reloaded — approval {}, sandbox {}, {} allow / {} ask / {} deny rule(s) (host/model/MCP changes need a restart)",
                 if config.permissions.approve_effective() { "ON" } else { "off" },
+                agent.ctx().sandbox_policy().mode.as_str(),
                 allow_n, ask_n, deny_n,
             );
             let _ = fx.send(UiEffect::Out(Kind::Info, msg.clone()));
@@ -1930,17 +1942,20 @@ async fn cmd_update(fx: &UnboundedSender<UiEffect>, cancel: &CancellationToken) 
 }
 
 fn cmd_undo(agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<String> {
-    let restored = agent.ctx().undo_last_turn()?;
+    let restored = agent.ctx().restore_last_turn()?;
     if restored.is_empty() {
-        bail!("nothing to undo (only write/edit tool changes are tracked)");
+        bail!("{}", nothing_to_undo(agent.ctx()));
     }
-    let mut out = String::from("restored to pre-turn state:\n");
-    for p in &restored {
-        out.push_str(&format!("  {}\n", p.display()));
+    let _ = fx.send(UiEffect::Out(Kind::Info, restored.undo_report()));
+    Ok(format!("undid {} file(s)", restored.changed()))
+}
+
+/// What "/undo found nothing" means depends on what is being tracked.
+pub(crate) fn nothing_to_undo(ctx: &rift_core::ToolCtx) -> &'static str {
+    match ctx.snapshots() {
+        Some(s) if s.disabled().is_none() => "nothing to undo (no recent turn changed a file)",
+        _ => "nothing to undo (only write/edit tool changes are tracked)",
     }
-    out.push_str("(note: changes made via bash are not tracked)");
-    let _ = fx.send(UiEffect::Out(Kind::Info, out.trim_end().into()));
-    Ok(format!("undid {} file(s)", restored.len()))
 }
 
 async fn cmd_diff(cx: &CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
@@ -2340,6 +2355,7 @@ mod share_tests {
             host: "http://unused:11434".into(),
             providers: Default::default(),
             model_addr: "kimi/kimi-for-coding".into(),
+            notify: Default::default(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         cmd_model("", &mut agent, &mut cx, &tx).await.unwrap();

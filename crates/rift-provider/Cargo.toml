@@ -16,5 +16,10 @@ reqwest.workspace = true
 futures-util.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+# Test-only: the local TLS server in tests/tls_roots.rs. Already in the
+# dependency tree through reqwest, so this adds no package to the lockfile.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
 [lints]
 workspace = true

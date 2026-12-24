@@ -144,7 +144,7 @@ fn event_json(ev: &AgentEvent) -> Value {
         // Additive (still protocol v1): consumers that don't know the event
         // ignore the line. added/removed are precomputed so slim renderers
         // can show a "+3 −1" head without parsing the diff body.
-        AgentEvent::EditDiff { path, diff } => json!({
+        AgentEvent::EditDiff { path, diff, .. } => json!({
             "event": "edit_diff",
             "path": path,
             "added": diff.iter().filter(|l| l.starts_with('+')).count(),
@@ -225,11 +225,23 @@ where
     json!({"event": "models", "models": models, "current": current})
 }
 
+/// One saved session, as the past-chats pickers show it.
+pub(crate) struct SavedSummary {
+    pub path: std::path::PathBuf,
+    /// First line of the first real user message; None = nothing was said.
+    pub title: Option<String>,
+    pub saved_at: u64,
+    pub cwd: String,
+    pub model: String,
+    pub turns: usize,
+}
+
 /// Metadata for the past-chats picker: every saved session, newest first,
 /// each labelled by its first real user message so the consumer can show a
 /// human title. Best-effort — unreadable or corrupt files are skipped, never
 /// fatal (browsing history must not depend on every autosave being clean).
-fn session_list() -> Vec<Value> {
+/// Shared by serve's `list_sessions` and ACP's `session/list`.
+pub(crate) fn saved_sessions() -> Vec<SavedSummary> {
     let paths = SessionStore::list().unwrap_or_default();
     let mut out = Vec::new();
     for path in paths.into_iter().take(200) {
@@ -241,31 +253,115 @@ fn session_list() -> Vec<Value> {
                 && !m.content.starts_with("[system]")
                 && !m.content.trim().is_empty()
         };
-        let title = saved
-            .messages
-            .iter()
-            .find(is_user)
-            .map(|m| {
-                m.content
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(100)
-                    .collect::<String>()
-            })
-            .unwrap_or_else(|| "(empty session)".into());
+        let title = saved.messages.iter().find(is_user).map(|m| {
+            m.content
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(100)
+                .collect::<String>()
+        });
         let turns = saved.messages.iter().filter(is_user).count();
-        out.push(json!({
-            "path": path.display().to_string(),
-            "title": title,
-            "saved_at": saved.saved_at,
-            "cwd": saved.cwd,
-            "model": saved.model,
-            "turns": turns,
-        }));
+        out.push(SavedSummary {
+            path,
+            title,
+            saved_at: saved.saved_at,
+            cwd: saved.cwd,
+            model: saved.model,
+            turns,
+        });
     }
     out
+}
+
+fn session_list() -> Vec<Value> {
+    saved_sessions()
+        .into_iter()
+        .map(|s| {
+            json!({
+                "path": s.path.display().to_string(),
+                "title": s.title.unwrap_or_else(|| "(empty session)".into()),
+                "saved_at": s.saved_at,
+                "cwd": s.cwd,
+                "model": s.model,
+                "turns": s.turns,
+            })
+        })
+        .collect()
+}
+
+/// One entry of the conversation a person would scroll back through.
+pub(crate) enum Spoken<'a> {
+    User(&'a str),
+    Assistant(&'a str),
+}
+
+/// The user/assistant exchanges of a saved history, in order — tool and
+/// system traffic stays out. What a resumed session replays to its consumer
+/// (serve's `history` event, ACP's `session/load`).
+pub(crate) fn transcript(messages: &[rift_ollama::Message]) -> Vec<Spoken<'_>> {
+    messages
+        .iter()
+        .filter_map(|m| match m.role {
+            rift_ollama::Role::User if !m.content.starts_with("[system]") => {
+                Some(Spoken::User(&m.content))
+            }
+            rift_ollama::Role::Assistant if !m.content.is_empty() && m.tool_calls.is_empty() => {
+                Some(Spoken::Assistant(&m.content))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `/skill:<name> [task]` expands exactly like the TUI, so editor chats
+/// invoke skills and plugin commands identically. Ok(None) = a plain prompt,
+/// left untouched; Err carries the name of a skill that doesn't exist.
+pub(crate) fn expand_skill_prompt(
+    text: &str,
+    skills: &[rift_core::Skill],
+) -> std::result::Result<Option<String>, String> {
+    let Some(rest) = text.trim().strip_prefix("/skill:") else {
+        return Ok(None);
+    };
+    let (name, task) = match rest.split_once(char::is_whitespace) {
+        Some((n, t)) => (n, t.trim()),
+        None => (rest, ""),
+    };
+    let Some(s) = skills.iter().find(|s| s.name == name) else {
+        return Err(name.to_string());
+    };
+    let task = if task.is_empty() {
+        "Apply this skill to the current project now."
+    } else {
+        task
+    };
+    Ok(Some(format!(
+        "Follow this skill's instructions.\n\n--- SKILL: {} ---\n{}\n--- END SKILL ---\n\nTask: {task}",
+        s.name, s.body
+    )))
+}
+
+/// Autosave after a turn. A failed save is a warning, never a failed turn.
+/// Shared with `rift acp` so the two machine frontends cannot drift.
+pub(crate) fn autosave(
+    agent: &Agent,
+    store: &SessionStore,
+    cwd: &str,
+    ev: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    if let Err(e) = store.save(&agent.cfg.model, cwd, &agent.messages) {
+        let _ = ev.send(AgentEvent::Warning(format!("session save failed: {e:#}")));
+    }
+}
+
+/// Between-turn upkeep: compact while the consumer renders the reply, not
+/// mid-turn, then report the post-compaction context gauge for its UI.
+pub(crate) async fn idle_upkeep(agent: &mut Agent, ev: &mpsc::UnboundedSender<AgentEvent>) {
+    agent.idle_compact(ev).await;
+    let (used, limit) = agent.context_usage();
+    let _ = ev.send(AgentEvent::Context { used, limit });
 }
 
 /// Offer one trust question per untrusted project plugin, through the
@@ -398,15 +494,8 @@ pub async fn run_serve(
                         let _ = turn_ev.send(AgentEvent::Warning(format!("error: {e:#}")));
                         let _ = turn_ev.send(AgentEvent::Done(TurnStats::default()));
                     }
-                    if let Err(e) = store.save(&agent.cfg.model, &cwd_save, &agent.messages) {
-                        let _ = turn_ev
-                            .send(AgentEvent::Warning(format!("session save failed: {e:#}")));
-                    }
-                    // Compact while the consumer renders the reply, not mid-turn.
-                    agent.idle_compact(&turn_ev).await;
-                    // Post-compaction context gauge for the consumer's UI.
-                    let (used, limit) = agent.context_usage();
-                    let _ = turn_ev.send(AgentEvent::Context { used, limit });
+                    autosave(&agent, &store, &cwd_save, &turn_ev);
+                    idle_upkeep(&mut agent, &turn_ev).await;
                 }
                 ServeCmd::TrustPlugin(p) => {
                     let key = rift_core::plugins::trust_key(&p);
@@ -468,21 +557,15 @@ pub async fn run_serve(
                         }
                     }
                 }
-                // Same semantics as the TUI's /undo: revert the write/edit
-                // journal's most recent turn; conversation stays intact.
+                // Same semantics as the TUI's /undo: revert the most recent
+                // turn that changed files (from its snapshot, else the
+                // write/edit journal); conversation stays intact.
                 ServeCmd::Undo => {
-                    let ev = match agent.ctx().undo_last_turn() {
+                    let ev = match agent.ctx().restore_last_turn() {
                         Ok(restored) if restored.is_empty() => AgentEvent::Warning(
-                            "nothing to undo (only write/edit tool changes are tracked)".into(),
+                            crate::commands::nothing_to_undo(agent.ctx()).into(),
                         ),
-                        Ok(restored) => {
-                            let mut out = String::from("restored to pre-turn state:\n");
-                            for p in &restored {
-                                out.push_str(&format!("  {}\n", p.display()));
-                            }
-                            out.push_str("(note: changes made via bash are not tracked)");
-                            AgentEvent::Info(out)
-                        }
+                        Ok(restored) => AgentEvent::Info(restored.undo_report()),
                         Err(e) => AgentEvent::Warning(format!("undo failed: {e:#}")),
                     };
                     let _ = turn_ev.send(ev);
@@ -516,18 +599,11 @@ pub async fn run_serve(
         // Replay user/assistant exchanges so a resumed session renders its
         // prior conversation (tool/system traffic stays out — the consumer
         // shows what a person would scroll back through).
-        let msgs: Vec<Value> = resumed
-            .iter()
-            .filter_map(|m| match m.role {
-                rift_ollama::Role::User if !m.content.starts_with("[system]") => {
-                    Some(json!({"role": "user", "text": m.content}))
-                }
-                rift_ollama::Role::Assistant
-                    if !m.content.is_empty() && m.tool_calls.is_empty() =>
-                {
-                    Some(json!({"role": "assistant", "text": m.content}))
-                }
-                _ => None,
+        let msgs: Vec<Value> = transcript(&resumed)
+            .into_iter()
+            .map(|m| match m {
+                Spoken::User(text) => json!({"role": "user", "text": text}),
+                Spoken::Assistant(text) => json!({"role": "assistant", "text": text}),
             })
             .collect();
         emit(json!({"event": "history", "messages": msgs}));
@@ -681,24 +757,13 @@ pub async fn run_serve(
                         // `/skill:<name> [task]` expands exactly like the
                         // TUI, so editor chats invoke skills and plugin
                         // commands identically. Plain prompts untouched.
-                        if let Some(rest) = text.trim().strip_prefix("/skill:") {
-                            let (name, task) = match rest.split_once(char::is_whitespace) {
-                                Some((n, t)) => (n, t.trim()),
-                                None => (rest, ""),
-                            };
-                            let Some(s) = skills.iter().find(|s| s.name == name) else {
+                        match expand_skill_prompt(&text, &skills) {
+                            Ok(Some(expanded)) => text = expanded,
+                            Ok(None) => {}
+                            Err(name) => {
                                 emit(json!({"event": "warning", "text": format!("unknown skill '{name}'")}));
                                 continue;
-                            };
-                            let task = if task.is_empty() {
-                                "Apply this skill to the current project now."
-                            } else {
-                                task
-                            };
-                            text = format!(
-                                "Follow this skill's instructions.\n\n--- SKILL: {} ---\n{}\n--- END SKILL ---\n\nTask: {task}",
-                                s.name, s.body
-                            );
+                            }
                         }
                         let cancel = CancellationToken::new();
                         current_cancel = Some(cancel.clone());

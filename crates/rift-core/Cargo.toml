@@ -28,5 +28,12 @@ tree-sitter-javascript = "0.23"
 tree-sitter-typescript = "0.23"
 tree-sitter-go = "0.23"
 
+# The built-in sandbox (src/sandbox.rs). Linux only: `landlock` builds the
+# ruleset (pure Rust, maintained by the Landlock authors), `libc` (already in
+# the tree via tokio) makes the two raw syscalls the forked child needs.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+libc = "0.2"
+
 [lints]
 workspace = true

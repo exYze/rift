@@ -34,6 +34,10 @@ ignore = "0.4"
 # builds a lean binary with flat code coloring.
 syntect = { version = "5", default-features = false, features = ["default-fancy"], optional = true }
 
+[dev-dependencies]
+# The ACP conformance tests script a model by implementing `Provider`.
+async-trait.workspace = true
+
 [features]
 default = ["highlight"]
 highlight = ["dep:syntect"]

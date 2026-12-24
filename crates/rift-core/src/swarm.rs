@@ -44,6 +44,10 @@ async fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
 
 pub struct Swarm {
     root: PathBuf,
+    /// The session's built-in sandbox policy. Candidates run unattended in
+    /// parallel, each on a fresh ToolCtx, so the policy has to be carried
+    /// to them here or their shell commands would run unconfined.
+    sandbox: crate::sandbox::SandboxPolicy,
 }
 
 impl Swarm {
@@ -60,9 +64,28 @@ impl Swarm {
         {
             bail!("repository has no commits yet; make an initial commit first");
         }
-        let swarm = Self { root };
+        let swarm = Self {
+            root,
+            sandbox: crate::sandbox::SandboxPolicy::default(),
+        };
         swarm.ensure_excluded().await?;
         Ok(swarm)
+    }
+
+    /// Confine every candidate's shell commands with this policy (the
+    /// session's `permissions.sandbox`). Each candidate's writable root is
+    /// its own worktree, not the user's checkout.
+    pub fn with_sandbox(mut self, policy: crate::sandbox::SandboxPolicy) -> Self {
+        self.sandbox = policy;
+        self
+    }
+
+    /// The tool context a candidate works in: rooted at its worktree, with
+    /// the swarm's sandbox policy applied.
+    fn candidate_ctx(&self, worktree: &Path) -> ToolCtx {
+        let ctx = ToolCtx::new(worktree);
+        ctx.set_sandbox(self.sandbox.clone());
+        ctx
     }
 
     pub fn root(&self) -> &Path {
@@ -362,7 +385,7 @@ pub async fn run_swarm(
                 client,
                 cfg,
                 ToolRegistry::standard(),
-                ToolCtx::new(&worktree),
+                swarm.candidate_ctx(&worktree),
                 system_prompt,
             );
 
@@ -898,6 +921,28 @@ mod tests {
             stats: TurnStats::default(),
             error: None,
         }
+    }
+
+    // Candidates run unattended on a fresh ToolCtx; the session's sandbox
+    // policy must reach them or their shell commands run unconfined.
+    #[test]
+    fn candidates_inherit_the_sandbox_policy() {
+        let swarm = Swarm {
+            root: PathBuf::from("/repo"),
+            sandbox: crate::sandbox::SandboxPolicy::default(),
+        };
+        let worktree = Path::new("/repo/.rift/worktrees/0-m");
+        assert!(!swarm.candidate_ctx(worktree).sandbox_policy().enabled());
+
+        let policy = crate::sandbox::SandboxPolicy {
+            block_network: true,
+            ..crate::sandbox::SandboxPolicy::workspace()
+        };
+        let swarm = swarm.with_sandbox(policy.clone());
+        let ctx = swarm.candidate_ctx(worktree);
+        assert_eq!(ctx.sandbox_policy(), policy);
+        // Confined to its own worktree, not to the user's checkout.
+        assert_eq!(ctx.cwd, worktree);
     }
 
     #[test]
