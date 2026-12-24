@@ -36,10 +36,12 @@ use rift_ollama::{ChatOptions, ChatRequest, Message, Role, StreamDelta};
 use tokio::sync::oneshot;
 
 use crate::commands::{self, CmdCx, PickerItem, UiEffect};
+use crate::notify::{Notifier, NotifyHandle, Reason};
 use crate::theme;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -227,6 +229,11 @@ struct App {
     /// their notification tells the model who started them and what for —
     /// the model has never seen these tasks otherwise.
     user_bg: std::collections::HashMap<u64, String>,
+    /// "rift needs you" signals (terminal bell + OSC 9 desktop notification):
+    /// terminal-focus tracking plus the one pending request the event loop
+    /// writes out. Handlers only *request*; whether anything is written is
+    /// decided there, from the mode and whether the user is looking.
+    notify: Notifier,
 }
 
 /// Running per-session counters surfaced by the `/stats` command.
@@ -249,6 +256,8 @@ impl App {
     fn new(model: String, skills: Vec<Skill>, theme: theme::Theme, cwd: PathBuf) -> Self {
         let mut transcript = Pane::new();
         transcript.set_syntax(theme.syntax);
+        // Default mode ("auto") until run_tui swaps in the configured handle.
+        let notify = Notifier::new(NotifyHandle::default(), &cwd);
         Self {
             model,
             theme,
@@ -299,6 +308,7 @@ impl App {
             side_turn: false,
             bg_tasks: rift_core::BgTasks::default(),
             user_bg: std::collections::HashMap::new(),
+            notify,
         }
     }
 
@@ -350,6 +360,13 @@ impl App {
     /// Route an incoming ask_user question to the right surface: choices get
     /// the picker overlay, free-text questions switch the input into answer mode.
     fn handle_ask(&mut self, req: AskRequest) {
+        // The agent is blocked until this is answered — the moment a user
+        // who switched windows most needs to hear about.
+        self.notify.request(if is_approval_prompt(&req) {
+            Reason::Approval
+        } else {
+            Reason::Question
+        });
         // Approval prompts carry the pending diff — render it diff-colored
         // above the question so the user reviews what they're allowing.
         for line in &req.detail {
@@ -792,8 +809,41 @@ impl App {
                     stats.tokens_per_sec
                 );
                 self.after_turn(cancelled, stats.iterations > 0);
+                self.notify_idle(if cancelled {
+                    Reason::TurnStopped
+                } else if stats.iterations == 0 {
+                    Reason::TurnFailed
+                } else {
+                    Reason::TurnDone
+                });
             }
         }
+    }
+
+    /// A turn or command just ended. Request a notification — unless rift is
+    /// about to start the next turn on its own, in which case it is not
+    /// waiting on anyone yet: the notification belongs to the turn that
+    /// finally leaves it idle. That covers a /goal still continuing, a
+    /// back-to-back /loop, messages queued mid-turn, and background-task
+    /// reports about to be handed to the model.
+    fn notify_idle(&mut self, reason: Reason) {
+        if !self.continues_unprompted() {
+            self.notify.request(reason);
+        }
+    }
+
+    /// Will the idle tick submit another turn without the user doing
+    /// anything? Mirrors what the event loop checks there.
+    fn continues_unprompted(&self) -> bool {
+        self.pending_auto.is_some()
+            || !self.queue.is_empty()
+            || !self.task_notes.is_empty()
+            // An interval loop between rounds IS idle: its reply is ready to
+            // read and the next round may be an hour off.
+            || self
+                .loop_state
+                .as_ref()
+                .is_some_and(|l| Instant::now() >= l.next_at)
     }
 
     /// Post-turn /goal and /loop bookkeeping. `ran` is false when the turn
@@ -978,11 +1028,30 @@ impl App {
             UiEffect::Host(_) => {}
             UiEffect::Status(status) => self.status = status,
             UiEffect::Done(status) => {
+                // idle() clears the turn clock — read it first.
+                let ran_for = self.turn_started.map(|t| t.elapsed());
                 self.idle();
                 self.status = status;
+                // Most commands answer at once, to a user who just typed
+                // them, and some are rift's own follow-ups with no turn
+                // clock at all (the reload after /config edit). Only a
+                // command that ran long enough for the user to have looked
+                // away is worth a signal: /swarm, /compact, /update.
+                if ran_for.is_some_and(|d| d >= crate::notify::ATTENDED_WINDOW) {
+                    self.notify_idle(Reason::CommandDone);
+                }
             }
         }
     }
+}
+
+/// Is this ask a write/edit/bash approval prompt rather than a question from
+/// the model? The tool layer phrases approvals as "Allow <kind>…" with a
+/// "deny" choice. This only picks which of two fixed notification strings is
+/// used ("waiting for approval" / "waiting for your answer") — nothing from
+/// the request itself is ever written to the terminal.
+fn is_approval_prompt(req: &AskRequest) -> bool {
+    req.question.starts_with("Allow ") && req.choices.iter().any(|c| c == "deny")
 }
 
 /// Ctrl+V / right-click: pull the system clipboard into the input box.
@@ -1131,6 +1200,8 @@ pub struct TuiOptions {
     /// crate::pricing).
     pub pricing: std::collections::HashMap<String, rift_core::config::Pricing>,
     pub theme: theme::Theme,
+    /// Config `notify`: when to ring the bell / post a desktop notification.
+    pub notify: rift_core::config::NotifyMode,
 }
 
 /// How to relaunch after /restart: the exact session file to resume, plus

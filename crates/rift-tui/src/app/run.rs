@@ -25,6 +25,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
         providers,
         pricing,
         theme,
+        notify,
     } = opts;
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (fx_tx, mut fx_rx) = mpsc::unbounded_channel::<UiEffect>();
@@ -66,6 +67,11 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
     let input_queue = agent.input_queue();
     // The addressable model name rides into the command context for /fork.
     let model_addr = model.clone();
+    // Notification mode + reported terminal focus: the UI loop tracks focus
+    // and fires; the command task shows both in /config and swaps the mode
+    // on /config reload.
+    let notify_handle = NotifyHandle::new(notify);
+    let notify_cmd = notify_handle.clone();
     let agent_task = tokio::spawn(async move {
         let mut agent = agent;
         let mut cx = CmdCx {
@@ -76,6 +82,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
             host,
             providers,
             model_addr,
+            notify: notify_cmd,
         };
         let cwd_str = cwd.display().to_string();
         // Seed the context gauge so a resumed session shows its fill level
@@ -120,18 +127,22 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
     let _ = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     // ratatui's panic hook restores raw mode/alt screen only; also turn off
     // mouse capture + bracketed paste so a panic doesn't leave the shell
-    // spewing mouse-escape garbage.
+    // spewing mouse-escape garbage — and focus reporting (enabled by the
+    // loop below), or every later window switch would type ^[[I / ^[[O
+    // into the shell.
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = execute!(
             std::io::stdout(),
             DisableMouseCapture,
-            DisableBracketedPaste
+            DisableBracketedPaste,
+            DisableFocusChange
         );
         prev_hook(info);
     }));
 
     let mut app = App::new(model, skills, theme, cwd_ui.clone());
+    app.notify = Notifier::new(notify_handle, &cwd_ui);
     app.queue = input_queue;
     app.bg_tasks = ui_ctx.bg().clone();
     app.push_logo();
@@ -155,7 +166,23 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
         // with the command to dispatch when it closes cleanly. While Some,
         // the modal is up and input is frozen.
         let mut editing_child: Option<(std::process::Child, String)> = None;
+        // Whether the terminal has been asked to report focus changes.
+        let mut focus_reports = false;
         loop {
+            // Focus reports are what tell "the user is looking" from "the
+            // user is elsewhere" for notifications. Ask for them only while
+            // notifications are on — checked every pass because /config
+            // reload can change the mode, and a terminal-editor handoff
+            // turns reporting off.
+            let want_reports = app.notify.wants_focus_reports();
+            if want_reports != focus_reports {
+                let _ = if want_reports {
+                    execute!(stdout(), EnableFocusChange)
+                } else {
+                    execute!(stdout(), DisableFocusChange)
+                };
+                focus_reports = want_reports;
+            }
             // Watch a GUI editor: when its window closes, drop the modal and
             // dispatch the edit's reload command, exactly as the
             // terminal-editor path does.
@@ -227,7 +254,15 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                     } else {
                         // Terminal editor (vim/nano/…): hand it the whole TTY,
                         // then take it back — it can't share the console.
-                        let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+                        // Focus reporting goes off too: an editor that doesn't
+                        // understand the reports would insert them as text.
+                        let _ = execute!(
+                            stdout(),
+                            DisableMouseCapture,
+                            DisableBracketedPaste,
+                            DisableFocusChange
+                        );
+                        focus_reports = false;
                         ratatui::restore();
                         // Direct spawn first: std handles spaced paths (and
                         // .cmd/.bat on Windows) without shell-quoting pitfalls.
@@ -321,6 +356,14 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
             if app.quit {
                 return Ok(());
             }
+            // A turn ended or a prompt started waiting during this pass:
+            // ring the bell and post the desktop notification, if the mode
+            // and the terminal's focus say the user isn't looking. Like the
+            // clipboard escape, neither moves the cursor, so the frame
+            // stays intact.
+            if let Some(reason) = app.notify.poll(Instant::now()) {
+                crate::notify::emit(&mut stdout(), &app.notify.render(reason));
+            }
 
             if !event::poll(Duration::from_millis(16))? {
                 // No input — but while a turn runs, tick the spinner/elapsed
@@ -402,6 +445,10 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                         Kind::Warn,
                                         format!("! loop stopped after {LOOP_MAX_RUNS} runs"),
                                     );
+                                    // The one way a loop ends without a
+                                    // turn ending: the last round's Done saw
+                                    // the next one due and stayed quiet.
+                                    app.notify.request(Reason::LoopStopped);
                                 } else {
                                     ls.runs += 1;
                                     let n = ls.runs;
@@ -437,6 +484,24 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
             // Only state-changing events trigger a redraw — mouse capture
             // floods us with Moved events, and redrawing on each pegs a core.
             let input_event = event::read()?;
+            // Focus reports and key presses feed the notifier before
+            // anything can swallow them (the editor modal below). A focus
+            // report is never input and changes nothing on screen.
+            match &input_event {
+                Event::FocusGained => {
+                    app.notify.focus_changed(true);
+                    continue;
+                }
+                Event::FocusLost => {
+                    app.notify.focus_changed(false);
+                    continue;
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    app.notify.user_input(Instant::now());
+                }
+                Event::Paste(_) => app.notify.user_input(Instant::now()),
+                _ => {}
+            }
             // While a GUI editor holds the config open, the TUI is frozen
             // behind the modal — swallow input, only recentering on resize.
             if app.editing_file.is_some() {
@@ -1652,7 +1717,12 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
         }
     })();
 
-    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    let _ = execute!(
+        stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        DisableFocusChange
+    );
     ratatui::restore();
     agent_task.abort();
     result.map(|()| {
