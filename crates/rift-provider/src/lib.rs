@@ -311,16 +311,32 @@ fn read_timeout() -> Option<std::time::Duration> {
 /// `pool_idle_timeout` is tightened for the same reason from the other side:
 /// a connection parked in the pool across a long tool run must be discarded
 /// rather than handed to the next turn after the NAT has already dropped it.
+///
+/// Server certificates are checked against the operating system's trust
+/// store as well as the bundled Mozilla roots. A self-hosted gateway whose
+/// certificate comes from an organization's own CA is the normal case for a
+/// local-first tool, and the OS already trusts that CA; with the bundled roots
+/// alone every request to it failed with `UnknownIssuer`. `SSL_CERT_FILE` /
+/// `SSL_CERT_DIR` replace the OS store when set (the bundled roots stay).
 pub fn http_client() -> reqwest::Client {
-    let mut b = reqwest::Client::builder()
-        .user_agent(concat!("rift/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .tcp_keepalive(std::time::Duration::from_secs(20))
-        .pool_idle_timeout(std::time::Duration::from_secs(30));
-    if let Some(t) = read_timeout() {
-        b = b.read_timeout(t);
-    }
-    b.build().unwrap_or_else(|_| reqwest::Client::new())
+    let builder = |os_roots: bool| {
+        let mut b = reqwest::Client::builder()
+            .user_agent(concat!("rift/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .tcp_keepalive(std::time::Duration::from_secs(20))
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .tls_built_in_native_certs(os_roots);
+        if let Some(t) = read_timeout() {
+            b = b.read_timeout(t);
+        }
+        b
+    };
+    // An OS store holding nothing but unparseable certificates makes the
+    // build fail. Fall back to the bundled roots rather than lose HTTPS.
+    builder(true)
+        .build()
+        .or_else(|_| builder(false).build())
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// Canonicalize a user-supplied endpoint: trim the trailing slash and default
