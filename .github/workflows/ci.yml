@@ -22,6 +22,13 @@ jobs:
       - run: rustup update stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+        env:
+          # The sandbox enforcement tests skip themselves where the OS sandbox
+          # is unavailable (an old kernel, a locked-down container). On the
+          # hosted Linux and macOS runners it must work, so there a skip
+          # would hide a broken sandbox: make it a failure instead. Windows
+          # has no backend; its tests check that commands are refused.
+          RIFT_REQUIRE_SANDBOX: ${{ matrix.os != 'windows-latest' && '1' || '0' }}
       - run: cargo clippy --workspace -- -D warnings
       - name: rustfmt
         if: matrix.os == 'ubuntu-latest'

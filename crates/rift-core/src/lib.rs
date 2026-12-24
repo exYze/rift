@@ -10,6 +10,7 @@ pub mod paths;
 pub mod permissions;
 pub mod plugins;
 pub mod prompts;
+pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod subagent;
@@ -32,6 +33,7 @@ pub use permissions::{Decision, RuleSet};
 pub use plugins::{
     commands_as_skills, load_plugins, register_tools as register_plugin_tools, Plugin,
 };
+pub use sandbox::{SandboxMode, SandboxPolicy};
 pub use session::{SavedSession, SessionStore};
 pub use skills::{load_skills, skills_prompt_section, Skill, SkillTool};
 pub use subagent::{launch_background, AgentPersona, AgentTool, SubAgentHandle};

@@ -34,6 +34,7 @@
 //!   machine); a PROJECT plugin's tools need the same one-time startup
 //!   trust prompt as project hooks/MCP — the trust key is the manifest
 //!   text itself, so any edit re-prompts.
+//!   With `permissions.sandbox` on they run confined like bash does.
 //! - **Hooks** (`"hooks": {"post_edit": [...]}`) follow the same line:
 //!   user plugins append directly, project-plugin hooks join the project
 //!   `.rift.json` hooks in the existing per-command trust flow.
@@ -254,18 +255,27 @@ impl Tool for PluginTool {
     }
 
     async fn execute(&self, args: &Map<String, Value>, ctx: &ToolCtx) -> Result<String> {
-        #[cfg(windows)]
-        let mut cmd = {
-            let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
-            let mut c = tokio::process::Command::new(shell);
-            c.arg("/C").arg(&self.def.command);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut c = tokio::process::Command::new("sh");
-            c.arg("-c").arg(&self.def.command);
-            c
+        // With the built-in sandbox on, a plugin tool is confined like any
+        // other command rift runs for the model (its arguments are the
+        // model's), and refused where the sandbox cannot be enforced.
+        // Otherwise it spawns exactly as before.
+        let mut cmd = match ctx.sandboxed_command(&self.def.command)? {
+            Some(confined) => confined,
+            None => {
+                #[cfg(windows)]
+                {
+                    let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
+                    let mut c = tokio::process::Command::new(shell);
+                    c.arg("/C").arg(&self.def.command);
+                    c
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut c = tokio::process::Command::new("sh");
+                    c.arg("-c").arg(&self.def.command);
+                    c
+                }
+            }
         };
         let mut child = cmd
             .current_dir(&ctx.cwd)
