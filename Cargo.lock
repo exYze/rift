@@ -1400,6 +1400,7 @@ name = "rift-tui"
 version = "2.9.3"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "clap",
  "ignore",
