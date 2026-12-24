@@ -285,6 +285,16 @@ A bare tool name (`Fetch`) matches every use. `Edit(...)` covers both the edit a
 
 `"hooks": {"post_edit": ["cargo check --quiet"]}` runs each command after every successful write/edit. A failing hook's output is appended to the **tool result**, so the model sees broken builds/tests immediately and fixes them in the same turn — verification stops depending on the model remembering to check. Successes just log a `hook ✓` line. Hooks in a project `.rift.json` need one-time trust at startup (they execute automatically; a cloned repo must not get that for free); user-config hooks apply as-is. Sub-agents run the same hooks.
 
+### Notifications
+
+Turns on local models are long, so rift tells you when it needs you. When a turn ends (answer ready, failed, or stopped), when a slash command that ran for a while finishes, or when a prompt starts waiting on you (a write/edit/bash approval, an `ask_user` question), the TUI rings the terminal bell and sends an OSC 9 desktop notification with a fixed message such as `rift: waiting for approval (myproject)`. A `/goal` run or a back-to-back `/loop` notifies once, when it stops — not after every turn (an interval `/loop` notifies after each round) — and the `rift swarm` TUI signals the end of the race the same way. `"notify"` in the **user** config picks when:
+
+- `"auto"` (default) — only while the terminal has reported losing focus. rift turns on the terminal's focus reporting to find out; a terminal that never reports focus changes never notifies in this mode, because rift won't ring at someone who may be watching. `/config` shows whether yours has reported one yet.
+- `"always"` — focused or not, except within a few seconds of your own last key press. For terminals without focus reporting. Also the only mode that can signal the startup trust prompts (project MCP servers, hooks, plugins): they run before the TUI can track focus, and ring only when startup was slow enough for you to have looked away.
+- `"off"` — never.
+
+What you get depends on the terminal. The bell is the portable part, and what it does (a sound, a window or taskbar flash) is the terminal's own setting — `bellStyle` in Windows Terminal, for example. The desktop notification shows in terminals that support OSC 9 notifications: iTerm2, kitty, WezTerm and Ghostty document it. Windows Terminal documents OSC 9 only for its progress-bar and working-directory sub-commands, so expect just the bell there. Inside tmux, `set -g focus-events on` lets `auto` see focus changes and `set -g allow-passthrough on` (tmux 3.3+) lets the desktop notification through. A project `.rift.json` can only make notifications quieter than your setting, never louder. TUI only: `--prompt`, `--serve` and `rift swarm --no-tui` never notify.
+
 ### Agent personas
 
 Drop `.rift/agents/<name>.md` (project) or `~/.config/rift/agents/<name>.md` (user-wide) files to define custom sub-agent types:

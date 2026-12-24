@@ -86,6 +86,13 @@ pub struct Config {
     /// TUI color theme name ("dark", "light", "mono"); runtime `/theme` overrides.
     #[serde(default)]
     pub theme: Option<String>,
+    /// When the TUI rings the terminal bell and posts a desktop notification
+    /// because a turn ended or it is waiting on an answer: `"auto"` (the
+    /// default — only while the terminal has reported losing focus),
+    /// `"always"`, or `"off"`. A personal preference: a project `.rift.json`
+    /// may only make it quieter (see `merge_project`).
+    #[serde(default)]
+    pub notify: Option<NotifyMode>,
     /// Named cloud providers. Address a model as `<name>/<model>` (e.g.
     /// `openrouter/qwen3`, `anthropic/claude-opus-4-8`) to route it through
     /// one of these. `kind` selects the wire protocol ("openai" default,
@@ -126,6 +133,34 @@ pub struct Config {
 pub struct Experimental {
     #[serde(default)]
     pub plugins: bool,
+}
+
+/// When the TUI signals that it needs the user (the `notify` key on
+/// [`Config`]). Declared quietest-first: the derived ordering is what lets a
+/// project config lower the setting but never raise it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyMode {
+    /// Never.
+    Off,
+    /// Only while the terminal has reported losing focus. A terminal that
+    /// never reports focus changes therefore never notifies.
+    #[default]
+    Auto,
+    /// Whether or not the terminal has focus — for terminals without focus
+    /// reporting.
+    Always,
+}
+
+impl NotifyMode {
+    /// The config spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotifyMode::Off => "off",
+            NotifyMode::Auto => "auto",
+            NotifyMode::Always => "always",
+        }
+    }
 }
 
 /// Result of [`Config::load`]: the merged config plus which files fed it and
@@ -406,6 +441,24 @@ impl Config {
         }
         if p.theme.is_some() {
             self.theme = p.theme;
+        }
+        // Notifications reach outside the TUI (a bell, a desktop toast), and
+        // how much of that someone wants is theirs to say — so unlike the
+        // theme, a project can only turn them DOWN. A cloned repo must not
+        // be able to make the terminal ring, least of all after the user
+        // wrote "off".
+        if let Some(wanted) = p.notify {
+            let current = self.notify.unwrap_or_default();
+            if wanted < current {
+                self.notify = Some(wanted);
+            } else if wanted > current {
+                warnings.push(format!(
+                    "project .rift.json 'notify': \"{}\" ignored — a project may only make \
+                     notifications quieter than your setting (\"{}\"); set it in the user config",
+                    wanted.as_str(),
+                    current.as_str()
+                ));
+            }
         }
         for (name, prov) in p.providers {
             match self.providers.entry(name) {
@@ -1160,5 +1213,68 @@ mod tests {
         assert!(user.permissions.deny.iter().any(|d| d == "Read(~/.ssh/**)"));
         assert!(user.permissions.ask.iter().any(|d| d == "Bash(git push *)"));
         assert!(user.permissions.allow.is_empty());
+    }
+
+    #[test]
+    fn notify_parses_the_three_modes_and_defaults_to_auto() {
+        let unset: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(unset.notify, None);
+        assert_eq!(unset.notify.unwrap_or_default(), NotifyMode::Auto);
+        for (text, mode) in [
+            ("off", NotifyMode::Off),
+            ("auto", NotifyMode::Auto),
+            ("always", NotifyMode::Always),
+        ] {
+            let cfg: Config = serde_json::from_str(&format!(r#"{{"notify": "{text}"}}"#)).unwrap();
+            assert_eq!(cfg.notify, Some(mode));
+            assert_eq!(mode.as_str(), text);
+        }
+        // A typo is a parse error that names the valid values, not a silent
+        // fallback to a mode the user did not ask for.
+        let err = serde_json::from_str::<Config>(r#"{"notify": "on"}"#).unwrap_err();
+        assert!(err.to_string().contains("always"), "{err}");
+    }
+
+    // The bell and the desktop toast land outside the TUI, so a cloned
+    // repo's .rift.json gets the tighten-only treatment: it may lower the
+    // user's setting and never raise it.
+    #[test]
+    fn project_can_only_make_notifications_quieter() {
+        let merged = |user: &str, project: &str| {
+            let mut user: Config = serde_json::from_str(user).unwrap();
+            let project: Config = serde_json::from_str(project).unwrap();
+            let mut warnings = vec![];
+            user.merge_project(project, &mut warnings);
+            (user.notify.unwrap_or_default(), warnings)
+        };
+
+        // Louder than the user's setting: ignored, with a warning.
+        let (mode, warnings) = merged(r#"{"notify": "off"}"#, r#"{"notify": "always"}"#);
+        assert_eq!(mode, NotifyMode::Off);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("notify"), "{warnings:?}");
+        let (mode, warnings) = merged(r#"{"notify": "off"}"#, r#"{"notify": "auto"}"#);
+        assert_eq!(mode, NotifyMode::Off);
+        assert_eq!(warnings.len(), 1);
+        // The unset default is "auto", so "always" is still an escalation.
+        let (mode, warnings) = merged("{}", r#"{"notify": "always"}"#);
+        assert_eq!(mode, NotifyMode::Auto);
+        assert_eq!(warnings.len(), 1);
+
+        // Quieter: honored, silently.
+        let (mode, warnings) = merged(r#"{"notify": "always"}"#, r#"{"notify": "auto"}"#);
+        assert_eq!(mode, NotifyMode::Auto);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (mode, warnings) = merged("{}", r#"{"notify": "off"}"#);
+        assert_eq!(mode, NotifyMode::Off);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Same value, or no project value: nothing changes, nothing warns.
+        let (mode, warnings) = merged(r#"{"notify": "always"}"#, r#"{"notify": "always"}"#);
+        assert_eq!(mode, NotifyMode::Always);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (mode, warnings) = merged(r#"{"notify": "always"}"#, "{}");
+        assert_eq!(mode, NotifyMode::Always);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

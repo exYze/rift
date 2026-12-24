@@ -3,6 +3,7 @@ mod clipboard;
 mod commands;
 mod github;
 mod highlight;
+mod notify;
 mod pricing;
 mod release_notes;
 mod serve;
@@ -436,6 +437,12 @@ async fn main() -> Result<()> {
     let config = loaded.config;
     // The file `/config edit` opens: highest-precedence existing one.
     let config_path = loaded.paths.last().cloned();
+    // "rift needs you" signals (bell + desktop notification) — TUI only;
+    // headless and --serve runs never read this. Created here so its clock
+    // starts near launch: the startup trust prompts measure "is the user
+    // still here?" from it.
+    let notify_mode = config.notify.unwrap_or_default();
+    let startup_notify = notify::Startup::new(notify_mode, &cwd);
     let host = cli
         .host
         .clone()
@@ -503,7 +510,10 @@ async fn main() -> Result<()> {
                     model: judge.clone(),
                     typesafe: rift_core::typesafe_client(&config).map(std::sync::Arc::new),
                 },
-                *no_tui,
+                SwarmDisplay {
+                    no_tui: *no_tui,
+                    notify: notify_mode,
+                },
             )
             .await;
         }
@@ -616,7 +626,7 @@ async fn main() -> Result<()> {
     for (name, server_cfg, from_project) in user_mcp.chain(project_mcp) {
         if from_project && !rift_core::mcp_entry_trusted(name, server_cfg) {
             let cmdline = server_cfg.target();
-            if interactive && confirm_mcp(name, cmdline.trim()) {
+            if interactive && confirm_mcp(name, cmdline.trim(), &startup_notify) {
                 if let Err(e) = rift_core::trust_mcp_entry(name, server_cfg) {
                     eprintln!("warning: could not persist MCP approval: {e:#}");
                 }
@@ -702,7 +712,7 @@ async fn main() -> Result<()> {
             if rift_core::config::hook_trusted(&key) {
                 return true;
             }
-            if interactive && confirm_plugin(&p.name, p.tools.len()) {
+            if interactive && confirm_plugin(&p.name, p.tools.len(), &startup_notify) {
                 if let Err(e) = rift_core::config::trust_hook(&key) {
                     eprintln!("warning: could not persist plugin approval: {e:#}");
                 }
@@ -736,7 +746,7 @@ async fn main() -> Result<()> {
         // machine — no prompt; project-side ones need the trust flow.
         if !from_project || rift_core::config::hook_trusted(hook) {
             post_edit_hooks.push(hook.clone());
-        } else if interactive && confirm_hook(hook) {
+        } else if interactive && confirm_hook(hook, &startup_notify) {
             if let Err(e) = rift_core::config::trust_hook(hook) {
                 eprintln!("warning: could not persist hook approval: {e:#}");
             }
@@ -985,6 +995,7 @@ async fn main() -> Result<()> {
                     providers: config.providers.clone(),
                     pricing: config.pricing.clone(),
                     theme: ui_theme,
+                    notify: notify_mode,
                 },
             )
             .await?;
@@ -1073,6 +1084,13 @@ fn restart_process(spec: app::RestartSpec) -> Result<()> {
     }
 }
 
+/// How `rift swarm` presents itself: plain streaming when `no_tui` (or
+/// piped), else the TUI — which is the only one of the two that notifies.
+struct SwarmDisplay {
+    no_tui: bool,
+    notify: notify::NotifyMode,
+}
+
 /// `rift swarm`: race N models on one task in parallel worktrees. Interactive
 /// TUI by default on a terminal; plain streaming with --no-tui (or piped).
 async fn run_swarm_cli(
@@ -1082,8 +1100,9 @@ async fn run_swarm_cli(
     models: &str,
     explore: bool,
     judge: swarm_ui::JudgeSetup,
-    no_tui: bool,
+    display: SwarmDisplay,
 ) -> Result<()> {
+    let SwarmDisplay { no_tui, notify } = display;
     let swarm_ui::JudgeSetup {
         model: judge,
         typesafe,
@@ -1127,6 +1146,7 @@ async fn run_swarm_cli(
                 model: judge,
                 typesafe,
             },
+            notify,
         )
         .await;
     }
@@ -1232,49 +1252,45 @@ async fn run_swarm_cli(
 }
 
 /// Startup y/N prompt for an untrusted project-config post_edit hook.
-fn confirm_hook(command: &str) -> bool {
-    use std::io::Write;
+fn confirm_hook(command: &str, startup: &notify::Startup) -> bool {
     eprint!(
         "project .rift.json defines a post_edit hook: `{command}`\nit will run automatically after every \
          write/edit. Run and trust it on this machine? [y/N] "
     );
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return false;
-    }
-    matches!(line.trim(), "y" | "Y" | "yes" | "YES")
+    read_yes(startup)
 }
 
 /// Startup y/N prompt for a project plugin that declares tools (commands
 /// rift will execute on the model's behalf). Trust is remembered per exact
 /// manifest — editing plugin.json re-prompts.
-fn confirm_plugin(name: &str, tool_count: usize) -> bool {
-    use std::io::Write;
+fn confirm_plugin(name: &str, tool_count: usize, startup: &notify::Startup) -> bool {
     eprint!(
         "project plugin '{name}' declares {tool_count} tool(s) — each runs a command from this \
          repo when the model calls it. Register and trust this manifest on this machine? [y/N] "
     );
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return false;
-    }
-    matches!(line.trim(), "y" | "Y" | "yes" | "YES")
+    read_yes(startup)
 }
 
 /// Startup y/N prompt for an untrusted project-config MCP server. Runs before
 /// the TUI takes over the terminal, so plain stdin is fine. Any error or
 /// non-"y" answer counts as "no".
-fn confirm_mcp(name: &str, cmdline: &str) -> bool {
-    use std::io::Write;
+fn confirm_mcp(name: &str, cmdline: &str, startup: &notify::Startup) -> bool {
     eprint!("project .rift.json defines MCP server '{name}': `{cmdline}`\nrun it now and trust it on this machine? [y/N] ");
+    read_yes(startup)
+}
+
+/// The shared tail of the startup trust prompts: with the question already
+/// printed to stderr, signal that rift is waiting (see [`notify::Startup`]
+/// for when that actually rings) and read the answer. Any error or non-"y"
+/// answer counts as "no".
+fn read_yes(startup: &notify::Startup) -> bool {
+    use std::io::Write;
     let _ = std::io::stderr().flush();
+    startup.prompt_waiting();
     let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return false;
-    }
-    matches!(line.trim(), "y" | "Y" | "yes" | "YES")
+    let read = std::io::stdin().read_line(&mut line);
+    startup.answered();
+    read.is_ok() && matches!(line.trim(), "y" | "Y" | "yes" | "YES")
 }
 
 fn indent(s: &str, pad: &str) -> String {
