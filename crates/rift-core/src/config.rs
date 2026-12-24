@@ -111,6 +111,14 @@ pub struct Config {
     /// enabled with the built-in registry.
     #[serde(default)]
     pub lsp: Option<crate::lsp::LspSetting>,
+    /// Working-tree snapshots behind `/undo` and `/rewind` (see
+    /// crate::snapshot): each turn's file changes — bash-made ones included
+    /// — are recorded in a shadow git repository under the user data dir.
+    /// Absent = on when the working directory is inside a git repository
+    /// and git is installed; `false` turns them off (the write/edit journal
+    /// remains); `true` also enables them outside a git repository.
+    #[serde(default)]
+    pub snapshots: Option<bool>,
     #[serde(default)]
     pub mcp: HashMap<String, McpServerConfig>,
     /// MCP servers that came from the *project* file. Kept separate because
@@ -376,6 +384,9 @@ impl Config {
         }
         if p.search_url.is_some() {
             self.search_url = p.search_url;
+        }
+        if p.snapshots.is_some() {
+            self.snapshots = p.snapshots;
         }
         if p.typesafe.is_some() {
             warnings.push(
