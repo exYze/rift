@@ -466,8 +466,7 @@ impl ToolCtx {
         tool: &str,
         path: &Path,
     ) -> Option<(crate::permissions::Decision, String)> {
-        let candidates = crate::permissions::path_candidates(path, &self.cwd);
-        self.rules.lock().ok()?.decide(tool, &candidates)
+        self.rules.lock().ok()?.decide_path(tool, path, &self.cwd)
     }
 
     /// A copy of the current rules, for blocking walkers (grep/glob) that

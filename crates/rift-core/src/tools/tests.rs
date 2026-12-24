@@ -495,6 +495,57 @@ fn ctx_with_rules(cwd: &Path, allow: &[&str], ask: &[&str], deny: &[&str]) -> To
     ctx
 }
 
+/// A deny rule also covers the copy of a file inside one of rift's own
+/// worktrees: `.rift/worktrees/<name>/` is a checkout of the same repository,
+/// and reading or changing the copy there is reading or changing that file.
+#[tokio::test]
+async fn deny_rule_covers_worktree_copies() {
+    let dir = std::env::temp_dir().join(format!("rift-rules-wt-test-{}", std::process::id()));
+    let wt = dir.join(".rift/worktrees/w1");
+    for root in [&dir, &wt] {
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join("secrets/key.pem"), "PRIVATE").unwrap();
+    }
+    let rules = ["Edit(secrets/**)", "Read(secrets/**)"];
+
+    // The main session, pointed at the worktree's copy.
+    let ctx = ctx_with_rules(&dir, &[], &[], &rules);
+    let mut args = Map::new();
+    args.insert(
+        "path".into(),
+        Value::String(".rift/worktrees/w1/secrets/key.pem".into()),
+    );
+    args.insert("content".into(), Value::String("overwritten".into()));
+    let err = ReadTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("permission rule"), "got: {err}");
+    let err = WriteTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("permission rule"), "got: {err}");
+    let mut gargs = Map::new();
+    gargs.insert("pattern".into(), Value::String("PRIVATE".into()));
+    gargs.insert("path".into(), Value::String(".rift/worktrees/w1".into()));
+    let out = GrepTool.execute(&gargs, &ctx).await.unwrap();
+    assert_eq!(out, "no matches");
+
+    // An agent working inside the worktree, pointed at the main tree.
+    let ctx = ctx_with_rules(&wt, &[], &[], &rules);
+    let main_file = dir.join("secrets/key.pem").display().to_string();
+    let mut args = Map::new();
+    args.insert("path".into(), Value::String(main_file));
+    args.insert("content".into(), Value::String("overwritten".into()));
+    let err = ReadTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("permission rule"), "got: {err}");
+    let err = WriteTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("permission rule"), "got: {err}");
+
+    for root in [&dir, &wt] {
+        assert_eq!(
+            std::fs::read_to_string(root.join("secrets/key.pem")).unwrap(),
+            "PRIVATE"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn deny_rule_blocks_edit_write_and_read() {
     let dir = std::env::temp_dir().join(format!("rift-rules-test-{}", std::process::id()));
