@@ -25,8 +25,23 @@ pub(super) fn is_paste_burst(gap: Duration, burst_run: u32, more_queued: bool) -
     gap < PASTE_BURST_GAP || (burst_run >= 2 && more_queued)
 }
 
-/// /goal auto-continuation cap — the backstop against a condition the model
-/// can never verify. /goal again resumes where it stopped.
+/// Bare /persistent toggles. /goal always enables the mode, even if it
+/// was already on. An inline task uses the ordinary attachment path.
+pub(super) fn persistent_command(raw: &str, enabled: bool) -> Option<(bool, &str)> {
+    let raw = raw.trim();
+    let (cmd, arg) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+    let arg = arg.trim();
+    match (cmd, arg) {
+        ("/persistent", "") => Some((!enabled, "")),
+        ("/persistent" | "/goal", "off" | "stop" | "clear") => Some((false, "")),
+        ("/persistent" | "/goal", "on") => Some((true, "")),
+        ("/persistent" | "/goal", _) => Some((true, arg)),
+        _ => None,
+    }
+}
+
+/// /goal-check auto-continuation cap — the backstop against a condition the model
+/// can never verify. /goal-check again resumes where it stopped.
 pub(super) const GOAL_MAX_RUNS: u32 = 25;
 /// /loop run cap — a week of half-hourly runs; /loop again re-arms.
 pub(super) const LOOP_MAX_RUNS: u32 = 336;

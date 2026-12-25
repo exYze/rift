@@ -111,11 +111,13 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/copy", "[all|log]", "copy last reply / whole transcript / activity log"),
     ("/diff", "", "git diff of the working tree"),
     ("/export", "", "save the transcript as markdown"),
-    ("/goal", "<condition>|clear", "work until the model verifies the goal is met (auto-continues turns)"),
+    ("/goal", "[task]|clear", "enable Persistent mode, optionally starting a task"),
+    ("/goal-check", "<condition>|clear", "classic goal checks between turns (up to 25 turns)"),
     ("/help", "", "list commands and keys"),
     ("/host", "[url]", "show or switch the model server (saved as the default) — Ollama or OpenAI-compatible, auto-detected"),
     ("/init", "", "generate a RIFT.md project guide"),
     ("/loop", "[30s|5m|2h] <prompt>|stop", "re-run a prompt or /command on an interval (or back-to-back)"),
+    ("/persistent", "[on|off|task]", "toggle extended work and verification · Tab steers · Esc cancels"),
     ("/lsp", "", "LSP diagnostics servers: detected languages and status"),
     ("/mcp", "[add [--global] <name> <cmd> [args…]|new [--global] <desc>|trust <name>]", "list MCP servers, connect an existing one, generate one, manage trust"),
     ("/merge", "<name> [--cleanup]", "apply a swarm candidate's patch"),
@@ -233,9 +235,8 @@ pub async fn run_command(
         "/worktrees" => cmd_worktrees(cx, fx).await,
         // Handled in the chat input (they drive UI state directly);
         // reachable here only via odd nesting like a /loop body.
-        "/goal" | "/loop" | "/btw" | "/bg" | "/theme" | "/deep-research" => {
-            Err(anyhow!("{cmd} runs from the chat input directly"))
-        }
+        "/persistent" | "/goal" | "/goal-check" | "/loop" | "/btw" | "/bg" | "/theme"
+        | "/deep-research" => Err(anyhow!("{cmd} runs from the chat input directly")),
         other => Err(anyhow!(
             "unknown command '{other}' — /help lists available commands"
         )),

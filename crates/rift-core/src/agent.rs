@@ -24,6 +24,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::compact;
+use crate::persistent::{PersistentTurn, SLEEP};
 use crate::tools::{ToolCtx, ToolRegistry};
 use crate::trace::{FailureCounters, ToolTraceRecord, TraceWriter, TurnTrace};
 
@@ -497,6 +498,43 @@ impl Agent {
         tx: &UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Result<TurnStats> {
+        self.run_with_mode(user_input, tx, cancel, None).await
+    }
+
+    /// A persistent task has one checkpoint, cancellation scope, and Done
+    /// event, including all waits, steering messages and verification.
+    pub async fn run_with_mode(
+        &mut self,
+        user_input: &str,
+        tx: &UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+        mode: Option<PersistentTurn>,
+    ) -> Result<TurnStats> {
+        let Some(turn) = mode else {
+            return self.run_inner(user_input, tx, cancel, None).await;
+        };
+        let deadline = turn.deadline;
+        let child = cancel.child_token();
+        let run = self.run_inner(user_input, tx, &child, Some(turn));
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => result,
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = tx.send(AgentEvent::Warning("Persistent mode reached its 24-hour limit".into()));
+                child.cancel();
+                // Let the loop pair outstanding tool calls before returning.
+                run.await
+            }
+        }
+    }
+
+    async fn run_inner(
+        &mut self,
+        user_input: &str,
+        tx: &UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+        mut mode: Option<PersistentTurn>,
+    ) -> Result<TurnStats> {
         // After an Esc-cancelled turn, tell the model the interruption was
         // deliberate — the abandoned task must not be resumed on its own.
         let user_input: String = if std::mem::take(&mut self.interrupted) {
@@ -528,8 +566,19 @@ impl Agent {
         self.ctx
             .refresh_subagent(self.client.clone(), self.cfg.clone());
 
-        let tools = self.registry.tool_defs();
-        let known = self.registry.names();
+        let mut tools = self.registry.tool_defs();
+        let mut known = self.registry.names();
+        let limit = mode
+            .as_ref()
+            .map_or(self.cfg.max_iterations, |turn| turn.limit);
+        if mode.is_some() {
+            tools.push(PersistentTurn::tool());
+            known.push(SLEEP.into());
+            let _ = tx.send(AgentEvent::Info(format!(
+                "∞ Persistent · up to 24h or {limit} steps · may use more tokens"
+            )));
+        }
+        let mut draft: Option<Message> = None;
         let start = Instant::now();
         let mut stats = TurnStats::default();
         let mut tool_records: Vec<ToolTraceRecord> = vec![];
@@ -573,20 +622,25 @@ impl Agent {
         // takes many small steps (DeepSeek-Flash style) ends with a usable
         // answer or a handoff summary instead of nothing. Tiny budgets skip
         // the machinery — with 1-4 rounds total, every round is precious.
-        let budget_wrap = self.cfg.max_iterations >= 5;
+        let budget_wrap = limit >= 5;
         let mut wrap_up_nudged = false;
 
-        for iteration in 1..=self.cfg.max_iterations {
+        for iteration in 1..=limit {
+            if let Some(turn) = &mut mode {
+                if turn.has_input() {
+                    draft = None;
+                    turn.apply_input(&mut self.messages);
+                }
+            }
             stats.iterations = iteration;
             let _ = tx.send(AgentEvent::Iteration(iteration));
 
-            let final_iteration = budget_wrap && iteration == self.cfg.max_iterations;
-            if budget_wrap && !wrap_up_nudged && iteration + 1 >= self.cfg.max_iterations {
+            let final_iteration = budget_wrap && iteration == limit;
+            if budget_wrap && !wrap_up_nudged && iteration >= limit - 1 {
                 wrap_up_nudged = true;
                 stats.failures.wrap_ups += 1;
                 let _ = tx.send(AgentEvent::Info(format!(
-                    "iteration budget nearly used ({iteration}/{}); asking the model to wrap up",
-                    self.cfg.max_iterations
+                    "iteration budget nearly used ({iteration}/{limit}); asking the model to wrap up"
                 )));
                 self.messages.push(Message::user(
                     "[system] You are nearly out of tool-call rounds for this turn. Finish NOW: \
@@ -597,8 +651,29 @@ impl Agent {
                 ));
             }
 
-            self.enforce_budget(tools_overhead, tx, &mut stats.failures)
-                .await;
+            // The compactor protects everything after the last user
+            // message. Give a long single turn a safe cut between batches
+            // of tool calls so that the active turn can also be summarized.
+            let mut overhead = tools_overhead;
+            if mode.is_some() {
+                overhead += 256;
+                if let Some(candidate) = &draft {
+                    overhead += compact::estimate_tokens(&candidate.content);
+                }
+                if self.messages.last().is_some_and(|m| m.role == Role::Tool)
+                    && compact::estimate_prompt_tokens(&self.messages, overhead, self.calibration)
+                        > compact::usable_budget(self.cfg.num_ctx)
+                {
+                    self.messages.push(Message::user(
+                        "[system] Continue the same task after compaction. Honor the latest user \
+                         feedback and stopping conditions. Recheck the latest tool result if needed.",
+                    ));
+                }
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = self.enforce_budget(overhead, tx, &mut stats.failures) => {},
+            }
 
             // Old turns' reasoning isn't needed for continuity — strip it
             // from the request (not from stored history) to save context.
@@ -607,7 +682,7 @@ impl Agent {
                 .iter()
                 .rposition(|m| m.role == Role::User)
                 .unwrap_or(0);
-            let request_messages: Vec<Message> = self
+            let mut request_messages: Vec<Message> = self
                 .messages
                 .iter()
                 .enumerate()
@@ -621,6 +696,29 @@ impl Agent {
                     }
                 })
                 .collect();
+            // Keep mode instructions and the provisional answer out of
+            // saved history. Neither should affect later ordinary turns.
+            // A review can itself discover more work and call tools.
+            // In that case the next proposed answer gets a fresh review.
+            let review = mode.is_some() && draft.is_none() && iteration < limit && !wrap_up_nudged;
+            if let Some(turn) = &mode {
+                if let Some(system) = request_messages
+                    .first_mut()
+                    .filter(|m| m.role == Role::System)
+                {
+                    turn.instructions(&mut system.content);
+                }
+                if let Some(candidate) = draft.take() {
+                    request_messages.push(candidate);
+                    request_messages.push(Message::user(
+                        "[system] Review the draft above before sending it. Verify the work against the \
+                         original request and later feedback. If changes were requested, check that you \
+                         applied them, not just described them. If gaps remain, act on them now with tools. \
+                         Otherwise give the complete final answer with evidence or explain the blocker. \
+                         The user has not seen the draft.",
+                    ));
+                }
+            }
             let unscaled_estimate =
                 compact::estimate_prompt_tokens(&request_messages, tools_overhead, 1.0);
 
@@ -636,7 +734,11 @@ impl Agent {
                 },
                 stream: true,
                 think: self.cfg.think,
-                effort: self.cfg.effort.clone(),
+                effort: if mode.is_some() {
+                    None
+                } else {
+                    self.cfg.effort.clone()
+                },
                 keep_alive: Some("10m".into()),
                 options: Some(ChatOptions {
                     num_ctx: Some(self.cfg.num_ctx),
@@ -649,6 +751,7 @@ impl Agent {
             let mut on_delta = move |delta| {
                 let _ = match delta {
                     StreamDelta::Thinking(t) => tx2.send(AgentEvent::Thinking(t)),
+                    StreamDelta::Content(_) if review => Ok(()),
                     StreamDelta::Content(c) => tx2.send(AgentEvent::Content(c)),
                     StreamDelta::ToolCall(_) => Ok(()),
                 };
@@ -663,6 +766,14 @@ impl Agent {
                     self.write_trace(user_input, "cancelled", &stats, &tool_records, tx);
                     let _ = tx.send(AgentEvent::Done(stats.clone()));
                     return Ok(stats);
+                }
+                // Discard an obsolete inference before executing its tools.
+                // In-flight tools finish normally before accepting steering.
+                Some(()) = async {
+                    mode.as_mut()?.receive().await;
+                    Some(())
+                }, if iteration < limit => {
+                    continue;
                 }
                 r = stream_fut => match r {
                     Ok(o) => o,
@@ -718,6 +829,18 @@ impl Agent {
                 }
             }
 
+            if review {
+                if msg.tool_calls.is_empty() {
+                    let _ = tx.send(AgentEvent::Info(
+                        "∞ Checking the result against the request".into(),
+                    ));
+                    draft = Some(msg);
+                    continue;
+                } else if !msg.content.is_empty() {
+                    let _ = tx.send(AgentEvent::Content(msg.content.clone()));
+                }
+            }
+
             // Providers may omit tool-call ids (Ollama always does). Synthesize
             // them before the message is stored so the id in history and the
             // tool_call_id on the result below always agree — strict
@@ -739,7 +862,8 @@ impl Agent {
                 // code) — either pure chat, or it explored with read-only
                 // tools and then "fixed" the task in its reply. Nudge once to
                 // apply for real.
-                if !final_iteration
+                if mode.is_none()
+                    && !final_iteration
                     && !used_mutating
                     && !nudged_apply
                     && !chat_output
@@ -762,7 +886,8 @@ impl Agent {
                 // the chat-only attempt entirely and retry greedily — at
                 // temperature 0 the model reliably follows the tool-calling
                 // instructions. Headless/swarm only (no human to confuse).
-                if !final_iteration
+                if mode.is_none()
+                    && !final_iteration
                     && !used_tools
                     && !retried_greedy
                     && self.cfg.always_task
@@ -851,14 +976,33 @@ impl Agent {
                     args: args_json,
                 });
 
-                let (ok, result) = match self.registry.get(&canonical) {
+                let (ok, result) = match (self.registry.get(&canonical), mode.as_mut()) {
                     // Once cancelled, every remaining call gets a "cancelled"
                     // result so the assistant message's tool_calls all stay
                     // answered and the history remains valid.
-                    Some(_) if cancel.is_cancelled() => {
-                        (false, "ERROR: cancelled by user".to_string())
+                    _ if cancel.is_cancelled() => (false, "ERROR: cancelled by user".to_string()),
+                    (_, Some(turn)) if turn.has_input() => (
+                        false,
+                        "Skipped because the user sent new instructions.".into(),
+                    ),
+                    (_, Some(turn)) if canonical == SLEEP => {
+                        let seconds = call
+                            .function
+                            .arguments
+                            .get("seconds")
+                            .and_then(|v| v.as_u64());
+                        let result = tokio::select! {
+                            _ = cancel.cancelled() => (false, "ERROR: cancelled by user".into()),
+                            result = turn.sleep(seconds) => result,
+                        };
+                        // A poll after waiting can legitimately repeat the
+                        // same read or status check.
+                        if result.0 {
+                            repeat_counts.clear();
+                        }
+                        result
                     }
-                    Some(tool) => {
+                    (Some(tool), _) => {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => (false, "ERROR: cancelled by user".to_string()),
@@ -871,7 +1015,7 @@ impl Agent {
                             },
                         }
                     }
-                    None => {
+                    (None, _) => {
                         stats.failures.unknown_tools += 1;
                         (
                             false,
@@ -933,6 +1077,9 @@ impl Agent {
             // calls. A hard cap ends the turn in a handful of steps instead
             // of grinding to max_iterations; a soft threshold first nudges
             // the model to change tack, which a capable model often acts on.
+            if mode.as_ref().is_some_and(PersistentTurn::has_input) {
+                consecutive_fail = 0;
+            }
             if consecutive_fail >= STUCK_STOP_AT {
                 stats.failures.doom_loop_trips += 1;
                 let _ = tx.send(AgentEvent::Warning(format!(
@@ -968,11 +1115,7 @@ impl Agent {
             // Hand over what the user typed meanwhile — unless no round with
             // tools is left to act on it (the budget-wrap final round has
             // none); it then goes out as the next turn instead.
-            let last_tool_round = if budget_wrap {
-                self.cfg.max_iterations - 1
-            } else {
-                self.cfg.max_iterations
-            };
+            let last_tool_round = if budget_wrap { limit - 1 } else { limit };
             if iteration < last_tool_round {
                 let queued = self.queue.take_all();
                 if !queued.is_empty() {
@@ -1001,7 +1144,7 @@ impl Agent {
         stats.duration_ms = start.elapsed().as_millis();
         let _ = tx.send(AgentEvent::Warning(format!(
             "stopped after {} iterations without a final answer",
-            self.cfg.max_iterations
+            limit
         )));
         self.write_trace(user_input, "max_iterations", &stats, &tool_records, tx);
         let _ = tx.send(AgentEvent::Done(stats.clone()));

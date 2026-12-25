@@ -268,6 +268,9 @@ struct Cli {
     /// newer release exists (never hits the network)
     #[arg(long, short = 'V')]
     version: bool,
+    /// Print the license bundled with this binary
+    #[arg(long)]
+    license: bool,
     /// Ollama server URL [default: http://localhost:11434, or `host` in config]
     #[arg(long, env = "RIFT_HOST")]
     host: Option<String>,
@@ -292,7 +295,10 @@ struct Cli {
     /// stdin, one object per line (used by the VS Code extension's chat)
     #[arg(long)]
     serve: bool,
-    /// Max agent-loop iterations per turn [default: 40, or `max_iterations` in config]
+    /// Extended single-turn work with verification and timed waits (up to 24h, may use more tokens)
+    #[arg(long, conflicts_with = "effort")]
+    persistent: bool,
+    /// Max agent-loop iterations per turn [default: 40, 1000 in persistent mode, or max_iterations in config]
     #[arg(long)]
     max_iterations: Option<usize>,
     /// Resume the most recent session
@@ -317,6 +323,25 @@ struct Cli {
     trace: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PersistentMode {
+    enabled: bool,
+    limit: usize,
+}
+
+impl PersistentMode {
+    fn begin(
+        self,
+        steering: &mut Option<mpsc::UnboundedSender<String>>,
+    ) -> Option<rift_core::PersistentTurn> {
+        self.enabled.then(|| {
+            let (sender, turn) = rift_core::PersistentTurn::new(self.limit);
+            *steering = Some(sender);
+            turn
+        })
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -388,6 +413,11 @@ enum ConfigAction {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.license {
+        print!("{}", include_str!("../../../LICENSE"));
+        return Ok(());
+    }
+
     if cli.version {
         // Same first line clap printed before (the homebrew formula's test
         // greps for it); the nudge reads only the 24h check cache, so an
@@ -458,7 +488,12 @@ async fn main() -> Result<()> {
             );
         }
     }
-    let max_iterations = cli.max_iterations.or(config.max_iterations).unwrap_or(40);
+    let explicit_limit = cli.max_iterations.or(config.max_iterations);
+    let max_iterations = explicit_limit.unwrap_or(40);
+    let persistent = PersistentMode {
+        enabled: cli.persistent,
+        limit: explicit_limit.unwrap_or(1000),
+    };
 
     // A `provider/model` string routes through a configured provider; otherwise
     // the default Ollama server at `host`. `model` becomes the bare model name;
@@ -929,6 +964,7 @@ async fn main() -> Result<()> {
             pending_plugins,
             host,
             config.providers.clone(),
+            persistent,
         )
         .await;
     }
@@ -966,12 +1002,21 @@ async fn main() -> Result<()> {
                 agent.attach_images(images);
             }
             let rates = pricing::lookup(&model, &config.pricing);
-            run_headless(agent, prompt, store, rates, cli.output_format == "json").await
+            run_headless(
+                agent,
+                prompt,
+                store,
+                rates,
+                cli.output_format == "json",
+                persistent,
+            )
+            .await
         }
         None => {
             let restart = app::run_tui(
                 agent,
                 app::TuiOptions {
+                    persistent,
                     model: model_addr,
                     store,
                     resumed: resumed_messages,
@@ -1292,6 +1337,7 @@ async fn run_headless(
     store: SessionStore,
     rates: Option<(f64, f64)>,
     json: bool,
+    persistent: PersistentMode,
 ) -> Result<()> {
     use std::io::Write;
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -1430,7 +1476,10 @@ async fn run_headless(
     agent.ctx().bg().set_notify(tx.clone());
 
     let cancel = CancellationToken::new();
-    let stats = agent.run_turn(&prompt, &tx, &cancel).await?;
+    let mode = persistent
+        .enabled
+        .then(|| rift_core::PersistentTurn::new(persistent.limit).1);
+    let stats = agent.run_with_mode(&prompt, &tx, &cancel, mode).await?;
     let cwd = std::env::current_dir()?.display().to_string();
     store.save(&agent.cfg.model, &cwd, &agent.messages)?;
     let still_running = agent.ctx().bg().running_count();
@@ -1493,6 +1542,22 @@ async fn run_headless(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_is_opt_in_and_excludes_fixed_effort() {
+        assert!(!Cli::parse_from(["rift"]).persistent);
+        let cli = Cli::parse_from([
+            "rift",
+            "--persistent",
+            "-p",
+            "monitor",
+            "--max-iterations",
+            "6",
+        ]);
+        assert!(cli.persistent);
+        assert_eq!(cli.max_iterations, Some(6));
+        assert!(Cli::try_parse_from(["rift", "--persistent", "--effort", "high"]).is_err());
+    }
 
     #[test]
     fn restart_pins_host_and_model_only_when_set() {

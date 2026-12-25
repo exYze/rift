@@ -339,6 +339,8 @@ class RiftChatProvider {
     this.proc = null;
     this.busy = false;
     this.model = '';
+    this.persistent = false;
+    this.sleeping = false;
     /** Replay log so the transcript survives the view being disposed (e.g.
      *  when dragged between primary and secondary sidebars). */
     this.log = [];
@@ -453,6 +455,7 @@ class RiftChatProvider {
     <div id="mention-popup" class="hidden"></div>
     <textarea id="input" rows="1"
       placeholder="Ask rift… (@file attaches, Enter sends, Shift+Enter newline)"></textarea>
+    <button id="btn-persistent" aria-label="Persistent mode" aria-pressed="false" data-tip="Persistent mode · work and verify for up to 24h. Can use more tokens. Tab sends feedback.">∞</button>
     <button id="btn-send" data-tip="Send message (Enter)">➤</button>
     <button id="btn-stop" data-tip="Stop — cancel the turn in progress" class="hidden">■</button>
   </div>
@@ -476,8 +479,9 @@ class RiftChatProvider {
   }
 
   postStatus() {
+    const mode = this.persistent ? (this.busy && this.sleeping ? ' · ∞ Sleeping' : ' · ∞ Persistent') : '';
     const text = this.proc
-      ? `${this.model || 'starting…'}${this.busy ? ' · working' : ''}`
+      ? `${this.model || 'starting…'}${mode}${this.busy && !this.sleeping ? ' · working' : ''}`
       : 'not running — send a message to start';
     // Status is derived state, not history: never recorded for replay.
     // ctxUsed/ctxLimit drive the header's context gauge pill.
@@ -487,6 +491,9 @@ class RiftChatProvider {
         text,
         running: !!this.proc,
         busy: this.busy,
+        persistent: this.persistent,
+        sleeping: this.sleeping,
+        canPersist: !this.commands.length || this.commands.includes('steer'),
         ctxUsed: this.proc ? this.ctxUsed : 0,
         ctxLimit: this.proc ? this.ctxLimit : 0,
         skills: this.skills || [],
@@ -614,6 +621,7 @@ class RiftChatProvider {
       this.proc = null;
       this.busy = false;
       this.commands = []; // capability set died with the process
+      this.sleeping = false;
       this.approve = null; // unknown again until the next ready
       this.reviewer.cancelAll('cancelled — rift exited');
       if (code !== 0 && code != null) {
@@ -655,6 +663,7 @@ class RiftChatProvider {
       // Skills + plugin commands, completable in the webview as /skill:<name>.
       this.skills = ev.skills || [];
       this.commands = ev.commands || [];
+      if (!this.commands.includes('steer')) this.persistent = false;
       // Approval mode: the setting is the source of truth and already rode
       // in on `hello`. Reconcile anyway in case rift started before the
       // handshake landed — and if this build can't switch at all, say so
@@ -684,8 +693,11 @@ class RiftChatProvider {
           `rift speaks serve protocol v${ev.protocol_version}; this extension expects v1 — update the extension`
         );
       }
-    } else if (ev.event === 'done') {
-      this.busy = false;
+    } else if (ev.event === 'tool_start') {
+      this.sleeping = ev.name === 'clock_sleep';
+    } else if (ev.event === 'tool_result' || ev.event === 'done') {
+      this.sleeping = false;
+      if (ev.event === 'done') this.busy = false;
     } else if (ev.event === 'edit_review') {
       // Full file contents ride on this event — route it to the diff
       // reviewer and give the webview a slim card instead of the raw event.
@@ -791,11 +803,18 @@ class RiftChatProvider {
         }
         break;
       }
+      case 'togglePersistent':
+        if (!this.busy) this.persistent = !this.persistent;
+        this.postStatus();
+        break;
       case 'send': {
+        if (this.busy && !this.persistent) break;
         this.ensureServer();
         this.post({ type: 'userEcho', text: m.text });
+        this.write(this.busy
+          ? { cmd: 'steer', text: m.text }
+          : { cmd: 'prompt', text: m.text, persistent: this.persistent });
         this.busy = true;
-        this.write({ cmd: 'prompt', text: m.text });
         this.postStatus();
         break;
       }
@@ -1019,6 +1038,8 @@ class RiftChatProvider {
   }
 
   restart(extraArgs) {
+    this.sleeping = false;
+    if (!extraArgs?.includes('--resume')) this.persistent = false;
     this.reviewer.cancelAll('cancelled — session restarted');
     if (this.proc) {
       this.proc.kill();

@@ -8,6 +8,9 @@
   const statusEl = document.getElementById('status');
   const btnSend = document.getElementById('btn-send');
   const btnStop = document.getElementById('btn-stop');
+  const btnPersistent = document.getElementById('btn-persistent');
+  let busy = false;
+  let persistent = false;
 
   /** Open assistant streaming block (accumulates content deltas). */
   let assistantEl = null;
@@ -880,13 +883,17 @@
       renderStatus();
       renderCtxGauge(m.ctxUsed, m.ctxLimit);
       btnStop.classList.toggle('hidden', !m.busy);
+      busy = m.busy;
+      persistent = m.persistent;
+      btnPersistent.disabled = busy || !m.canPersist;
+      btnPersistent.setAttribute('aria-pressed', String(persistent));
       btnSend.classList.toggle('hidden', m.busy);
       if (m.skills) skills = m.skills;
       renderApprove(m.autoApprove);
       // Busy is the extension's own turn state: it goes true the moment the
       // prompt is sent and false on `done` (or a crash/cancel), so the dots
       // can never outlive the turn that started them.
-      if (m.busy) showTyping();
+      if (m.busy && !m.sleeping) showTyping();
       else hideTyping();
     } else if (m.type === 'insert') {
       input.value += m.text;
@@ -924,6 +931,7 @@
   });
 
   function send() {
+    if (busy && !persistent) return;
     const text = input.value.trim();
     if (!text) return;
     closeMention();
@@ -957,7 +965,10 @@
         return;
       }
     }
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (busy && persistent && e.key === 'Escape') {
+      e.preventDefault();
+      vscode.postMessage({ type: 'cancel' });
+    } else if (!e.shiftKey && (e.key === 'Enter' || (busy && persistent && e.key === 'Tab' && input.value.trim()))) {
       e.preventDefault();
       send();
     }
@@ -967,6 +978,10 @@
     updateMention();
   });
   btnSend.addEventListener('click', send);
+  btnPersistent.addEventListener('click', () => {
+    vscode.postMessage({ type: 'togglePersistent' });
+    input.focus();
+  });
   btnStop.addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
   document.getElementById('btn-undo').addEventListener('click', () => vscode.postMessage({ type: 'undo' }));
   document.getElementById('btn-history').addEventListener('click', () => vscode.postMessage({ type: 'history' }));

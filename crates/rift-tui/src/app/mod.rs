@@ -61,7 +61,12 @@ mod tests;
 /// (with any image attachments from @-mentions), or a slash command
 /// handled locally.
 enum UiMsg {
-    Prompt(String, Vec<String>, CancellationToken),
+    Prompt(
+        String,
+        Vec<String>,
+        CancellationToken,
+        Option<rift_core::PersistentTurn>,
+    ),
     Command(String, CancellationToken),
 }
 
@@ -115,6 +120,9 @@ enum LogView {
 }
 
 struct App {
+    persistent: crate::PersistentMode,
+    steering: Option<mpsc::UnboundedSender<String>>,
+    sleeping: bool,
     model: String,
     theme: theme::Theme,
     transcript: Pane,
@@ -144,8 +152,8 @@ struct App {
     /// Set by /restart: after teardown, main relaunches the (possibly
     /// updated) binary resuming this session.
     restart: bool,
-    /// /goal: completion condition; turns auto-continue until the model
-    /// verifies it (GOAL MET line) or the run cap / /goal clear stops it.
+    /// /goal-check: completion condition; turns auto-continue until the model
+    /// verifies it (GOAL MET line) or the run cap / /goal-check clear stops it.
     goal: Option<GoalState>,
     /// /loop: recurring prompt/command, fixed interval or back-to-back.
     loop_state: Option<LoopState>,
@@ -217,7 +225,7 @@ struct App {
     /// still streaming) and restored verbatim to the input on Esc.
     queue: rift_core::InputQueue,
     /// The in-flight turn is a queued message sent between auto turns, not
-    /// part of a /goal run: after_turn leaves the goal (and its pending
+    /// part of a /goal-check run: after_turn leaves the goal (and its pending
     /// continuation) alone instead of judging it against this reply.
     side_turn: bool,
     /// Background task registry — /bg reports are read in full from here
@@ -271,6 +279,9 @@ impl App {
             cancel: None,
             quit: false,
             restart: false,
+            persistent: crate::PersistentMode::default(),
+            steering: None,
+            sleeping: false,
             goal: None,
             loop_state: None,
             pending_auto: None,
@@ -615,8 +626,34 @@ impl App {
         cancel
     }
 
+    fn prompt(&mut self, text: String, images: Vec<String>, cancel: CancellationToken) -> UiMsg {
+        UiMsg::Prompt(
+            text,
+            images,
+            cancel,
+            self.persistent.begin(&mut self.steering),
+        )
+    }
+
+    fn steer(&mut self) {
+        if let Some(sender) = &self.steering {
+            if sender.send(self.input.clone()).is_err() {
+                self.status = "turn ended · Enter to send as a new task".into();
+                return;
+            }
+            let text = std::mem::take(&mut self.input);
+            self.cursor = 0;
+            self.history.push(text.clone());
+            self.history_idx = None;
+            self.transcript.push_block(Kind::User, text);
+            self.status = "feedback sent".into();
+        }
+    }
+
     /// Clear the turn-in-flight state (busy flag, cancel token, spinner clock).
     fn idle(&mut self) {
+        self.steering = None;
+        self.sleeping = false;
         self.busy = false;
         self.cancel = None;
         self.turn_started = None;
@@ -637,12 +674,14 @@ impl App {
                 self.transcript.append_stream(Kind::Assistant, &c);
             }
             AgentEvent::ToolStart { name, args } => {
+                self.sleeping = name == "clock_sleep" && self.steering.is_some();
                 self.session_stats.tool_calls += 1;
                 self.log
                     .push_block(Kind::Tool, tool_call_summary(&name, &args));
                 self.status = format!("running {name}…");
             }
             AgentEvent::ToolResult { name, ok, preview } => {
+                self.sleeping = false;
                 if ok && matches!(name.as_str(), "write" | "edit") {
                     self.diff_stale = true;
                 }
@@ -796,7 +835,7 @@ impl App {
         }
     }
 
-    /// Post-turn /goal and /loop bookkeeping. `ran` is false when the turn
+    /// Post-turn /goal-check and /loop bookkeeping. `ran` is false when the turn
     /// errored out before a single model step (don't auto-continue into a
     /// tight error loop).
     fn after_turn(&mut self, cancelled: bool, ran: bool) {
@@ -811,7 +850,7 @@ impl App {
             if let Some(g) = self.goal.take() {
                 self.transcript.push_block(
                     Kind::Info,
-                    format!("◎ goal cancelled — /goal {} resumes it", g.condition),
+                    format!("◎ goal cancelled — /goal-check {} resumes it", g.condition),
                 );
             }
             if self.loop_state.take().is_some() {
@@ -833,7 +872,7 @@ impl App {
                 self.transcript.push_block(
                     Kind::Warn,
                     format!(
-                        "! goal paused — the turn failed; /goal {} resumes it",
+                        "! goal paused — the turn failed; /goal-check {} resumes it",
                         goal.condition
                     ),
                 );
@@ -841,7 +880,7 @@ impl App {
                 self.transcript.push_block(
                     Kind::Warn,
                     format!(
-                        "! goal not met after {GOAL_MAX_RUNS} turns — stopping; /goal {} resumes it",
+                        "! goal not met after {GOAL_MAX_RUNS} turns — stopping; /goal-check {} resumes it",
                         goal.condition
                     ),
                 );
@@ -849,7 +888,7 @@ impl App {
                 goal.runs += 1;
                 self.transcript.push_block(
                     Kind::Info,
-                    format!("◎ goal not met — continuing (turn {}/{GOAL_MAX_RUNS}) · Esc or /goal clear stops", goal.runs),
+                    format!("◎ goal not met — continuing (turn {}/{GOAL_MAX_RUNS}) · Esc or /goal-check clear stops", goal.runs),
                 );
                 self.pending_auto = Some(goal_continuation(&goal.condition));
                 self.goal = Some(goal);
@@ -1114,6 +1153,7 @@ pub(crate) fn read_image_data_url(
 
 /// Everything run_tui needs beyond the agent itself.
 pub struct TuiOptions {
+    pub persistent: crate::PersistentMode,
     pub model: String,
     pub store: SessionStore,
     pub resumed: Vec<Message>,

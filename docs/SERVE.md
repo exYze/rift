@@ -40,7 +40,8 @@ stdin EOF → process exits (in-flight turn cancelled, session saved)
 | command | fields | notes |
 |---|---|---|
 | `hello` | `edit_review`: bool, `approve`?: bool | Capability handshake. Idempotent; send once at spawn. Answered with a `capabilities` event. `approve` (added in 2.7.0, optional) sets approval mode as part of the handshake — before anything can prompt — so a consumer that opens in auto-approve never flashes a question it would have suppressed a moment later. Untrusted project-plugin prompts are deferred to this handshake for the same reason. |
-| `prompt` | `text`: string | Starts a turn. Rejected with a `warning` event while a turn is running. Text beginning `/skill:<name> [task]` expands that skill (or plugin command) exactly like the TUI; an unknown name is a `warning`, not a turn. |
+| `prompt` | `text`: string, `persistent`?: bool | Starts a turn. Rejected with a `warning` event while a turn is running. Text beginning `/skill:<name> [task]` expands that skill (or plugin command) exactly like the TUI. An unknown name produces a warning. The optional flag overrides the `--persistent` launch default for this turn. |
+| `steer` | `text`: string | Send feedback to an active persistent turn. Wakes a timed wait immediately. An ordinary tool already running can finish. Empty input and steering outside a persistent turn produce warnings. |
 | `answer` | `id`: number, `text`: string | Answers a pending `ask` by id. Unknown ids are ignored. |
 | `edit_decision` | `id`: number, `apply`: bool, `content`?: string | Decides a pending `edit_review`. `apply:true` writes `content` (the accepted-hunk subset the reviewer assembled) or, when `content` is absent, the proposal verbatim. `apply:false` rejects. |
 | `cancel` | — | Cancels the in-flight turn. Pending reviews are closed (`edit_review_closed`). |
@@ -96,6 +97,8 @@ Session and status:
 | `task_started` / `task_finished` | `id`, `label` (+ `ok`, `preview` on finish) | Background bash/agent tasks. |
 
 ## Semantics worth building against
+
+**Persistent turns.** Check for `steer` in `ready.commands` before exposing the toggle. The `ready.persistent` boolean reports the launch default. Send `{"cmd":"prompt","text":"Check the build","persistent":true}`, then `{"cmd":"steer","text":"Also check lint"}` during the same turn. Show a sleeping state between `tool_start` and `tool_result` for `clock_sleep`. The usual `cancel`, approval, and review commands still apply. One `done` ends the entire turn.
 
 - **One turn at a time.** `prompt` while busy → `warning`, not a queue.
 - **One id space.** `ask` and `edit_review` ids come from the same counter;

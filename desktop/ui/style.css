@@ -642,6 +642,11 @@ body.theme-light .hljs-deletion { color: #cd3131; }
   padding: 6px 8px;
 }
 .btn-stop { color: var(--vscode-errorForeground); }
+.btn-persistent { font-size: 20px; line-height: 1; }
+.btn-persistent[aria-pressed="true"] {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
 
 .panel-footer {
   display: flex;

@@ -10,6 +10,7 @@
 //! PROTOCOL_VERSION — which is the breaking change 2.0 exists for.
 //!
 //! Commands:  {"cmd":"hello","edit_review":bool} | {"cmd":"prompt","text":…}
+//!            | {"cmd":"steer","text":…}
 //!            | {"cmd":"answer","id":…,"text":…} | {"cmd":"cancel"} | {"cmd":"undo"}
 //!            | {"cmd":"edit_decision","id":…,"apply":bool,"content":…}
 //!            | {"cmd":"list_sessions"} | {"cmd":"list_models"}
@@ -74,6 +75,7 @@ const COMMANDS: &[&str] = &[
     "list_models",
     "set_model",
     "set_approval",
+    "steer",
 ];
 
 /// One event object per stdout line, flushed immediately — the consumer on
@@ -333,7 +335,7 @@ fn offer_plugin_trust(
 /// because the agent owns its `ToolCtx`, and routing through the same queue
 /// keeps it serialized with turns.
 enum ServeCmd {
-    Prompt(String, CancellationToken),
+    Prompt(String, CancellationToken, Option<rift_core::PersistentTurn>),
     Undo,
     /// The consumer answered a project-plugin trust ask with "trust":
     /// persist the approval and register the plugin's tools (and hooks)
@@ -356,6 +358,7 @@ pub async fn run_serve(
     pending_plugins: Vec<rift_core::Plugin>,
     host: String,
     providers: HashMap<String, ProviderConfig>,
+    persistent: crate::PersistentMode,
 ) -> Result<()> {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<ServeCmd>();
@@ -393,8 +396,8 @@ pub async fn run_serve(
     let agent_task = tokio::spawn(async move {
         while let Some(cmd) = prompt_rx.recv().await {
             match cmd {
-                ServeCmd::Prompt(prompt, cancel) => {
-                    if let Err(e) = agent.run_turn(&prompt, &turn_ev, &cancel).await {
+                ServeCmd::Prompt(prompt, cancel, mode) => {
+                    if let Err(e) = agent.run_with_mode(&prompt, &turn_ev, &cancel, mode).await {
                         let _ = turn_ev.send(AgentEvent::Warning(format!("error: {e:#}")));
                         let _ = turn_ev.send(AgentEvent::Done(TurnStats::default()));
                     }
@@ -494,6 +497,7 @@ pub async fn run_serve(
 
     emit(json!({
         "event": "ready",
+        "persistent": persistent.enabled,
         "model": model,
         "session": session_path,
         "cwd": cwd,
@@ -541,6 +545,7 @@ pub async fn run_serve(
         HashMap::new();
     let mut ask_seq: u64 = 0;
     let mut current_cancel: Option<CancellationToken> = None;
+    let mut steering: Option<mpsc::UnboundedSender<String>> = None;
     let mut busy = false;
     let mut asks_open = true;
     let mut reviews_open = true;
@@ -559,6 +564,7 @@ pub async fn run_serve(
                 let Some(ev) = ev else { break };
                 if matches!(ev, AgentEvent::Done(_)) {
                     busy = false;
+                    steering = None;
                     current_cancel = None;
                     // Any review still pending when the turn ends is
                     // orphaned (its tool is gone) — a later edit_decision
@@ -657,6 +663,12 @@ pub async fn run_serve(
                             );
                         }
                     }
+                    Some("steer") => {
+                        let text = v["text"].as_str().unwrap_or("").trim();
+                        if text.is_empty() || !steering.as_ref().is_some_and(|s| s.send(text.to_owned()).is_ok()) {
+                            emit(json!({"event":"warning","text":"steering requires text and an active persistent turn"}));
+                        }
+                    }
                     Some("prompt") => {
                         let mut text = v["text"].as_str().unwrap_or("").to_string();
                         if text.trim().is_empty() {
@@ -703,7 +715,11 @@ pub async fn run_serve(
                         let cancel = CancellationToken::new();
                         current_cancel = Some(cancel.clone());
                         busy = true;
-                        let _ = prompt_tx.send(ServeCmd::Prompt(text, cancel));
+                        let mode = crate::PersistentMode {
+                            enabled: v["persistent"].as_bool().unwrap_or(persistent.enabled),
+                            ..persistent
+                        };
+                        let _ = prompt_tx.send(ServeCmd::Prompt(text, cancel, mode.begin(&mut steering)));
                     }
                     Some("answer") => {
                         let id = v["id"].as_u64().unwrap_or(0);
@@ -791,7 +807,7 @@ pub async fn run_serve(
                         ctl.set_approval(approve);
                         emit(json!({"event": "approval_changed", "approve": approve}));
                     }
-                    _ => emit(json!({"event": "warning", "text": "unknown cmd (expected prompt/answer/edit_decision/cancel/undo/list_sessions/list_models/set_model/set_approval)"})),
+                    _ => emit(json!({"event": "warning", "text": format!("unknown cmd (expected {})", COMMANDS.join("/"))})),
                 }
             }
         }
@@ -1050,6 +1066,7 @@ mod tests {
             "list_models",
             "set_model",
             "set_approval",
+            "steer",
         ] {
             assert!(
                 COMMANDS.contains(&cmd),

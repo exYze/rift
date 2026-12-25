@@ -12,6 +12,10 @@ Where opencode moved its desktop app *to* Electron, rift's stays a small
 Rust binary over the OS webview (WebView2 on Windows, WebKit on
 macOS/Linux) — same philosophy as the ~14MB CLI.
 
+Select **∞** beside the input for [Persistent mode](../README.md#persistent-mode).
+Send feedback with **Tab** or **Enter** while Rift works or sleeps.
+Use **Stop** or **Esc** in the input to cancel. Extended turns can use more tokens.
+
 ## Layout
 
 ```

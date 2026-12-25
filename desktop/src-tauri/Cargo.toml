@@ -4,7 +4,7 @@
 # over the serve protocol, not by linking rift-core.
 [package]
 name = "rift-desktop"
-version = "2.9.3"
+version = "3.0.0"
 edition = "2021"
 license-file = "../../LICENSE"
 repository = "https://github.com/exYze/rift"

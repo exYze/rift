@@ -12,6 +12,7 @@ use super::*;
 
 pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpec>> {
     let TuiOptions {
+        persistent,
         model,
         store,
         resumed,
@@ -84,11 +85,11 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
         let _ = ev_tx.send(AgentEvent::Context { used, limit });
         while let Some(msg) = prompt_rx.recv().await {
             match msg {
-                UiMsg::Prompt(prompt, images, cancel) => {
+                UiMsg::Prompt(prompt, images, cancel, mode) => {
                     if !images.is_empty() {
                         agent.attach_images(images);
                     }
-                    if let Err(e) = agent.run_turn(&prompt, &ev_tx, &cancel).await {
+                    if let Err(e) = agent.run_with_mode(&prompt, &ev_tx, &cancel, mode).await {
                         let _ = ev_tx.send(AgentEvent::Warning(format!("error: {e:#}")));
                         let _ = ev_tx.send(AgentEvent::Done(TurnStats::default()));
                     }
@@ -132,6 +133,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
     }));
 
     let mut app = App::new(model, skills, theme, cwd_ui.clone());
+    app.persistent = persistent;
     app.queue = input_queue;
     app.bg_tasks = ui_ctx.bg().clone();
     app.push_logo();
@@ -358,13 +360,13 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                 format!("· attaching {} image(s)", images.len()),
                             );
                         }
-                        // Runs ahead of any pending /goal continuation, which
+                        // Runs ahead of any pending /goal-check continuation, which
                         // must not be judged against this reply.
                         app.side_turn = true;
                         let cancel = app.begin_turn();
                         app.status = "sending queued message…".into();
                         app.last_prompt = Some(text.clone());
-                        let _ = prompt_tx.send(UiMsg::Prompt(text, images, cancel));
+                        let _ = prompt_tx.send(app.prompt(text, images, cancel));
                         needs_redraw = true;
                         continue;
                     }
@@ -427,7 +429,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                         } else {
                             let cancel = app.begin_turn();
                             app.status = "auto turn — sending…".into();
-                            let _ = prompt_tx.send(UiMsg::Prompt(text, vec![], cancel));
+                            let _ = prompt_tx.send(UiMsg::Prompt(text, vec![], cancel, None));
                         }
                         needs_redraw = true;
                     }
@@ -679,6 +681,14 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                             app.input.replace_range(from..app.cursor, "");
                             app.cursor = from;
                         }
+                        KeyCode::Tab
+                            if app.steering.is_some()
+                                && app.answering.is_none()
+                                && !app.input.trim().is_empty()
+                                && popup_len == 0 =>
+                        {
+                            app.steer();
+                        }
                         KeyCode::Tab => {
                             if let Some((name, args, _)) =
                                 palette.get(app.palette_idx.min(palette.len().saturating_sub(1)))
@@ -758,7 +768,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                     app.transcript.push_block(
                                         Kind::Info,
                                         format!(
-                                            "◎ goal cancelled — /goal {} resumes it",
+                                            "◎ goal cancelled — /goal-check {} resumes it",
                                             g.condition
                                         ),
                                     );
@@ -939,6 +949,19 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                     }
                                 }
                             } else if app.busy
+                                && app.steering.is_some()
+                                && matches!(
+                                    app.input.trim(),
+                                    "/persistent off" | "/goal clear" | "/goal stop"
+                                )
+                            {
+                                app.persistent.enabled = false;
+                                app.input.clear();
+                                app.cursor = 0;
+                                if let Some(cancel) = &app.cancel {
+                                    cancel.cancel();
+                                }
+                            } else if app.busy
                                 && !app.input.trim().is_empty()
                                 && !app.input.trim_start().starts_with('/')
                             {
@@ -979,8 +1002,32 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                 app.history_idx = None;
                                 app.transcript.push_block(Kind::User, raw.clone());
                                 let cancel = app.begin_turn();
+                                let raw = if let Some((enabled, task)) =
+                                    persistent_command(&raw, app.persistent.enabled)
+                                {
+                                    app.persistent.enabled = enabled;
+                                    if task.is_empty() {
+                                        app.idle();
+                                        app.status = if enabled {
+                                            "∞ Persistent on · may use more tokens · /persistent off to disable".into()
+                                        } else {
+                                            "Persistent off".into()
+                                        };
+                                        app.transcript.push_block(Kind::Info, app.status.clone());
+                                        continue;
+                                    }
+                                    task.to_owned()
+                                } else {
+                                    raw
+                                };
                                 let trimmed = raw.trim().to_string();
-                                if let Some(q) = trimmed.strip_prefix("/deep-research") {
+                                if app.persistent.enabled
+                                    && (trimmed == "/think" || trimmed.starts_with("/think "))
+                                {
+                                    app.idle();
+                                    app.status = "∞ Persistent manages effort · use /persistent off before /think".into();
+                                    app.transcript.push_block(Kind::Info, app.status.clone());
+                                } else if let Some(q) = trimmed.strip_prefix("/deep-research") {
                                     // Canned research orchestration through the
                                     // normal agent loop (the /init pattern).
                                     let q = q.trim();
@@ -992,7 +1039,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                         );
                                     } else {
                                         app.status = "deep research underway…".into();
-                                        let _ = prompt_tx.send(UiMsg::Prompt(
+                                        let _ = prompt_tx.send(app.prompt(
                                             DEEP_RESEARCH_PROMPT.replace("{q}", q),
                                             vec![],
                                             cancel,
@@ -1013,7 +1060,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                 } else if trimmed == "/init" {
                                     // Syntactic sugar: a canned prompt through the normal agent loop.
                                     app.status = "generating RIFT.md…".into();
-                                    let _ = prompt_tx.send(UiMsg::Prompt(
+                                    let _ = prompt_tx.send(app.prompt(
                                         INIT_PROMPT.to_string(),
                                         vec![],
                                         cancel,
@@ -1067,11 +1114,8 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                             s.name, s.body
                                         );
                                             app.status = format!("running skill {name}…");
-                                            let _ = prompt_tx.send(UiMsg::Prompt(
-                                                prompt,
-                                                vec![],
-                                                cancel,
-                                            ));
+                                            let _ =
+                                                prompt_tx.send(app.prompt(prompt, vec![], cancel));
                                         }
                                         None => {
                                             app.idle();
@@ -1101,8 +1145,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                             .replace("{dir}", &dir)
                                             .replace("{scope}", scope)
                                             .replace("{desc}", &desc);
-                                        let _ =
-                                            prompt_tx.send(UiMsg::Prompt(prompt, vec![], cancel));
+                                        let _ = prompt_tx.send(app.prompt(prompt, vec![], cancel));
                                     }
                                 } else if let Some(rest) = trimmed.strip_prefix("/mcp new") {
                                     // Self-extension: the agent writes AND tests a
@@ -1127,8 +1170,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                             .replace("{args_path}", &p.args_path)
                                             .replace("{trust_note}", p.trust_note)
                                             .replace("{desc}", &desc);
-                                        let _ =
-                                            prompt_tx.send(UiMsg::Prompt(prompt, vec![], cancel));
+                                        let _ = prompt_tx.send(app.prompt(prompt, vec![], cancel));
                                     }
                                 } else if trimmed == "/skills" {
                                     app.idle();
@@ -1189,12 +1231,14 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                     } else {
                                         app.apply_theme(arg);
                                     }
-                                } else if trimmed == "/goal" || trimmed.starts_with("/goal ") {
+                                } else if trimmed == "/goal-check"
+                                    || trimmed.starts_with("/goal-check ")
+                                {
                                     // Completion-condition mode: the turn starts now
                                     // and auto-continues until the model verifies
                                     // the goal (GOAL MET line) or a stop.
                                     let arg = trimmed
-                                        .strip_prefix("/goal")
+                                        .strip_prefix("/goal-check")
                                         .unwrap_or_default()
                                         .trim()
                                         .to_string();
@@ -1205,13 +1249,13 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                             Some(g) => app.transcript.push_block(
                                                 Kind::Info,
                                                 format!(
-                                                    "◎ goal active (turn {}/{GOAL_MAX_RUNS}): {}\nEsc or /goal clear stops it",
+                                                    "◎ goal active (turn {}/{GOAL_MAX_RUNS}): {}\nEsc or /goal-check clear stops it",
                                                     g.runs, g.condition
                                                 ),
                                             ),
                                             None => app.transcript.push_block(
                                                 Kind::Info,
-                                                "no active goal — /goal <condition> keeps the agent working until the model verifies it's met".into(),
+                                                "no active goal — /goal-check <condition> keeps the agent working until the model verifies it's met".into(),
                                             ),
                                         }
                                         }
@@ -1235,12 +1279,13 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                                 runs: 1,
                                             });
                                             app.status = format!(
-                                            "◎ goal set — auto-continues up to {GOAL_MAX_RUNS} turns · Esc or /goal clear stops"
+                                            "◎ goal set — auto-continues up to {GOAL_MAX_RUNS} turns · Esc or /goal-check clear stops"
                                         );
                                             let _ = prompt_tx.send(UiMsg::Prompt(
                                                 goal_initial(&arg),
                                                 vec![],
                                                 cancel,
+                                                None,
                                             ));
                                         }
                                     }
@@ -1333,7 +1378,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                             Kind::Info,
                                             format!("↻ {}", p.chars().take(80).collect::<String>()),
                                         );
-                                        let _ = prompt_tx.send(UiMsg::Prompt(p, vec![], cancel));
+                                        let _ = prompt_tx.send(app.prompt(p, vec![], cancel));
                                     } else {
                                         app.idle();
                                         app.transcript.push_block(
@@ -1422,7 +1467,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                         images.append(&mut app.pending_paste);
                                     }
                                     app.last_prompt = Some(expanded.clone());
-                                    let _ = prompt_tx.send(UiMsg::Prompt(expanded, images, cancel));
+                                    let _ = prompt_tx.send(app.prompt(expanded, images, cancel));
                                 }
                             }
                         }

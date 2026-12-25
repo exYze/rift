@@ -229,6 +229,8 @@
       this.busy = false;
       this.model = '';
       this.commands = [];
+      this.persistent = false;
+      this.sleeping = false;
       this.skills = [];
       this.sessionPath = null;
       this.ctxUsed = 0;
@@ -295,6 +297,12 @@
       this.input = $('.input');
       this.btnSend = $('.btn-send');
       this.btnStop = $('.btn-stop');
+      this.btnPersistent = $('.btn-persistent');
+      this.btnPersistent.addEventListener('click', () => {
+        this.persistent = !this.persistent;
+        this.renderStatus();
+        this.input.focus();
+      });
       this.mentionPopup = $('.mention-popup');
       this.modelSelect = $('.model-select');
 
@@ -401,6 +409,8 @@
       this.toolGroup = null;
       this.agentLanes.clear();
       this.busy = false;
+      this.sleeping = false;
+      if (!extraArgs.includes('--resume')) this.persistent = false;
       this.ctxUsed = 0;
       this.ctxLimit = 0;
       if (!extraArgs.length) this.sessionPath = null;
@@ -423,11 +433,12 @@
     submit() {
       const text = this.input.value.trim();
       if (!text) return;
+      if (this.busy && !this.persistent) return;
       this.closeMention();
       this.ensureRunning();
       this.userBubble(text);
+      this.send(this.busy ? { cmd: 'steer', text } : { cmd: 'prompt', text, persistent: this.persistent });
       this.busy = true;
-      this.send({ cmd: 'prompt', text });
       this.input.value = '';
       this.autosize();
       this.renderStatus();
@@ -753,11 +764,14 @@
     renderStatus() {
       let active = 0;
       for (const lane of this.agentLanes.values()) if (!lane.done) active++;
+      const mode = this.persistent ? (this.busy && this.sleeping ? ' · ∞ Sleeping' : ' · ∞ Persistent') : '';
       const base = this.running
-        ? `${this.model || 'starting…'}${this.busy ? ' · working' : ''}`
+        ? `${this.model || 'starting…'}${mode}${this.busy && !this.sleeping ? ' · working' : ''}`
         : 'not running — send a message to start';
       this.statusEl.textContent = base + (active ? ` · ⧉ ${active} running` : '');
       this.btnStop.classList.toggle('hidden', !this.busy);
+      this.btnPersistent.disabled = this.busy || (this.commands.length > 0 && !this.commands.includes('steer'));
+      this.btnPersistent.setAttribute('aria-pressed', String(this.persistent));
       this.btnSend.classList.toggle('hidden', this.busy);
       this.busyEl.classList.toggle('hidden', !this.busy);
       this.renderCtx();
@@ -801,6 +815,7 @@
           if (ev.session) this.sessionPath = ev.session;
           this.skills = ev.skills || [];
           this.commands = ev.commands || [];
+          if (!this.commands.includes('steer')) this.persistent = false;
           if (this.commands.includes('list_models')) this.send({ cmd: 'list_models' });
           this.send({ cmd: 'list_sessions' });
           this.line('line-info', `session ready · ${ev.model}`);
@@ -837,6 +852,7 @@
           break;
         }
         case 'tool_start': {
+          this.sleeping = ev.name === 'clock_sleep';
           this.assistantEl = null;
           this.assistantRaw = '';
           this.thinkingEl = null;
@@ -851,6 +867,7 @@
           break;
         }
         case 'tool_result': {
+          this.sleeping = false;
           const preview = (ev.preview || '').replace(/\s+$/, '');
           const first = preview.split('\n')[0].slice(0, 80);
           if (this.pendingTool && this.pendingTool.name === ev.name) {
@@ -936,6 +953,7 @@
         }
         case 'done': {
           this.busy = false;
+          this.sleeping = false;
           this.closeTurnBlocks();
           for (const lane of this.agentLanes.values()) {
             if (!lane.done && !lane.tag.startsWith('task #')) this.finishLane(lane, '◼', false);
@@ -954,6 +972,7 @@
     }
 
     onExit(code, stderrTail) {
+      this.sleeping = false;
       this.running = false;
       this.busy = false;
       this.commands = [];
@@ -1086,7 +1105,10 @@
           return;
         }
       }
-      if (e.key === 'Enter' && !e.shiftKey) {
+      if (this.busy && this.persistent && e.key === 'Escape') {
+        e.preventDefault();
+        this.send({ cmd: 'cancel' });
+      } else if (!e.shiftKey && (e.key === 'Enter' || (this.busy && this.persistent && e.key === 'Tab' && this.input.value.trim()))) {
         e.preventDefault();
         this.submit();
       }

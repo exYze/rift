@@ -2,7 +2,7 @@
   "name": "rift-vscode",
   "displayName": "Rift",
   "description": "Rift — a fast terminal coding agent for local Ollama models, integrated into VS Code",
-  "version": "2.9.3",
+  "version": "3.0.0",
   "publisher": "exYze",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

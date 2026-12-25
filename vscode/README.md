@@ -9,6 +9,10 @@ works exactly as it does standalone: approval prompts, sessions
 (`/quit`-safe autosave, `--continue`), skills, MCP servers, sub-agents,
 project memory, `/fork`, swarm, web search, the live diff pane — all of it.
 
+Select **∞** beside the input for [Persistent mode](https://github.com/exYze/rift#persistent-mode).
+Send feedback with **Tab** or **Enter** while Rift works or sleeps.
+Use **Stop** or **Esc** in the input to cancel. Extended turns can use more tokens.
+
 ## Features
 
 ### Inline diff review — accept or reject each hunk

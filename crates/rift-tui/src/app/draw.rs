@@ -226,6 +226,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             busy_marker,
             Style::default().fg(if app.busy { t.warn } else { t.ok }),
         ),
+        Span::styled(
+            if app.sleeping {
+                "∞ Sleeping · "
+            } else if app.persistent.enabled {
+                "∞ Persistent · "
+            } else {
+                ""
+            },
+            Style::default().fg(t.accent),
+        ),
         Span::styled(ctx_note, Style::default().fg(ctx_color)),
         Span::styled(
             format!("{}{elapsed_note}", app.status),
@@ -240,6 +250,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let line_count = app.input.lines().count();
     let input_title = if app.answering.is_some() {
         " your answer (Enter send · Esc skip) ".to_string()
+    } else if app.steering.is_some() {
+        " input (Tab to steer · Esc to cancel) ".to_string()
     } else if app.busy {
         " input (Esc cancels the running turn) ".to_string()
     } else if line_count > 1 {

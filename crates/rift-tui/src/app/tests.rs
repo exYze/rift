@@ -413,6 +413,36 @@ fn interval_parses_units_and_rejects_junk() {
 }
 
 #[test]
+fn persistent_commands_toggle_and_steer_only_the_running_task() {
+    assert_eq!(persistent_command("/persistent", false), Some((true, "")));
+    assert_eq!(persistent_command("/persistent", true), Some((false, "")));
+    assert_eq!(persistent_command("/goal", true), Some((true, "")));
+    assert_eq!(
+        persistent_command("/goal fix tests", false),
+        Some((true, "fix tests"))
+    );
+    assert_eq!(persistent_command("/goal clear", true), Some((false, "")));
+    assert_eq!(persistent_command("/goal-check task", true), None);
+    let mut app = App::new("m".into(), vec![], theme::DARK, std::env::temp_dir());
+    app.persistent = crate::PersistentMode {
+        enabled: true,
+        limit: 10,
+    };
+    let msg = app.prompt("test".into(), vec![], CancellationToken::new());
+    assert!(matches!(msg, UiMsg::Prompt(_, _, _, Some(_))));
+    app.handle_agent_event(AgentEvent::ToolStart {
+        name: "clock_sleep".into(),
+        args: "{}".into(),
+    });
+    assert!(app.sleeping);
+    app.input = "new information".into();
+    app.steer();
+    assert!(app.input.is_empty());
+    app.idle();
+    assert!(app.steering.is_none() && !app.sleeping && app.persistent.enabled);
+}
+
+#[test]
 fn goal_met_is_line_anchored() {
     assert!(goal_met("All tests pass.\nGOAL MET — 42/42 green"));
     assert!(goal_met("  GOAL MET: verified with cargo test"));

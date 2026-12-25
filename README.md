@@ -194,6 +194,21 @@ rift merge 0-gemma4-26b --cleanup
 
 Env vars: `RIFT_HOST`, `RIFT_MODEL`. Flags: `--num-ctx` (default 32768), `--max-iterations`, `-c/--continue` (resume last session), `--trace <file>` (append one JSON line per turn — tokens, tool calls, failure counters — for offline analysis; also `RIFT_TRACE`).
 
+### Persistent mode
+
+Use **∞ Persistent** for a task that needs several rounds of work, verification, or waiting. For example, type `/goal Fix the flaky parser test and verify it with 20 consecutive runs`. You can also turn the mode on with `/persistent` and send the task next. Use the **∞** button beside the input in Desktop or VS Code.
+
+While Rift works, type feedback and press **Tab** to steer the current turn. This wakes a sleeping agent immediately. An active tool finishes before Rift applies feedback. **Esc** cancels the task. The mode stays on for subsequent prompts in that chat until you toggle it off. Starting Rift again leaves it off by default.
+
+```sh
+rift --persistent
+rift --persistent -p "Check build.log every minute until it says COMPLETE or 15 minutes pass. Report failures."
+```
+
+Rift runs this workflow locally with the selected tool-capable model. It asks the model to review its proposed answer against the task and gives it another chance to use tools before replying. Verification quality depends on the model. Timed waits use no model calls. Keep Rift running and the machine awake while it works.
+
+**Token use can increase substantially.** Each persistent turn lasts up to 24 hours or 1,000 model steps by default, whichever comes first. `--max-iterations` or `max_iterations` in config overrides the step limit. Existing tool permissions and approval prompts still apply. Persistent mode suspends fixed reasoning effort. It uses Rift's agent loop and works independently of OpenAI's hosted Responses API.
+
 ## Slash commands (inside the TUI)
 
 | command | what it does |
@@ -210,7 +225,9 @@ Env vars: `RIFT_HOST`, `RIFT_MODEL`. Flags: `--num-ctx` (default 32768), `--max-
 | `/skills` · `/skill:<name> [task]` | list packaged skills, or run one |
 | `/skills new [--global] <desc>` · `/mcp new [--global] <desc>` | the agent builds its own extensions: writes a skill file, or writes + self-tests a local MCP server and registers it (trust-gated). Default is project-scoped (`.rift/`, this repo only); `--global` installs user-wide (`~/.config/rift/`, every project) — `/restart` loads them |
 | `/mcp add [--global] <name> <command\|url> [args…]` | connect an existing MCP server — stdio (`/mcp add fetch uvx mcp-server-fetch`) or **remote streamable-HTTP** (`/mcp add docs https://host/mcp`) — verified, registered live (no restart), and persisted to the project `.rift.json` or user config. Remote entries take `"headers"` in the config for auth tokens |
-| `/goal <condition>` | keep working until the model verifies the goal is met — turns auto-continue (up to 25) until a verified `GOAL MET`; `/goal clear` or Esc stops, bare `/goal` shows status |
+| `/persistent [on\|off\|task]` | toggle Persistent mode, set it explicitly, or start an extended task |
+| `/goal [task]` | enable Persistent mode, optionally starting a task immediately. Use `/goal clear` to turn it off |
+| `/goal-check <condition>` | classic goal workflow, up to 25 separate turns until the model reports `GOAL MET`. Use `/goal-check clear` or Esc to stop |
 | `/loop [30s\|5m\|2h] <prompt or /command>` | re-run a prompt on an interval (or back-to-back without one); `/loop stop` or Esc ends it |
 | `/tasks [send <id> <text>\|eof <id>\|kill <id>]` | background tasks (shells + sub-agents): the model starts them with `bash run_in_background=true` or `agent background=true`; they keep running while you chat, the status bar shows the count, and a `[task notification]` turn reports each result back to the model. Tasks are **interactive**: `send` writes a line to a task's stdin (answer REPLs/prompts — the model does the same via its `task` tool), `eof` closes it |
 | `/paste` | attach a clipboard image to your next message (vision models) — copy a screenshot, `/paste`, type your question. **`Ctrl+V` or a right-click** does the same thing without the command, and pastes clipboard *text* into the input box too |
@@ -427,3 +444,7 @@ The model can delegate with its `agent` tool: 1–4 self-contained tasks run as 
 - `crates/rift-tui` — `rift` binary: ratatui frontend, `--serve` protocol for editor integrations, headless mode.
 
 See `docs/PROJECT.md` for status and roadmap, `docs/RESEARCH.md` for the protocol/architecture research this is built on.
+
+## License
+
+Rift uses the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Run `rift --license` to read the terms offline.

@@ -508,6 +508,11 @@ body.vscode-light .hljs-deletion { color: #cd3131; }
 }
 #input:focus { outline: 1px solid var(--vscode-focusBorder); }
 #btn-stop { color: var(--vscode-errorForeground, #f66); }
+#composer #btn-persistent { font-size: 20px; line-height: 1; }
+#composer #btn-persistent[aria-pressed="true"] {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
 
 #footer {
   display: flex;

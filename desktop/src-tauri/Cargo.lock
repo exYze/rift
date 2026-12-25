@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "rift-desktop"
-version = "2.6.4"
+version = "3.0.0"
 dependencies = [
  "rfd",
  "serde",

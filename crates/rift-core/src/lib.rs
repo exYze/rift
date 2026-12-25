@@ -8,6 +8,7 @@ pub mod outline;
 pub mod outline_cache;
 pub mod paths;
 pub mod permissions;
+mod persistent;
 pub mod plugins;
 pub mod prompts;
 pub mod session;
@@ -29,6 +30,7 @@ pub use config::{
 pub use lsp::{LspManager, LspSetting};
 pub use mcp::{McpClient, McpTool};
 pub use permissions::{Decision, RuleSet};
+pub use persistent::PersistentTurn;
 pub use plugins::{
     commands_as_skills, load_plugins, register_tools as register_plugin_tools, Plugin,
 };

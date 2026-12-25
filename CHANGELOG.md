@@ -3,6 +3,18 @@
 All notable changes to rift. Versions follow the roadmap phases in
 [docs/ROADMAP.md](docs/ROADMAP.md); dates are release dates.
 
+## v3.0.0 — 2026-12-25
+
+- **Persistent mode** keeps a task in one turn while Rift works, waits
+  and checks its result. Use `/persistent`, `rift --persistent` or the ∞
+  button in Desktop and VS Code. Tab sends feedback, even during a timed
+  wait. Esc cancels the turn. Existing approval rules still apply.
+- **Command change.** `/goal [task]` now enables Persistent mode. Use
+  `/goal-check <condition>` for the previous multi-turn goal workflow.
+- **Editor integrations.** Protocol v1 adds the optional `persistent`
+  prompt flag and the `steer` command. Extended turns can use more tokens.
+  The default limits are 24 hours and 1,000 model steps.
+
 ## v2.9.3 — 2026-12-09
 
 - Maintenance release — no behavior changes. The two largest source files
