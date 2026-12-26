@@ -333,6 +333,8 @@ rift --model openrouter/qwen/qwen3-30b-a3b       # one-off
 
 Each provider takes a `base_url` (a `/v1` suffix is added if you omit it) and, if the endpoint needs auth, either `api_key_env` (name of an environment variable to read — keeps the secret out of the file) or a literal `api_key`. `/model provider/model` switches providers live within a session; a bare model name always routes to the Ollama `host`.
 
+HTTPS endpoints are verified against your operating system's certificate store plus rift's bundled public roots, so a self-hosted gateway with a certificate from your organization's own CA works as soon as the OS trusts that CA. For a CA the OS doesn't know, set `SSL_CERT_FILE` to a PEM file (or `SSL_CERT_DIR` to a directory of them); rift then reads that instead of the OS store, and public certificates keep working through the bundled roots.
+
 #### Kimi Code subscription
 
 Create a Kimi Code subscription key in the console for your region. This is not a Moonshot Platform API key.
