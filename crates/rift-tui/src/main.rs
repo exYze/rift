@@ -539,6 +539,7 @@ async fn main() -> Result<()> {
                     typesafe: rift_core::typesafe_client(&config).map(std::sync::Arc::new),
                 },
                 *no_tui,
+                config.permissions.sandbox_policy(),
             )
             .await;
         }
@@ -699,6 +700,19 @@ async fn main() -> Result<()> {
         eprintln!("sandbox wrapper: every bash command routes through `{w}`");
     }
     ctx.set_bash_wrapper(config.permissions.bash_wrapper.clone());
+    // The built-in sandbox policy rode in with set_permissions above. Say
+    // at startup what it amounts to on this machine — in every mode,
+    // headless and --serve included, since those have no /permissions to
+    // ask. A sandbox that is set but not in effect (unavailable here, or
+    // displaced by the wrapper) gets its full explanation.
+    if ctx.sandbox_policy().enabled() {
+        let status = ctx.sandbox_status();
+        if status.problem {
+            eprintln!("warning: {}", status.lines().join("\n"));
+        } else {
+            eprintln!("{}", status.headline);
+        }
+    }
     if let Some(u) = &config.search_url {
         eprintln!("web search: {u}");
     }
@@ -1120,6 +1134,7 @@ fn restart_process(spec: app::RestartSpec) -> Result<()> {
 
 /// `rift swarm`: race N models on one task in parallel worktrees. Interactive
 /// TUI by default on a terminal; plain streaming with --no-tui (or piped).
+#[allow(clippy::too_many_arguments)] // one call site (main); a struct would just relocate the list
 async fn run_swarm_cli(
     factory: rift_core::ProviderFactory,
     cfg_base: AgentConfig,
@@ -1128,6 +1143,7 @@ async fn run_swarm_cli(
     explore: bool,
     judge: swarm_ui::JudgeSetup,
     no_tui: bool,
+    sandbox: rift_core::SandboxPolicy,
 ) -> Result<()> {
     let swarm_ui::JudgeSetup {
         model: judge,
@@ -1136,7 +1152,19 @@ async fn run_swarm_cli(
     const COLORS: [&str; 6] = [
         "\x1b[36m", "\x1b[35m", "\x1b[32m", "\x1b[33m", "\x1b[34m", "\x1b[31m",
     ];
-    let swarm = Swarm::discover(&std::env::current_dir()?).await?;
+    // Candidates run unattended: carry the sandbox policy to them, and say
+    // up front what it amounts to (there is no /permissions here).
+    if sandbox.enabled() {
+        let status = rift_core::sandbox::status(&sandbox, None, &std::env::current_dir()?);
+        if status.problem {
+            eprintln!("warning: {}", status.lines().join("\n"));
+        } else {
+            eprintln!("{}", status.headline);
+        }
+    }
+    let swarm = Swarm::discover(&std::env::current_dir()?)
+        .await?
+        .with_sandbox(sandbox);
 
     let mut candidates: Vec<Candidate> = models
         .split(',')

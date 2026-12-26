@@ -1201,12 +1201,10 @@ fn cmd_permissions(
             "off (YOLO) — write/edit/bash run without asking (/yolo off restores prompts)"
         },
     );
-    match agent.ctx().bash_wrapper() {
-        Some(w) => out.push_str(&format!("sandbox wrapper (permissions.bash_wrapper): {w}\n\n")),
-        None => out.push_str(
-            "sandbox wrapper: none — bash runs directly (set permissions.bash_wrapper to route through WSL/Docker/firejail)\n\n",
-        ),
-    }
+    // Containment, as it actually is on this machine: the built-in sandbox
+    // (enforced, refused, or displaced by the wrapper) or the wrapper.
+    out.push_str(&agent.ctx().sandbox_status().lines().join("\n"));
+    out.push_str("\n\n");
     out.push_str("allow (skip the approval prompt; user config only, grown by 'always allow'):\n");
     if allow.is_empty() {
         out.push_str("  none yet — choose \"always allow '<rule>'\" on an approval prompt, or /permissions add allow Bash(cargo *)\n");
@@ -1286,7 +1284,11 @@ async fn cmd_swarm(
         bail!("usage: /swarm <task> [--models a,b] [--judge model] [--explore]");
     }
 
-    let swarm = Swarm::discover(&cx.cwd).await?;
+    // Candidates get the session's sandbox policy (each confined to its
+    // own worktree) — they run unattended, on a fresh ToolCtx.
+    let swarm = Swarm::discover(&cx.cwd)
+        .await?
+        .with_sandbox(agent.ctx().sandbox_policy());
     let mut candidates: Vec<Candidate> = models
         .split(',')
         .map(str::trim)
@@ -1805,6 +1807,16 @@ fn cmd_config(
             agent
                 .ctx()
                 .set_bash_wrapper(config.permissions.bash_wrapper.clone());
+            // The built-in sandbox policy came in with set_permissions. If
+            // it is set but not in effect here (unavailable, or displaced
+            // by the wrapper), say so now rather than at the first command.
+            let sandbox = agent.ctx().sandbox_status();
+            if sandbox.problem {
+                let _ = fx.send(UiEffect::Out(
+                    Kind::Warn,
+                    format!("! {}", sandbox.lines().join("\n")),
+                ));
+            }
             agent.ctx().set_search_url(config.search_url.clone());
             crate::app::set_config_editor(config.editor.clone());
             agent
@@ -1828,8 +1840,9 @@ fn cmd_config(
                 (a.len(), k.len(), d.len())
             };
             let msg = format!(
-                "config reloaded — approval {}, {} allow / {} ask / {} deny rule(s) (host/model/MCP changes need a restart)",
+                "config reloaded — approval {}, sandbox {}, {} allow / {} ask / {} deny rule(s) (host/model/MCP changes need a restart)",
                 if config.permissions.approve_effective() { "ON" } else { "off" },
+                agent.ctx().sandbox_policy().mode.as_str(),
                 allow_n, ask_n, deny_n,
             );
             let _ = fx.send(UiEffect::Out(Kind::Info, msg.clone()));
