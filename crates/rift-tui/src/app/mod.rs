@@ -23,6 +23,7 @@ mod render;
 mod run;
 
 pub(crate) use editor::{resolve_editor_with_source, set_config_editor};
+pub(crate) use mentions::attach_mention;
 pub(crate) use render::{diff_kind, Kind, Pane};
 pub(crate) use run::run_tui;
 
@@ -693,7 +694,7 @@ impl App {
             // The TUI's diff pane (Tab) already shows the working-tree diff;
             // the per-edit preview marks the applied change in the log, with
             // real ± coloring line by line.
-            AgentEvent::EditDiff { path, diff } => {
+            AgentEvent::EditDiff { path, diff, .. } => {
                 self.log.push_line(Kind::Tool, format!("✎ {path}"));
                 for l in &diff {
                     self.log.push_line(diff_kind(l), l.clone());

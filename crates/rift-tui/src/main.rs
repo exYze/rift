@@ -1,3 +1,4 @@
+mod acp;
 mod app;
 mod clipboard;
 mod commands;
@@ -375,6 +376,10 @@ enum Cmd {
     },
     /// Update rift to the latest release
     Update,
+    /// Agent Client Protocol server on stdio: lets ACP editors (Zed,
+    /// JetBrains, Neovim, …) drive rift with no rift-specific extension.
+    /// See docs/ACP.md
+    Acp,
     /// Config utilities (schema migration)
     Config {
         #[command(subcommand)]
@@ -452,11 +457,46 @@ async fn main() -> Result<()> {
         return github::install();
     }
 
+    // `rift acp` builds one agent per ACP session, each in the working
+    // directory the editor names — so it dispatches before anything is
+    // resolved against this process's own cwd.
+    if matches!(cli.cmd, Some(Cmd::Acp)) {
+        let host = AcpSessions { cli: Arc::new(cli) };
+        return acp::run_stdio(Arc::new(host)).await;
+    }
+
+    let cwd = std::env::current_dir()?;
+    let settings = resolve_settings(&cli, &cwd)?;
+    run_cli(cli, cwd, settings).await
+}
+
+/// What the CLI flags and the config files resolve to for one working
+/// directory: the server, the model and the turn budgets.
+struct Settings {
+    config: Config,
+    /// The file `/config edit` opens: highest-precedence existing one.
+    config_path: Option<PathBuf>,
+    host: String,
+    /// The bare model name the provider is asked for.
+    model: String,
+    /// The addressable form (provider prefix intact).
+    model_addr: String,
+    client: Arc<dyn Provider>,
+    provider_routed: bool,
+    explicit_ctx: Option<u64>,
+    num_ctx: u64,
+    temp: f64,
+    effort: Option<String>,
+    max_iterations: usize,
+}
+
+/// Resolve [`Settings`] for `cwd` (whose project `.rift.json` joins the user
+/// config). `rift acp` runs this once per session, with the session's cwd.
+fn resolve_settings(cli: &Cli, cwd: &std::path::Path) -> Result<Settings> {
     // Load config up front so it can supply defaults for host/model. Precedence
     // for each: CLI flag > env var (clap folds both into `cli`) > config file >
     // built-in default — so `rift` with no flags uses your configured server.
-    let cwd = std::env::current_dir()?;
-    let loaded = Config::load(&cwd)?;
+    let loaded = Config::load(cwd)?;
     // No "config: …" provenance line at startup — it's noise before every
     // launch; `/config` in the TUI shows which files loaded. Warnings still
     // print (a malformed config must not fail silently).
@@ -507,7 +547,25 @@ async fn main() -> Result<()> {
     // Ollama, num_ctx sizes the server's KV cache — there the conservative
     // default stands unless the user raises it.
     let provider_routed = model != model_addr || host.trim_end_matches('/').ends_with("/v1");
+    Ok(Settings {
+        config,
+        config_path,
+        host,
+        model,
+        model_addr,
+        client,
+        provider_routed,
+        explicit_ctx,
+        num_ctx,
+        temp,
+        effort,
+        max_iterations,
+    })
+}
 
+/// Everything `rift` does outside `rift acp`: the subcommands, then one
+/// agent for this process's cwd handed to the TUI, a headless run or serve.
+async fn run_cli(mut cli: Cli, cwd: PathBuf, settings: Settings) -> Result<()> {
     // Subcommands bypass the single-model preflight (swarm preflights each
     // candidate itself; merge is git-only).
     match &cli.cmd {
@@ -520,14 +578,14 @@ async fn main() -> Result<()> {
         }) => {
             let cfg_base = AgentConfig {
                 model: String::new(), // set per candidate
-                num_ctx,
-                temperature: Some(temp),
-                max_iterations,
+                num_ctx: settings.num_ctx,
+                temperature: Some(settings.temp),
+                max_iterations: settings.max_iterations,
                 think: None,
-                effort: effort.clone(),
+                effort: settings.effort.clone(),
                 always_task: true,
             };
-            let factory = provider_factory(&host, &config.providers);
+            let factory = provider_factory(&settings.host, &settings.config.providers);
             return run_swarm_cli(
                 factory,
                 cfg_base,
@@ -536,7 +594,7 @@ async fn main() -> Result<()> {
                 *explore,
                 swarm_ui::JudgeSetup {
                     model: judge.clone(),
-                    typesafe: rift_core::typesafe_client(&config).map(std::sync::Arc::new),
+                    typesafe: rift_core::typesafe_client(&settings.config).map(std::sync::Arc::new),
                 },
                 *no_tui,
             )
@@ -562,21 +620,95 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         // Handled before the config load; a broken config must not block them.
-        Some(Cmd::Config { .. }) | Some(Cmd::Github { .. }) => {
-            unreachable!("config/github subcommands return early")
+        Some(Cmd::Config { .. }) | Some(Cmd::Github { .. }) | Some(Cmd::Acp) => {
+            unreachable!("config/github/acp subcommands return early")
         }
         None => {}
     }
 
+    let mut built = build_agent(&cli, &cwd, settings, None).await?;
+
+    // Session: resume an existing file or start a new one.
+    let resume_path = if let Some(p) = cli.resume.take() {
+        Some(p)
+    } else if cli.cont {
+        let latest = SessionStore::latest()?;
+        if latest.is_none() {
+            eprintln!("no previous session found; starting fresh");
+        }
+        latest
+    } else {
+        None
+    };
+    let (store, resumed_messages) = open_session(&mut built.agent, resume_path)?;
+    run_frontend(cli, cwd, built, store, resumed_messages).await
+}
+
+/// What `rift acp` adds to an agent build: the editor's own MCP servers,
+/// and whether its client can show a question (the `ask_user` tool).
+struct AcpBuild {
+    ask_user: bool,
+    mcp: Vec<(String, rift_core::mcp::McpServerConfig)>,
+}
+
+/// A built agent plus what its frontend needs alongside it.
+struct Built {
+    agent: Agent,
+    ask_rx: mpsc::UnboundedReceiver<AskRequest>,
+    skills: Vec<rift_core::Skill>,
+    plugins: Vec<rift_core::Plugin>,
+    mcp_status: Vec<(String, usize)>,
+    config: Config,
+    config_path: Option<PathBuf>,
+    host: String,
+    model: String,
+    model_addr: String,
+}
+
+/// Build the agent for `cwd`: preflight the model, then wire tools, MCP
+/// servers, permissions, plugins, hooks, skills and sub-agents. One function
+/// for every frontend, so the TUI, headless runs, serve and each ACP session
+/// (`acp` = Some) get the same agent under the same permission rules.
+async fn build_agent(
+    cli: &Cli,
+    cwd: &std::path::Path,
+    settings: Settings,
+    acp: Option<AcpBuild>,
+) -> Result<Built> {
+    let Settings {
+        config,
+        config_path,
+        host,
+        model,
+        model_addr,
+        client,
+        provider_routed,
+        explicit_ctx,
+        num_ctx,
+        temp,
+        effort,
+        max_iterations,
+    } = settings;
+    let cwd = cwd.to_path_buf();
     // Preflight: check the server is reachable and the model supports tools.
     // In the interactive TUI this is non-fatal — open anyway and let the user
     // recover with /host and /model. Headless (-p) runs still bail, since there
     // is no interactive way to fix the server/model there.
     // --serve is machine-driven: no terminal prompts (stdin belongs to the
     // protocol), but questions/approvals still flow — as JSON ask events.
-    let interactive = cli.prompt.is_none() && !cli.serve;
+    // `rift acp` is machine-driven the same way (approvals flow as ACP
+    // permission requests), and -p/--serve mean nothing there.
+    let interactive = cli.prompt.is_none() && !cli.serve && acp.is_none();
+    let serve = cli.serve && acp.is_none();
     let show = match client.show(&model).await {
         Ok(s) => Some(s),
+        // An editor opens its agent panel before anyone has started the
+        // model server: the session opens anyway, and a prompt sent while
+        // the server is still down fails with the connection error.
+        Err(e) if acp.is_some() => {
+            eprintln!("warning: cannot reach {host} or model '{model}' missing: {e}");
+            None
+        }
         Err(e) if interactive => {
             eprintln!("warning: cannot reach Ollama at {host} or model '{model}' missing: {e}");
             eprintln!(
@@ -636,7 +768,7 @@ async fn main() -> Result<()> {
         max_iterations,
         think,
         effort,
-        always_task: cli.prompt.is_some(),
+        always_task: cli.prompt.is_some() && acp.is_none(),
     };
 
     // MCP servers + permission policy come from the config loaded up top.
@@ -648,7 +780,13 @@ async fn main() -> Result<()> {
     let mut mcp_status: Vec<(String, usize)> = vec![];
     let user_mcp = config.mcp.iter().map(|(n, s)| (n, s, false));
     let project_mcp = config.project_mcp.iter().map(|(n, s)| (n, s, true));
-    for (name, server_cfg, from_project) in user_mcp.chain(project_mcp) {
+    // The editor's own MCP servers (ACP `mcpServers`): configured by the
+    // user in their editor, so they start like user-config entries.
+    let client_mcp = acp
+        .iter()
+        .flat_map(|a| a.mcp.iter())
+        .map(|(n, s)| (n, s, false));
+    for (name, server_cfg, from_project) in user_mcp.chain(project_mcp).chain(client_mcp) {
         if from_project && !rift_core::mcp_entry_trusted(name, server_cfg) {
             let cmdline = server_cfg.target();
             if interactive && confirm_mcp(name, cmdline.trim()) {
@@ -712,9 +850,13 @@ async fn main() -> Result<()> {
     ctx.set_typesafe(typesafe.clone());
     app::set_config_editor(config.editor.clone());
     let (ask_tx, ask_rx) = mpsc::unbounded_channel::<AskRequest>();
-    if interactive || cli.serve {
+    if interactive || serve || acp.is_some() {
         ctx = ctx.with_interaction(ask_tx);
-        registry.register(Box::new(AskUserTool));
+        // An ACP client that cannot show a question gets no ask_user tool;
+        // approvals still reach it, as permission requests.
+        if acp.as_ref().is_none_or(|a| a.ask_user) {
+            registry.register(Box::new(AskUserTool));
+        }
         if approve {
             eprintln!(
                 "approval: write/edit/bash ask first ({} allow rule(s) skip the prompt; /yolo stops asking)",
@@ -885,18 +1027,26 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Session: resume an existing file or start a new one.
-    let resume_path = if let Some(p) = cli.resume {
-        Some(p)
-    } else if cli.cont {
-        let latest = SessionStore::latest()?;
-        if latest.is_none() {
-            eprintln!("no previous session found; starting fresh");
-        }
-        latest
-    } else {
-        None
-    };
+    Ok(Built {
+        agent,
+        ask_rx,
+        skills,
+        plugins,
+        mcp_status,
+        config,
+        config_path,
+        host,
+        model,
+        model_addr,
+    })
+}
+
+/// Start a new session file, or resume `resume_path` into `agent`. Returns
+/// the store and the resumed history (empty for a new session).
+fn open_session(
+    agent: &mut Agent,
+    resume_path: Option<PathBuf>,
+) -> Result<(SessionStore, Vec<rift_ollama::Message>)> {
     let (store, resumed_messages) = match resume_path {
         Some(path) => {
             // Lenient on purpose: /restart resumes a session that may not
@@ -932,7 +1082,85 @@ async fn main() -> Result<()> {
         }
         None => (SessionStore::create()?, vec![]),
     };
+    Ok((store, resumed_messages))
+}
 
+/// Where `rift acp` gets its sessions: each one is built by the same
+/// functions as any other launch, for the directory the editor names — so
+/// an ACP session reads the same config and runs under the same permission
+/// rules, approval mode and deny list as `rift` started there.
+struct AcpSessions {
+    cli: Arc<Cli>,
+}
+
+impl acp::Host for AcpSessions {
+    fn open(&self, spec: acp::SessionSpec) -> acp::OpenFuture {
+        let cli = self.cli.clone();
+        Box::pin(async move {
+            let resume_path = match &spec.load {
+                Some(id) => Some(saved_session_path(id).ok_or(acp::OpenError::NotFound)?),
+                None => None,
+            };
+            let settings = resolve_settings(&cli, &spec.cwd)?;
+            let build = AcpBuild {
+                ask_user: spec.ask_user,
+                mcp: spec.mcp,
+            };
+            let mut built = build_agent(&cli, &spec.cwd, settings, Some(build)).await?;
+            let (store, resumed) = open_session(&mut built.agent, resume_path)?;
+            Ok(acp::SessionParts {
+                agent: built.agent,
+                store,
+                ask_rx: built.ask_rx,
+                skills: built.skills,
+                resumed,
+            })
+        })
+    }
+
+    fn list(&self) -> Vec<acp::SessionEntry> {
+        serve::saved_sessions()
+            .into_iter()
+            .map(|s| acp::SessionEntry {
+                id: acp::session_id(&s.path),
+                cwd: s.cwd,
+                title: s.title,
+                updated_at: s.saved_at,
+            })
+            .collect()
+    }
+}
+
+/// The saved session with this ACP id (its file's stem). Looked up in the
+/// store's own listing, so an id can never name a file outside it.
+fn saved_session_path(id: &str) -> Option<PathBuf> {
+    SessionStore::list()
+        .ok()?
+        .into_iter()
+        .find(|p| acp::session_id(p) == id)
+}
+
+/// Hand a built agent to the frontend the flags ask for: serve, a headless
+/// `-p` run, or the TUI.
+async fn run_frontend(
+    cli: Cli,
+    cwd: PathBuf,
+    built: Built,
+    store: SessionStore,
+    resumed_messages: Vec<rift_ollama::Message>,
+) -> Result<()> {
+    let Built {
+        mut agent,
+        ask_rx,
+        skills,
+        plugins,
+        mcp_status,
+        config,
+        config_path,
+        host,
+        model,
+        model_addr,
+    } = built;
     // Theme: config-selected, defaulting to dark; unknown names warn and fall
     // back rather than failing startup. Built-ins first, then custom JSON
     // themes from ~/.config/rift/themes/ and plugin themes/ dirs.
@@ -1394,7 +1622,7 @@ async fn run_headless(
                     let mark = if ok { "✓" } else { "✗" };
                     println!("\x1b[36m{mark} {name}\x1b[0m {preview}");
                 }
-                AgentEvent::EditDiff { path, diff } => {
+                AgentEvent::EditDiff { path, diff, .. } => {
                     eprintln!("\x1b[2m✎ {path}\x1b[0m");
                     for l in &diff {
                         let color = match l.as_bytes().first() {

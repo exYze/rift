@@ -185,7 +185,12 @@ impl Tool for WriteTool {
                 .as_ref()
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
-            ctx.record_last_diff(&path, preview_diff(&old, &content, 80));
+            ctx.record_last_diff(
+                &path,
+                preview_diff(&old, &content, 80),
+                prior.is_some().then_some(old.as_str()),
+                &content,
+            );
         }
         let mut result = format!("Wrote {} bytes to {}", content.len(), path.display());
         if content != req_str(args, "content")? {
@@ -333,7 +338,12 @@ impl Tool for EditTool {
             .await?;
         ctx.record_edit(path.clone(), Some(text.clone().into_bytes()));
         tokio::fs::write(&path, &applied).await?;
-        ctx.record_last_diff(&path, preview_diff(&text, &applied, 80));
+        ctx.record_last_diff(
+            &path,
+            preview_diff(&text, &applied, 80),
+            Some(&text),
+            &applied,
+        );
         let mut result = format!(
             "Edited {} ({} replacement{})",
             path.display(),

@@ -134,8 +134,22 @@ pub struct ToolCtx {
     last_diff: LastDiffSlot,
 }
 
-/// (edited file, capped ± preview lines) of the most recent write/edit.
-type LastDiffSlot = std::sync::Arc<std::sync::Mutex<Option<(PathBuf, Vec<String>)>>>;
+/// What the most recent successful write/edit applied: the capped ± preview
+/// every frontend shows, plus the full before/after text for frontends that
+/// render their own diff (ACP's `diff` tool-call content).
+#[derive(Debug, Clone)]
+pub struct AppliedEdit {
+    pub path: PathBuf,
+    /// Capped ± preview lines.
+    pub diff: Vec<String>,
+    /// The file's text before the change; None = the file was created.
+    pub old: Option<String>,
+    /// The text that was written.
+    pub new: String,
+}
+
+/// The most recent write/edit, until the agent loop takes it.
+type LastDiffSlot = std::sync::Arc<std::sync::Mutex<Option<AppliedEdit>>>;
 
 /// The "always allow" pattern offered for a command: program + subcommand
 /// when the second token looks like one (`git push …` → `git push *`),
@@ -188,15 +202,26 @@ impl ToolCtx {
         }
     }
 
-    /// Record the ± preview of a just-applied write/edit (see `last_diff`).
-    fn record_last_diff(&self, path: &Path, diff: Vec<String>) {
+    /// Record a just-applied write/edit (see `last_diff`): the ± preview
+    /// and the full before/after text (`old` None = new file).
+    fn record_last_diff(&self, path: &Path, diff: Vec<String>, old: Option<&str>, new: &str) {
         if let Ok(mut d) = self.last_diff.lock() {
-            *d = Some((path.to_path_buf(), diff));
+            *d = Some(AppliedEdit {
+                path: path.to_path_buf(),
+                diff,
+                old: old.map(str::to_string),
+                new: new.to_string(),
+            });
         }
     }
 
     /// Take the pending change preview, leaving None.
     pub fn take_last_diff(&self) -> Option<(PathBuf, Vec<String>)> {
+        self.take_last_edit().map(|e| (e.path, e.diff))
+    }
+
+    /// Take the pending change with its full before/after text, leaving None.
+    pub fn take_last_edit(&self) -> Option<AppliedEdit> {
         self.last_diff.lock().ok().and_then(|mut d| d.take())
     }
 
@@ -734,6 +759,17 @@ impl ToolCtx {
                 Ok(())
             }
             _ => bail!("the user DENIED this {kind} action. Do not retry it; ask them how to proceed or choose another approach."),
+        }
+    }
+
+    /// Stop asking about `kind` ("write" / "edit" / "bash") for the rest of
+    /// the session — what the "always allow … this session" answer to an
+    /// approval prompt records. For frontends whose diff review has its own
+    /// "always allow" choice (ACP): a review reply can only apply or deny.
+    /// Permission rules are untouched: deny still refuses, ask still prompts.
+    pub fn approve_kind_for_session(&self, kind: &str) {
+        if let Ok(mut kinds) = self.approved_kinds.lock() {
+            kinds.insert(kind.to_string());
         }
     }
 

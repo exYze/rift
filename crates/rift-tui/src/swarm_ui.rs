@@ -75,7 +75,7 @@ impl SwarmApp {
                 let args: String = args.chars().take(120).collect();
                 c.log.push_line(Kind::Tool, format!("→ {name} {args}"));
             }
-            AgentEvent::EditDiff { path, diff } => {
+            AgentEvent::EditDiff { path, diff, .. } => {
                 c.log
                     .push_line(Kind::Tool, format!("✎ {path} ({} diff lines)", diff.len()));
             }
