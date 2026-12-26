@@ -260,6 +260,64 @@ pub fn path_candidates(path: &Path, cwd: &Path) -> Vec<String> {
     out
 }
 
+/// Where a path inside one of rift's private working copies sits in the
+/// main tree: `<repo>/.rift/worktrees/<name>/<rest>` maps to `<repo>/<rest>`.
+/// None for a path that isn't inside one.
+///
+/// WarpDrive candidates run in git worktrees under `.rift/worktrees/`. Each
+/// is a checkout of the same repository, so as far as a rule like
+/// `Read(secrets/**)` is concerned, `.rift/worktrees/<name>/secrets/key.pem`
+/// is the same file as `secrets/key.pem`.
+fn worktree_twin(path: &Path) -> Option<std::path::PathBuf> {
+    let comps: Vec<_> = path.components().collect();
+    let is = |c: &std::path::Component, name: &str| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    };
+    // `.rift`, `worktrees` and the worktree's own directory name.
+    let at = (0..comps.len().saturating_sub(2))
+        .find(|&i| is(&comps[i], ".rift") && is(&comps[i + 1], "worktrees"))?;
+    let mut out = std::path::PathBuf::new();
+    for c in comps[..at].iter().chain(comps[at + 3..].iter()) {
+        out.push(c.as_os_str());
+    }
+    Some(out)
+}
+
+/// Extra candidates for the same file seen from the other side of a
+/// worktree boundary (see [`worktree_twin`]); empty when neither the path
+/// nor the cwd is inside a rift worktree. Covers both directions:
+///
+/// - the main session touching a copy under `.rift/worktrees/<name>/`;
+/// - an agent whose cwd is a worktree touching the main tree (or another
+///   worktree) by absolute path.
+///
+/// Without these, a project-relative rule only ever matched on the side of
+/// the boundary the agent's cwd was on, so a denied file could be read
+/// through its copy on the other side.
+fn worktree_twin_candidates(path: &Path, cwd: &Path, primary: &[String]) -> Vec<String> {
+    let path = canonical_for_match(path);
+    let cwd = canonical_for_match(cwd);
+    let twin_path = worktree_twin(&path);
+    let twin_cwd = worktree_twin(&cwd);
+    if twin_path.is_none() && twin_cwd.is_none() {
+        return Vec::new();
+    }
+    let p = twin_path.as_deref().unwrap_or(&path);
+    let c = twin_cwd.as_deref().unwrap_or(&cwd);
+    let mut out = Vec::with_capacity(2);
+    if let Ok(rel) = p.strip_prefix(c) {
+        let rel = rel.display().to_string().replace('\\', "/");
+        if !rel.is_empty() {
+            out.push(rel);
+        }
+    }
+    out.push(p.display().to_string().replace('\\', "/"));
+    out.retain(|c| !primary.contains(c));
+    out
+}
+
 /// The compiled rule lists a `ToolCtx` consults. Rebuilt whole on startup
 /// and /config reload; grown one rule at a time by "always allow".
 #[derive(Debug, Default, Clone)]
@@ -367,13 +425,37 @@ impl RuleSet {
         self.allow.iter().any(|r| rule_applies(&r.tool, "bash"))
     }
 
+    /// What the rules say about a file path, for every path-taking tool.
+    ///
+    /// Deny > ask > allow over [`path_candidates`], as [`RuleSet::decide`]
+    /// does. Deny and ask rules are additionally matched against the path's
+    /// twin across a rift worktree boundary, so a restriction on a file
+    /// also covers its copy in `.rift/worktrees/<name>/` and holds for an
+    /// agent working inside one. Allow rules are deliberately NOT widened
+    /// this way: a twin match may only ever tighten the outcome.
+    pub fn decide_path(&self, tool: &str, path: &Path, cwd: &Path) -> Option<(Decision, String)> {
+        let primary = path_candidates(path, cwd);
+        let twins = worktree_twin_candidates(path, cwd, &primary);
+        for (list, decision, tighten) in [
+            (&self.deny, Decision::Deny, true),
+            (&self.ask, Decision::Ask, true),
+            (&self.allow, Decision::Allow, false),
+        ] {
+            let hit = list.iter().find(|r| {
+                r.matches(tool, &primary)
+                    || (tighten && !twins.is_empty() && r.matches(tool, &twins))
+            });
+            if let Some(rule) = hit {
+                return Some((decision, rule.raw.clone()));
+            }
+        }
+        None
+    }
+
     /// Convenience for file walkers: is reading `path` denied for `tool`?
     /// (Only deny matters on the read side — reads never prompt.)
     pub fn read_denied(&self, tool: &str, path: &Path, cwd: &Path) -> bool {
-        matches!(
-            self.decide(tool, &path_candidates(path, cwd)),
-            Some((Decision::Deny, _))
-        )
+        matches!(self.decide_path(tool, path, cwd), Some((Decision::Deny, _)))
     }
 
     /// User-visible rules per list (built-ins excluded), for /permissions.
@@ -566,6 +648,92 @@ mod tests {
         // relative candidate, even when the cwd resolves through a symlink.
         let c = path_candidates(&cwd.join("src").join("new.rs"), &cwd);
         assert!(c.contains(&"src/new.rs".to_string()), "candidates: {c:?}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// `scratch_cwd` plus a rift worktree at `.rift/worktrees/w1/` holding
+    /// copies of the same two files. Returns (main tree, worktree).
+    fn scratch_with_worktree(tag: &str) -> (PathBuf, PathBuf) {
+        let cwd = scratch_cwd(tag);
+        let wt = cwd.join(".rift").join("worktrees").join("w1");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(wt.join("secrets")).unwrap();
+        std::fs::write(wt.join("src").join("main.rs"), "x").unwrap();
+        std::fs::write(wt.join("secrets").join("key.pem"), "k").unwrap();
+        (cwd, wt)
+    }
+
+    #[test]
+    fn worktree_twin_maps_a_copy_back_to_the_main_tree() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            worktree_twin(&root.join(".rift/worktrees/w1/secrets/key.pem")),
+            Some(root.join("secrets/key.pem"))
+        );
+        assert_eq!(
+            worktree_twin(&root.join(".rift/worktrees/w1")),
+            Some(root.to_path_buf())
+        );
+        // Not inside a worktree: the main tree, and the container itself.
+        assert_eq!(worktree_twin(&root.join("secrets/key.pem")), None);
+        assert_eq!(worktree_twin(&root.join(".rift/worktrees")), None);
+    }
+
+    #[test]
+    fn deny_rules_hold_across_the_worktree_boundary() {
+        let (cwd, wt) = scratch_with_worktree("twin-deny");
+        let set = compile(r#"{"deny": ["Read(secrets/**)"]}"#);
+        let denied = |path: &Path, from: &Path| {
+            matches!(
+                set.decide_path("read", path, from),
+                Some((Decision::Deny, _))
+            )
+        };
+        let copy = wt.join("secrets").join("key.pem");
+        let main = cwd.join("secrets").join("key.pem");
+        // The main session reading the worktree's copy.
+        assert!(denied(&copy, &cwd), "copy readable from the main tree");
+        assert!(set.read_denied("grep", &copy, &cwd));
+        // An agent working in the worktree reading the main tree's file by
+        // absolute path, and its own copy (which always worked).
+        assert!(denied(&main, &wt), "main file readable from the worktree");
+        assert!(denied(&copy, &wt));
+        // A file that doesn't exist yet is covered too (a new write).
+        assert!(denied(&wt.join("secrets").join("new.pem"), &cwd));
+        // Files the rule doesn't name stay readable on both sides.
+        assert!(set
+            .decide_path("read", &wt.join("src").join("main.rs"), &cwd)
+            .is_none());
+        assert!(set
+            .decide_path("read", &cwd.join("src").join("main.rs"), &wt)
+            .is_none());
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn ask_rules_cross_the_worktree_boundary_but_allow_rules_do_not() {
+        let (cwd, wt) = scratch_with_worktree("twin-allow");
+        let set = compile(r#"{"allow": ["Edit(src/**)"], "ask": ["Edit(secrets/**)"]}"#);
+        let verdict = |path: &Path, from: &Path| set.decide_path("edit", path, from).map(|d| d.0);
+        let main_src = cwd.join("src").join("main.rs");
+        let copy_src = wt.join("src").join("main.rs");
+        // Unchanged: each side's own files match the project-relative rule.
+        assert_eq!(verdict(&main_src, &cwd), Some(Decision::Allow));
+        assert_eq!(verdict(&copy_src, &wt), Some(Decision::Allow));
+        // A twin match may only tighten. An allow rule written for the
+        // project must not pre-approve edits to a worktree copy from the
+        // main session, or to the main tree from inside a worktree.
+        assert_eq!(verdict(&copy_src, &cwd), None);
+        assert_eq!(verdict(&main_src, &wt), None);
+        // Ask is a restriction, so it does cross.
+        assert_eq!(
+            verdict(&wt.join("secrets").join("key.pem"), &cwd),
+            Some(Decision::Ask)
+        );
+        assert_eq!(
+            verdict(&cwd.join("secrets").join("key.pem"), &wt),
+            Some(Decision::Ask)
+        );
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
