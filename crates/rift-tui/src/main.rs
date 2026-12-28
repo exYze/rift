@@ -885,7 +885,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Session: resume an existing file or start a new one.
+    // Session: resume an existing file or start a new one. Keep the derived
+    // `.rift/task.md` brief out of `git status` even when resuming a session
+    // created elsewhere.
+    rift_core::session::ensure_task_excluded(&cwd);
     let resume_path = if let Some(p) = cli.resume {
         Some(p)
     } else if cli.cont {
@@ -902,10 +905,14 @@ async fn main() -> Result<()> {
             // Lenient on purpose: /restart resumes a session that may not
             // have saved a turn yet (files are reserved empty at startup),
             // and a corrupt autosave must not brick startup.
-            let (store, mut messages, notice) = SessionStore::resume(path);
+            let (store, saved, notice) = SessionStore::resume(path);
             if let Some(n) = notice {
                 eprintln!("{n}");
             }
+            // The saved checklist comes back before any UI exists, so the
+            // plan pane and the first compaction both see it.
+            agent.ctx().set_plan(saved.plan);
+            let mut messages = saved.messages;
             if messages
                 .first()
                 .is_some_and(|m| m.role == rift_ollama::Role::System)
@@ -1481,7 +1488,8 @@ async fn run_headless(
         .then(|| rift_core::PersistentTurn::new(persistent.limit).1);
     let stats = agent.run_with_mode(&prompt, &tx, &cancel, mode).await?;
     let cwd = std::env::current_dir()?.display().to_string();
-    store.save(&agent.cfg.model, &cwd, &agent.messages)?;
+    let plan = agent.ctx().plan_snapshot();
+    store.save(&agent.cfg.model, &cwd, &agent.messages, &plan)?;
     let still_running = agent.ctx().bg().running_count();
     if still_running > 0 {
         eprintln!(

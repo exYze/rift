@@ -280,6 +280,7 @@ async fn btw_live_side_question() {
                 images: vec![],
             },
         ],
+        plan: vec![],
     };
     std::fs::write(&session, serde_json::to_string(&saved).unwrap()).unwrap();
 

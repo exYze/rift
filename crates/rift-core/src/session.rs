@@ -2,19 +2,25 @@
 //! `~/.local/share/rift/sessions/`, written after every completed turn
 //! so a crash never loses more than the in-flight turn.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use rift_provider::{Message, Role};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
+use crate::tools::PlanItem;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SavedSession {
     pub model: String,
     pub saved_at: u64,
     pub cwd: String,
     pub messages: Vec<Message>,
+    /// The model's plan checklist at save time. Defaulted so session files
+    /// written before the plan was persisted still load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlanItem>,
 }
 
 pub struct SessionStore {
@@ -82,43 +88,8 @@ const BRIEF_MAX_LISTED: usize = 20;
 /// traffic ran, and whether compaction elided older outputs. None for a
 /// chat-only history (nothing was explored, nothing to protect).
 pub fn resume_brief(messages: &[Message]) -> Option<String> {
-    fn push_unique(list: &mut Vec<String>, path: &str) {
-        if !list.iter().any(|p| p == path) {
-            list.push(path.to_string());
-        }
-    }
-    fn file_list(items: &[String]) -> String {
-        let shown = items[..items.len().min(BRIEF_MAX_LISTED)].join(", ");
-        match items.len().saturating_sub(BRIEF_MAX_LISTED) {
-            0 => shown,
-            more => format!("{shown} (+{more} more)"),
-        }
-    }
-
-    let mut read: Vec<String> = Vec::new();
-    let mut changed: Vec<String> = Vec::new();
-    let (mut searches, mut commands) = (0usize, 0usize);
-    for m in messages.iter().filter(|m| m.role == Role::Assistant) {
-        for tc in &m.tool_calls {
-            let path = tc.function.arguments.get("path").and_then(|v| v.as_str());
-            match tc.function.name.as_str() {
-                "read" | "outline" => {
-                    if let Some(p) = path {
-                        push_unique(&mut read, p);
-                    }
-                }
-                "write" | "edit" => {
-                    if let Some(p) = path {
-                        push_unique(&mut changed, p);
-                    }
-                }
-                "ls" | "grep" | "glob" | "repo_map" => searches += 1,
-                "bash" => commands += 1,
-                _ => {}
-            }
-        }
-    }
-    if read.is_empty() && changed.is_empty() && searches == 0 && commands == 0 {
+    let exp = crate::compact::exploration(messages);
+    if exp.is_empty() {
         return None;
     }
 
@@ -127,21 +98,22 @@ pub fn resume_brief(messages: &[Message]) -> Option<String> {
          project, restored from disk. That understanding is still valid: do NOT \
          re-explore the project (no fresh ls/glob/grep/repo_map sweeps) to reorient yourself."
     );
-    if !read.is_empty() {
+    if !exp.read.is_empty() {
         brief.push_str(&format!(
             "\nFiles you already read or outlined: {}",
-            file_list(&read)
+            crate::compact::file_list(&exp.read, BRIEF_MAX_LISTED)
         ));
     }
-    if !changed.is_empty() {
+    if !exp.changed.is_empty() {
         brief.push_str(&format!(
             "\nFiles you created or edited: {}",
-            file_list(&changed)
+            crate::compact::file_list(&exp.changed, BRIEF_MAX_LISTED)
         ));
     }
-    if searches + commands > 0 {
+    if exp.searches + exp.commands > 0 {
         brief.push_str(&format!(
-            "\nYou also ran {searches} directory/search lookups and {commands} shell commands."
+            "\nYou also ran {} directory/search lookups and {} shell commands.",
+            exp.searches, exp.commands
         ));
     }
     let elided = messages
@@ -187,19 +159,26 @@ fn cap_history(messages: &[Message]) -> Vec<Message> {
         .iter()
         .position(|m| m.role != Role::System)
         .unwrap_or(messages.len());
+    // Leading context notes (the task anchor, the latest compaction summary,
+    // a resume brief) are what keeps a resumed session's goal alive — tiny,
+    // and never dropped.
     let mut start = sys_end;
+    while start < messages.len() && crate::compact::is_context_note(&messages[start]) {
+        start += 1;
+    }
+    let protected_end = start;
     while total > MAX_SESSION_BYTES {
-        let Some(next) = (start + 1..messages.len()).find(|&i| messages[i].role == Role::User)
-        else {
-            break;
-        };
+        let next = (start + 1..messages.len()).find(|&i| {
+            messages[i].role == Role::User && !crate::compact::is_context_note(&messages[i])
+        });
+        let Some(next) = next else { break };
         total -= sizes[start..next].iter().sum::<usize>();
         start = next;
     }
-    if start == sys_end {
+    if start == protected_end {
         return messages.to_vec();
     }
-    messages[..sys_end]
+    messages[..protected_end]
         .iter()
         .chain(&messages[start..])
         .cloned()
@@ -210,6 +189,48 @@ fn sessions_dir() -> Result<PathBuf> {
     let dir = crate::paths::data_dir()
         .context("could not determine a home directory (set HOME or USERPROFILE)")?;
     Ok(dir.join("rift/sessions"))
+}
+
+/// Keep the derived `.rift/task.md` brief out of `git status` without
+/// touching the repo's .gitignore — the same treatment swarm gives its
+/// worktrees and patches, written to the repo-local `info/exclude` so nothing
+/// committable changes. The pattern uses `**/` because rift can run from a
+/// subdirectory, where a root-anchored `.rift/task.md` would not match.
+/// Best-effort: a project outside git, or without write access, simply isn't
+/// excluded.
+pub fn ensure_task_excluded(cwd: &Path) {
+    let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(cwd)
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let git_dir = String::from_utf8_lossy(&out.stdout);
+    let git_dir = git_dir.trim();
+    let git_dir = if Path::new(git_dir).is_absolute() {
+        PathBuf::from(git_dir)
+    } else {
+        cwd.join(git_dir)
+    };
+    let exclude = git_dir.join("info/exclude");
+    let mut lines = std::fs::read_to_string(&exclude).unwrap_or_default();
+    const NEEDED: &str = "**/.rift/task.md";
+    if lines.lines().any(|l| l.trim() == NEEDED) {
+        return;
+    }
+    if !lines.is_empty() && !lines.ends_with('\n') {
+        lines.push('\n');
+    }
+    lines.push_str(NEEDED);
+    lines.push('\n');
+    if let Some(parent) = exclude.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&exclude, lines);
 }
 
 impl SessionStore {
@@ -315,14 +336,16 @@ impl SessionStore {
     /// error: it continues fresh at the same path. A corrupt file is backed
     /// up (never silently overwritten) and the session starts fresh too —
     /// a chat tool must not brick its own startup on a bad autosave.
-    /// Returns (store, recovered messages, optional user-facing notice).
-    pub fn resume(path: PathBuf) -> (Self, Vec<Message>, Option<String>) {
+    /// Returns (store, recovered session, optional user-facing notice); the
+    /// recovered session also carries the saved plan so the caller can
+    /// restore the checklist.
+    pub fn resume(path: PathBuf) -> (Self, SavedSession, Option<String>) {
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(_) => {
                 return (
                     Self { path },
-                    vec![],
+                    SavedSession::default(),
                     Some("session file not found — starting fresh".into()),
                 )
             }
@@ -330,7 +353,7 @@ impl SessionStore {
         if text.trim().is_empty() {
             return (
                 Self { path },
-                vec![],
+                SavedSession::default(),
                 Some("session has no saved turns yet — starting fresh".into()),
             );
         }
@@ -338,7 +361,7 @@ impl SessionStore {
             Ok(mut saved) => {
                 normalize_tool_call_ids(&mut saved.messages);
                 strip_stale_briefs(&mut saved.messages);
-                (Self { path }, saved.messages, None)
+                (Self { path }, saved, None)
             }
             Err(e) => {
                 let backup = path.with_extension("json.corrupt");
@@ -350,7 +373,7 @@ impl SessionStore {
                     "warning: session {} is unreadable ({e}); starting fresh — {note}",
                     path.display()
                 );
-                (Self { path }, vec![], Some(warning))
+                (Self { path }, SavedSession::default(), Some(warning))
             }
         }
     }
@@ -363,6 +386,7 @@ impl SessionStore {
         model: &str,
         cwd: &str,
         messages: &[Message],
+        plan: &[PlanItem],
     ) -> Result<PathBuf> {
         let safe: String = name
             .chars()
@@ -382,7 +406,7 @@ impl SessionStore {
         std::fs::create_dir_all(&dir)?;
         let new_path = dir.join(format!("{safe}.json"));
         let old = std::mem::replace(&mut self.path, new_path.clone());
-        self.save(model, cwd, messages)?;
+        self.save(model, cwd, messages, plan)?;
         if old != new_path && old.exists() {
             let _ = std::fs::remove_file(&old);
         }
@@ -391,16 +415,31 @@ impl SessionStore {
 
     /// Atomic save (write temp + rename) so a crash mid-write never corrupts
     /// the session file.
-    pub fn save(&self, model: &str, cwd: &str, messages: &[Message]) -> Result<()> {
+    pub fn save(
+        &self,
+        model: &str,
+        cwd: &str,
+        messages: &[Message],
+        plan: &[PlanItem],
+    ) -> Result<()> {
         let saved = SavedSession {
             model: model.to_string(),
             saved_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             cwd: cwd.to_string(),
             messages: cap_history(messages),
+            plan: plan.to_vec(),
         };
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
         std::fs::rename(&tmp, &self.path)?;
+        // The `.rift/task.md` brief is derived from the same snapshot and is
+        // best-effort: a read-only checkout must never fail an autosave. It
+        // follows the working directory, independent of where the session
+        // file itself is stored (user data dir by default, project opt-in).
+        let root = Path::new(cwd);
+        if root.is_dir() {
+            let _ = crate::task::write_task_file(root, messages, plan);
+        }
         Ok(())
     }
 }
@@ -570,12 +609,16 @@ mod tests {
                 "{RESUME_BRIEF_PREFIX} note from an earlier restart"
             )),
         ];
-        store.save("m", "/tmp", &messages).unwrap();
+        store.save("m", "/tmp", &messages, &[]).unwrap();
 
         let (_, resumed, notice) = SessionStore::resume(path.clone());
         assert!(notice.is_none());
-        assert_eq!(resumed.len(), 1, "stale brief must be dropped on resume");
-        assert_eq!(resumed[0].content, "hi");
+        assert_eq!(
+            resumed.messages.len(),
+            1,
+            "stale brief must be dropped on resume"
+        );
+        assert_eq!(resumed.messages[0].content, "hi");
 
         let loaded = SessionStore::load(&path).unwrap();
         assert_eq!(loaded.messages.len(), 1);
@@ -592,22 +635,22 @@ mod tests {
         // with "EOF while parsing a value".
         let empty = dir.join("empty.json");
         std::fs::write(&empty, "").unwrap();
-        let (store, messages, notice) = SessionStore::resume(empty.clone());
+        let (store, saved, notice) = SessionStore::resume(empty.clone());
         assert_eq!(store.path(), empty.as_path());
-        assert!(messages.is_empty());
+        assert!(saved.messages.is_empty());
         assert!(notice.unwrap().contains("no saved turns"));
 
         // Missing file — fresh at the same path.
         let missing = dir.join("missing.json");
-        let (_, messages, notice) = SessionStore::resume(missing);
-        assert!(messages.is_empty());
+        let (_, saved, notice) = SessionStore::resume(missing);
+        assert!(saved.messages.is_empty());
         assert!(notice.unwrap().contains("not found"));
 
         // Corrupt file — backed up, never silently overwritten.
         let corrupt = dir.join("corrupt.json");
         std::fs::write(&corrupt, "{definitely not json").unwrap();
-        let (store, messages, notice) = SessionStore::resume(corrupt.clone());
-        assert!(messages.is_empty());
+        let (store, saved, notice) = SessionStore::resume(corrupt.clone());
+        assert!(saved.messages.is_empty());
         assert!(notice.unwrap().contains("unreadable"));
         assert_eq!(store.path(), corrupt.as_path());
         let backup = corrupt.with_extension("json.corrupt");
@@ -620,9 +663,11 @@ mod tests {
         // A valid file round-trips with no notice.
         let good = dir.join("good.json");
         let store = SessionStore::at(good.clone());
-        store.save("m", "/tmp", &[Message::user("hello")]).unwrap();
-        let (_, messages, notice) = SessionStore::resume(good);
-        assert_eq!(messages.len(), 1);
+        store
+            .save("m", "/tmp", &[Message::user("hello")], &[])
+            .unwrap();
+        let (_, saved, notice) = SessionStore::resume(good);
+        assert_eq!(saved.messages.len(), 1);
         assert!(notice.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -648,5 +693,166 @@ mod tests {
             messages[2].tool_call_id.as_deref(),
             Some(synthesized.as_str())
         );
+    }
+    #[test]
+    fn plan_round_trips_and_older_files_still_load() {
+        let dir = std::env::temp_dir().join(format!("rift-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("with-plan.json");
+        let store = SessionStore::at(path.clone());
+        let plan = vec![
+            crate::tools::PlanItem {
+                text: "step one".into(),
+                done: true,
+            },
+            crate::tools::PlanItem {
+                text: "step two".into(),
+                done: false,
+            },
+        ];
+        store
+            .save("m", dir.to_str().unwrap(), &[Message::user("hi")], &plan)
+            .unwrap();
+        let (_, resumed, _) = SessionStore::resume(path.clone());
+        assert_eq!(resumed.plan.len(), 2);
+        assert!(resumed.plan[0].done);
+        assert_eq!(resumed.plan[1].text, "step two");
+        assert_eq!(SessionStore::load(&path).unwrap().plan.len(), 2);
+
+        // A session file written before plans were persisted has no `plan`
+        // key and must still load.
+        let old = dir.join("old.json");
+        std::fs::write(
+            &old,
+            r#"{"model":"m","saved_at":0,"cwd":"/tmp","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        let (_, resumed, notice) = SessionStore::resume(old);
+        assert!(notice.is_none());
+        assert!(resumed.plan.is_empty());
+        assert_eq!(resumed.messages.len(), 1);
+
+        // Empty plan is omitted from the JSON, keeping files unchanged in shape.
+        let bare = dir.join("bare.json");
+        SessionStore::at(bare.clone())
+            .save("m", dir.to_str().unwrap(), &[Message::user("hi")], &[])
+            .unwrap();
+        let raw = std::fs::read_to_string(&bare).unwrap();
+        assert!(!raw.contains("\"plan\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cap_history_keeps_leading_context_notes() {
+        let big = "x".repeat(3 * 1024 * 1024);
+        let anchor = Message::user(format!(
+            "{}\n\noriginal goal",
+            crate::compact::TASK_ANCHOR_PREFIX
+        ));
+        let summary = Message::user(format!(
+            "{}. Summary:]\ncompressed",
+            crate::compact::SUMMARY_PREFIX
+        ));
+        let mut messages = vec![Message::system("sys"), anchor.clone(), summary.clone()];
+        for i in 0..6 {
+            messages.push(Message::user(format!("turn {i}")));
+            let mut a = Message::user(big.clone());
+            a.role = Role::Assistant;
+            messages.push(a);
+        }
+
+        let capped = cap_history(&messages);
+        let size = serde_json::to_vec(&capped).unwrap().len();
+        assert!(size <= MAX_SESSION_BYTES, "still {size} bytes");
+        // The anchor and summary survive a cap that dropped whole turns.
+        assert_eq!(capped[0].role, Role::System);
+        assert_eq!(capped[1].content, anchor.content);
+        assert_eq!(capped[2].content, summary.content);
+        assert!(!capped.iter().any(|m| m.content == "turn 0"));
+        assert!(capped.iter().any(|m| m.content == "turn 5"));
+    }
+
+    #[test]
+    fn task_brief_rides_along_with_saves() {
+        let root = std::env::temp_dir().join(format!("rift-briefsave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Store the session outside the project (the default user-wide
+        // layout) — the task brief still follows the working directory.
+        let store_dir = root.join("store/sessions");
+        let project = root.join("project");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let store = SessionStore::at(store_dir.join("x.json"));
+        let plan = vec![crate::tools::PlanItem {
+            text: "ship it".into(),
+            done: false,
+        }];
+        store
+            .save(
+                "m",
+                project.to_str().unwrap(),
+                &[Message::system("s"), Message::user("make it fast")],
+                &plan,
+            )
+            .unwrap();
+
+        let brief = std::fs::read_to_string(project.join(".rift/task.md")).unwrap();
+        assert!(brief.contains("make it fast"));
+        assert!(brief.contains("- [ ] 1. ship it"));
+        assert!(!store_dir.join(".rift").exists());
+
+        // A cleared session removes the brief — no stale task on disk.
+        store
+            .save("m", project.to_str().unwrap(), &[Message::system("s")], &[])
+            .unwrap();
+        assert!(!project.join(".rift/task.md").exists());
+
+        // A missing working directory is not created as a side effect.
+        let missing = root.join("missing");
+        SessionStore::at(store_dir.join("s.json"))
+            .save("m", missing.to_str().unwrap(), &[Message::user("hi")], &[])
+            .unwrap();
+        assert!(!missing.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exclude_pattern_matches_dot_rift_task_from_a_subdirectory() {
+        let root = std::env::temp_dir().join(format!("rift-exclude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status();
+        if !matches!(init, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        ensure_task_excluded(&sub);
+        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert!(exclude.lines().any(|l| l.trim() == "**/.rift/task.md"));
+
+        for path in [".rift/task.md", "sub/.rift/task.md"] {
+            let out = std::process::Command::new("git")
+                .args(["check-ignore", "-q", "--no-index", path])
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(out.success(), "{path} should be ignored");
+        }
+
+        // Idempotent: a second call does not duplicate lines.
+        ensure_task_excluded(&sub);
+        let again = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert_eq!(again, exclude);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

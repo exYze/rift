@@ -83,6 +83,11 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
         // before the first turn.
         let (used, limit) = agent.context_usage();
         let _ = ev_tx.send(AgentEvent::Context { used, limit });
+        // A restored session re-shows its checklist up front.
+        let plan = agent.ctx().plan_snapshot();
+        if !plan.is_empty() {
+            let _ = ev_tx.send(AgentEvent::Plan(plan));
+        }
         while let Some(msg) = prompt_rx.recv().await {
             match msg {
                 UiMsg::Prompt(prompt, images, cancel, mode) => {
@@ -93,7 +98,11 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                         let _ = ev_tx.send(AgentEvent::Warning(format!("error: {e:#}")));
                         let _ = ev_tx.send(AgentEvent::Done(TurnStats::default()));
                     }
-                    if let Err(e) = cx.store.save(&agent.cfg.model, &cwd_str, &agent.messages) {
+                    let plan = agent.ctx().plan_snapshot();
+                    if let Err(e) =
+                        cx.store
+                            .save(&agent.cfg.model, &cwd_str, &agent.messages, &plan)
+                    {
                         let _ =
                             ev_tx.send(AgentEvent::Warning(format!("session save failed: {e:#}")));
                     }

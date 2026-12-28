@@ -328,6 +328,14 @@ impl Agent {
         Ok(restored)
     }
 
+    /// Drop the rewind checkpoints. Any rebuild of `messages` (compaction,
+    /// /compact) invalidates their absolute indices, so callers doing one
+    /// must call this — stale marks would make /rewind truncate the wrong
+    /// point in history.
+    pub fn clear_turn_marks(&mut self) {
+        self.turn_marks.clear();
+    }
+
     /// Queue image attachments (data URLs) for the next turn's user message.
     /// The turn consumes them whether or not the model has vision — a
     /// text-only model simply never sees them (Ollama ignores the field;
@@ -408,19 +416,21 @@ impl Agent {
         let _ = tx.send(AgentEvent::Info(
             "compacting: summarizing earlier conversation…".into(),
         ));
-        match compact::summarize_history(
+        let plan = self.ctx.plan_snapshot();
+        let outcome = compact::summarize_history(
             &*self.client,
             &self.cfg.model,
             self.cfg.num_ctx,
             &self.messages,
+            &plan,
         )
-        .await
-        {
+        .await;
+        match outcome {
             Ok(rebuilt) => {
                 self.messages = rebuilt;
                 // Summarization rebuilds history — message indices in the
                 // rewind checkpoints no longer point anywhere meaningful.
-                self.turn_marks.clear();
+                self.clear_turn_marks();
                 counters.compact_summaries += 1;
                 let est3 = compact::estimate_prompt_tokens(
                     &self.messages,
@@ -1681,5 +1691,96 @@ mod tests {
             "x < y and a |> b"
         );
         assert_eq!(strip_template_tokens("plain answer"), "plain answer");
+    }
+    /// Answers every request — the summarizer's and the turn's own — with the
+    /// same plain text, so a turn ends after a single iteration.
+    struct TextProvider;
+    #[async_trait::async_trait]
+    impl Provider for TextProvider {
+        fn base_url(&self) -> &str {
+            "stub"
+        }
+        async fn tags(&self) -> Result<Vec<rift_provider::ModelEntry>> {
+            Ok(vec![])
+        }
+        async fn show(&self, _m: &str) -> Result<rift_provider::ModelCapabilities> {
+            Ok(rift_provider::ModelCapabilities::default())
+        }
+        async fn chat_stream(
+            &self,
+            _req: &ChatRequest,
+            _on_delta: &mut (dyn FnMut(StreamDelta) + Send),
+        ) -> Result<rift_provider::ChatOutcome> {
+            let mut message = Message::user("");
+            message.role = Role::Assistant;
+            message.content = "answer".into();
+            Ok(rift_provider::ChatOutcome {
+                message,
+                done_reason: None,
+                stats: rift_provider::ChatStats::default(),
+                truncation_suspected: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_pins_the_original_task_and_drops_rewind_marks() {
+        // A budget smaller than the reserve means every request compacts, so
+        // the turn exercises the summarization path without a huge history.
+        let cfg = AgentConfig {
+            num_ctx: 2048,
+            max_iterations: 3,
+            ..Default::default()
+        };
+        let mut agent = Agent::new(
+            Arc::new(TextProvider),
+            cfg,
+            ToolRegistry::standard(),
+            ToolCtx::new(std::env::temp_dir()),
+            "system".into(),
+        );
+        // A completed first turn — its prompt is the "original task" the
+        // anchor must carry across the compaction.
+        let mark_index = agent.messages.len();
+        agent.messages.push(Message::user("renovate the README"));
+        agent.ctx.begin_turn();
+        agent
+            .turn_marks
+            .push((agent.ctx.current_turn(), mark_index));
+        let mut reply = Message::user("");
+        reply.role = Role::Assistant;
+        reply.content = "noted".into();
+        agent.messages.push(reply);
+        assert_eq!(agent.rewindable_turns(), 1);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        agent
+            .run_turn("now polish the changelog", &tx, &cancel)
+            .await
+            .unwrap();
+
+        // The anchor pins the first user message verbatim — never the current
+        // request, never a paraphrase.
+        let anchor = agent
+            .messages
+            .iter()
+            .find(|m| m.content.starts_with(compact::TASK_ANCHOR_PREFIX))
+            .expect("compaction must pin the original task");
+        assert!(anchor.content.contains("renovate the README"));
+        assert!(!anchor.content.contains("polish the changelog"));
+        // The visible summary replaced the old history…
+        assert!(agent
+            .messages
+            .iter()
+            .any(|m| m.content.starts_with(compact::SUMMARY_PREFIX)));
+        // …the rebuild invalidated the rewind checkpoints…
+        assert_eq!(agent.rewindable_turns(), 0);
+        // …and the current turn survived verbatim, ending in the model's text.
+        assert!(agent
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && m.content == "now polish the changelog"));
+        assert_eq!(agent.messages.last().unwrap().role, Role::Assistant);
     }
 }

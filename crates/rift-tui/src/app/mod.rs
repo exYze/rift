@@ -426,7 +426,7 @@ impl App {
             match msg.role {
                 Role::System => {}
                 Role::User => {
-                    if !msg.content.starts_with("[system]") {
+                    if !rift_core::compact::is_context_note(msg) {
                         self.transcript
                             .push_block(Kind::User, seed_user_preview(&msg.content));
                     }

@@ -77,7 +77,7 @@ pub enum EditReviewReply {
 }
 
 /// One step of the model's self-declared task checklist (the `plan` tool).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanItem {
     pub text: String,
     pub done: bool,
@@ -811,6 +811,14 @@ impl ToolCtx {
             Ok(EditReviewReply::Deny) | Err(_) => bail!(
                 "the user DENIED this {kind} action in review. Do not retry it; ask them how to proceed or choose another approach."
             ),
+        }
+    }
+
+    /// Restore a plan saved with a session (resume paths) so the pane and the
+    /// next compaction's plan section show the checklist the model left behind.
+    pub fn set_plan(&self, items: Vec<PlanItem>) {
+        if let Ok(mut p) = self.plan.lock() {
+            *p = items;
         }
     }
 
