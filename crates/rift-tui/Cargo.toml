@@ -28,6 +28,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 ratatui = "0.29"
 textwrap = "0.16"
+unicode-width = "0.2"
 ignore = "0.4"
 # Pure-Rust build (fancy-regex, no onig C dep). Costs ~2.5MB of binary — the
 # roadmap's size budget line — so it's flaggable: --no-default-features

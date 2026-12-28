@@ -870,3 +870,97 @@ fn head_of_caps_long_files() {
     assert!(!head.contains("line 80\n"));
     assert!(head.contains("120 more lines"));
 }
+#[test]
+fn cjk_with_inline_markup_wraps_to_display_width() {
+    // Chinese prose is one long "word" (no spaces); with inline code or
+    // bold the span wrapper must count terminal cells (wide chars = 2),
+    // not chars — otherwise the line overruns the pane and gets clipped
+    // at the sidebar.
+    let spans = md_inline_spans(
+        "VDO（dm-vdo）根本不是文件系统，它是 `device-mapper` 模块，插在**块设备**和文件系统之间，上面可以随意叠加。",
+        &theme::DARK,
+    );
+    let w = 40;
+    let lines = wrap_spans(&spans, w);
+    assert!(lines.len() > 1, "long CJK prose must wrap");
+    for line in &lines {
+        let text: String = line.iter().map(|(_, s)| s.as_str()).collect();
+        assert!(
+            str_cells(&text) <= w,
+            "line exceeds {w} cells ({}): {text:?}",
+            str_cells(&text)
+        );
+    }
+    let joined: String = lines
+        .iter()
+        .flat_map(|l| l.iter().map(|(_, s)| s.as_str()))
+        .collect();
+    assert!(joined.contains("device-mapper") && joined.contains("块设备"));
+}
+
+#[test]
+fn pane_wraps_cjk_assistant_text_to_pane_width() {
+    let mut p = Pane::new();
+    p.set_syntax(None);
+    p.push_block(
+        Kind::Assistant,
+        "结论：这不是\"文件系统 vs VDO\"的问题，而是**块层**与文件系统职责不同。VDO 维护自己独立的一套元数据（去重索引、压缩状态），对上层文件系统完全透明，还可以在块层自由做 CoW 和引用计数。".into(),
+    );
+    p.rebuild(40, &theme::DARK);
+    for l in &p.wrapped {
+        assert!(
+            str_cells(&l.text) <= 40,
+            "wrapped line exceeds pane: {:?} ({} cells)",
+            l.text,
+            str_cells(&l.text)
+        );
+    }
+}
+
+#[test]
+fn cjk_tables_fit_pane_width() {
+    let lines = md_render_table(
+        "| 方案 | 压缩 | 去重 |",
+        &[
+            "| VDO | ✅ | ✅ |",
+            "| ZFS | ✅ | ✅ 块级（但 DDT 极耗内存） |",
+        ],
+        40,
+        &theme::DARK,
+    );
+    for l in &lines {
+        assert!(
+            str_cells(&l.text) <= 40,
+            "table line exceeds pane: {:?} ({} cells)",
+            l.text,
+            str_cells(&l.text)
+        );
+    }
+}
+
+#[test]
+fn cut_spans_cuts_cjk_by_cells() {
+    let spans = vec![(Color::Green, "中文字符测试内容".to_string())];
+    let lines = cut_spans(spans, 5, "");
+    let text: String = lines
+        .iter()
+        .flat_map(|l| l.iter().map(|(_, s)| s.as_str()))
+        .collect();
+    assert_eq!(text, "中文字符测试内容");
+    for l in &lines {
+        let t: String = l.iter().map(|(_, s)| s.as_str()).collect();
+        assert!(str_cells(&t) <= 5, "{t:?} is {} cells", str_cells(&t));
+    }
+}
+
+#[test]
+fn input_wraps_cjk_by_display_width() {
+    let (rows, cr, cc) = wrap_input("中文中文中文", 0, 5);
+    for r in &rows {
+        assert!(str_cells(r) <= 5, "{r:?} is {} cells", str_cells(r));
+    }
+    assert_eq!((cr, cc), (0, 0));
+    // Cursor after three chars lands on row 0's successor at column 2.
+    let (_, cr, cc) = wrap_input("中文中文中文", "中文中".len(), 5);
+    assert_eq!((cr, cc), (1, 2));
+}
