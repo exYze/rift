@@ -568,8 +568,21 @@ impl Pane {
         }
         let rel = row.saturating_sub(self.area.y) as usize;
         let idx = (self.view_start() + rel).min(self.wrapped.len() - 1);
-        let len = self.wrapped[idx].text.chars().count();
-        (idx, (col.saturating_sub(self.area.x) as usize).min(len))
+        // The mouse reports terminal CELLS, but content positions are char
+        // indices: a CJK glyph takes two cells, so walking chars is required
+        // or the selection lands off by up to 2x on Chinese text.
+        let x = col.saturating_sub(self.area.x) as usize;
+        let mut used = 0usize;
+        let mut chars = 0usize;
+        for ch in self.wrapped[idx].text.chars() {
+            let cw = char_cells(ch);
+            if used + cw > x {
+                break;
+            }
+            used += cw;
+            chars += 1;
+        }
+        (idx, chars)
     }
 
     /// Start a selection at a screen cell (a bare click selects nothing).

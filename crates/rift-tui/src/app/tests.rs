@@ -964,3 +964,129 @@ fn input_wraps_cjk_by_display_width() {
     let (_, cr, cc) = wrap_input("中文中文中文", "中文中".len(), 5);
     assert_eq!((cr, cc), (1, 2));
 }
+#[test]
+fn pane_pos_at_maps_cells_to_chars_for_cjk() {
+    let mut p = Pane::new();
+    p.set_syntax(None);
+    p.push_block(Kind::Assistant, "中文abc".into());
+    p.rebuild(40, &theme::DARK);
+    p.area = Rect {
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 10,
+    };
+    p.view_height = 10;
+    // Cells: 中 0-1, 文 2-3, a 4, b 5, c 6. A click inside a wide char
+    // snaps to its left edge instead of counting it as one column.
+    assert_eq!(p.pos_at(0, 0).1, 0);
+    assert_eq!(p.pos_at(1, 0).1, 0);
+    assert_eq!(p.pos_at(2, 0).1, 1);
+    assert_eq!(p.pos_at(4, 0).1, 2);
+    assert_eq!(p.pos_at(5, 0).1, 3);
+}
+
+#[test]
+fn input_drag_selection_slices_bytes_without_soft_wrap_newlines() {
+    let mut app = App::new(
+        String::new(),
+        vec![],
+        theme::DARK,
+        std::path::PathBuf::from("."),
+    );
+    app.input = "abcdefghij".into();
+    app.cursor = app.input.len();
+    // Inner width 6 → content 4 → rows abcd | efgh | ij.
+    app.input_box = Rect {
+        x: 0,
+        y: 0,
+        width: 6,
+        height: 3,
+    };
+    app.input_first_row = 0;
+    app.input_sel = Some((0, app.input.len()));
+    assert_eq!(app.input_selected_text().as_deref(), Some("abcdefghij"));
+    // The same selection mapped back from screen cells: row 1, after
+    // "efgh" (prefix cells + 4 content cells) → byte 8.
+    assert_eq!(app.input_offset_at(2 + 4, 1), 8);
+}
+
+#[test]
+fn input_selection_maps_cells_to_bytes_for_cjk() {
+    let mut app = App::new(
+        String::new(),
+        vec![],
+        theme::DARK,
+        std::path::PathBuf::from("."),
+    );
+    app.input = "中文abc".into();
+    app.cursor = app.input.len();
+    app.input_box = Rect {
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 3,
+    };
+    app.input_first_row = 0;
+    // The row renders as "❯ 中文abc": 2 prefix cells, then wide chars.
+    assert_eq!(app.input_offset_at(2, 0), 0); // before 中
+    assert_eq!(app.input_offset_at(4, 0), 3); // after 中
+    assert_eq!(app.input_offset_at(6, 0), 6); // after 文
+    app.input_sel = Some((0, app.input.len()));
+    assert_eq!(app.input_selected_text().as_deref(), Some("中文abc"));
+    // Clearing drops it.
+    assert!(app.clear_selection());
+    assert!(app.input_sel.is_none());
+    assert!(app.input_selected_text().is_none());
+}
+
+#[test]
+fn selection_text_prefers_the_pane_and_covers_the_input() {
+    let mut app = App::new(
+        String::new(),
+        vec![],
+        theme::DARK,
+        std::path::PathBuf::from("."),
+    );
+    // No pane selection → the input selection is what a copy takes.
+    app.input = "draft".into();
+    app.cursor = app.input.len();
+    app.input_sel = Some((0, 5));
+    assert_eq!(app.selection_text().as_deref(), Some("draft"));
+    // A pane selection wins (the sidebar panes are checked first).
+    app.transcript
+        .push_block(Kind::Assistant, "pane text".into());
+    app.transcript.rebuild(40, &theme::DARK);
+    app.transcript.sel = Some(Sel {
+        anchor: (0, 0),
+        cursor: (0, 4),
+    });
+    assert_eq!(app.selection_text().as_deref(), Some("pane"));
+}
+
+#[test]
+fn input_selection_renders_reversed_cells() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let mut app = App::new(
+        String::new(),
+        vec![],
+        theme::DARK,
+        std::path::PathBuf::from("."),
+    );
+    app.input = "你好".into();
+    app.cursor = app.input.len();
+    app.input_sel = Some((0, app.input.len()));
+    let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    term.draw(|f| draw(f, &mut app)).unwrap();
+    let b = app.input_box;
+    assert!(b.width > 0 && b.height > 0, "input box geometry missing");
+    let buf = term.backend().buffer();
+    // Both wide chars sit after the 2-cell "❯ " prefix and are reversed.
+    for x in [b.x + 2, b.x + 4] {
+        assert!(
+            buf[(x, b.y)].modifier.contains(Modifier::REVERSED),
+            "cell {x} not highlighted"
+        );
+    }
+}

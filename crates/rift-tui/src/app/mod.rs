@@ -26,6 +26,8 @@ pub(crate) use editor::{resolve_editor_with_source, set_config_editor};
 pub(crate) use render::{diff_kind, Kind, Pane};
 pub(crate) use run::run_tui;
 
+use input::*;
+
 use std::io::stdout;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -113,6 +115,14 @@ enum PaneId {
 
 /// What the right-hand pane shows: the activity log or the live working-tree
 /// diff (Ctrl+D toggles).
+/// Where a left-button drag started: a text pane or the input box. The
+/// release-copy gesture needs to know which selection it just finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    Pane(PaneId),
+    Input,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogView {
     Activity,
@@ -169,8 +179,8 @@ struct App {
     /// Mouse capture on = wheel scrolls panes and drag selects text; off =
     /// the terminal's own selection works instead (Ctrl+T toggles).
     mouse_capture: bool,
-    /// Pane a left-button drag started in, while the button is still down.
-    drag: Option<PaneId>,
+    /// Where a left-button drag started, while the button is still down.
+    drag: Option<Drag>,
     /// When the in-flight turn/command started (drives the spinner + elapsed
     /// time so long prompt-processing waits visibly aren't a hang).
     turn_started: Option<Instant>,
@@ -212,6 +222,12 @@ struct App {
     /// Clipboard images staged by /paste (data URLs) — attached to the next
     /// prompt that gets sent.
     pending_paste: Vec<String>,
+    /// The input pane's inner rect, captured on every draw (mouse mapping).
+    input_box: Rect,
+    /// First input row shown after the visible-window scroll (drag mapping).
+    input_first_row: usize,
+    /// Live drag-selection inside the input box: (anchor byte, cursor byte).
+    input_sel: Option<(usize, usize)>,
     /// /btw side-question exchanges (question, answer) this session — sent
     /// as context for follow-up side questions, never into the main history.
     btw_exchanges: Vec<(String, String)>,
@@ -304,6 +320,9 @@ impl App {
             task_notes: vec![],
             task_notes_model: false,
             pending_paste: vec![],
+            input_box: Rect::default(),
+            input_first_row: 0,
+            input_sel: None,
             btw_exchanges: vec![],
             btw_busy: false,
             queue: rift_core::InputQueue::default(),
@@ -496,13 +515,75 @@ impl App {
 
     /// Drop any live text selection; true when there was one to drop.
     fn clear_selection(&mut self) -> bool {
-        let had =
-            self.transcript.sel.is_some() || self.log.sel.is_some() || self.diff.sel.is_some();
+        let had = self.transcript.sel.is_some()
+            || self.log.sel.is_some()
+            || self.diff.sel.is_some()
+            || self.input_sel.is_some();
         self.transcript.sel = None;
         self.log.sel = None;
         self.diff.sel = None;
+        self.input_sel = None;
         self.drag = None;
         had
+    }
+
+    /// The byte offset in `input` under a screen cell of the input pane.
+    fn input_offset_at(&self, col: u16, row: u16) -> usize {
+        let inner = self.input_box;
+        if inner.width == 0 || inner.height == 0 {
+            return self.input.len();
+        }
+        let w = (inner.width as usize).saturating_sub(2).max(1);
+        let rows = input_rows(&self.input, w);
+        let vis = row
+            .saturating_sub(inner.y)
+            .min(inner.height.saturating_sub(1)) as usize;
+        let Some((text, start, end)) = rows.get(self.input_first_row + vis) else {
+            return self.input.len();
+        };
+        // The row renders as `❯ text` / `… text`: drop the 2-cell prefix.
+        let x = (col.saturating_sub(inner.x) as usize).saturating_sub(2);
+        let mut used = 0usize;
+        for (bi, ch) in text.char_indices() {
+            let cw = char_cells(ch);
+            if used + cw > x {
+                return start + bi;
+            }
+            used += cw;
+        }
+        *end
+    }
+
+    fn input_select_from(&mut self, col: u16, row: u16) {
+        let at = self.input_offset_at(col, row);
+        self.input_sel = Some((at, at));
+    }
+
+    fn input_select_to(&mut self, col: u16, row: u16) {
+        let at = self.input_offset_at(col, row);
+        if let Some(sel) = &mut self.input_sel {
+            sel.1 = at;
+        }
+    }
+
+    fn input_selected_text(&self) -> Option<String> {
+        let (x, y) = self.input_sel?;
+        let (a, b) = (x.min(y), x.max(y));
+        let (a, b) = (a.min(self.input.len()), b.min(self.input.len()));
+        if a >= b || !self.input.is_char_boundary(a) || !self.input.is_char_boundary(b) {
+            return None;
+        }
+        Some(self.input[a..b].to_string())
+    }
+
+    /// Whatever a copy gesture should take: the pane selection if there is
+    /// one, else the input selection.
+    fn selection_text(&self) -> Option<String> {
+        self.transcript
+            .selected_text()
+            .or_else(|| self.log.selected_text())
+            .or_else(|| self.diff.selected_text())
+            .or_else(|| self.input_selected_text())
     }
 
     /// Whichever pane the right-hand slot currently displays.

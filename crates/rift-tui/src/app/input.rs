@@ -111,6 +111,34 @@ pub(super) fn input_content_width(term_width: u16) -> usize {
     (term_width as usize).saturating_sub(4).max(1)
 }
 
+/// The input's wrapped rows WITH their byte ranges in the original text
+/// (`start..end`, newlines excluded). Same wrapping as `wrap_input`, but in
+/// byte space so a mouse selection can slice the raw text without injecting
+/// newlines at soft wraps.
+pub(super) fn input_rows(input: &str, w: usize) -> Vec<(String, usize, usize)> {
+    let w = w.max(1);
+    let mut rows: Vec<(String, usize, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    for line in input.split('\n') {
+        let mut row = String::new();
+        let mut start = line_start;
+        let mut used = 0usize;
+        for (bi, ch) in line.char_indices() {
+            let cw = char_cells(ch);
+            if used + cw > w && !row.is_empty() {
+                rows.push((std::mem::take(&mut row), start, line_start + bi));
+                start = line_start + bi;
+                used = 0;
+            }
+            row.push(ch);
+            used += cw;
+        }
+        rows.push((std::mem::take(&mut row), start, line_start + line.len()));
+        line_start += line.len() + 1;
+    }
+    rows
+}
+
 /// Wrap the input to `content_w` columns, returning the display rows (prefix
 /// excluded) plus the cursor's (row, column) among them. Every logical line
 /// (split on '\n') hard-wraps into chunks of `content_w`; a cursor sitting
