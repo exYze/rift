@@ -21,7 +21,7 @@ pub mod tools;
 pub mod trace;
 
 pub use agent::{
-    user_sent_text, Agent, AgentConfig, AgentEvent, InputQueue, QueuedInput, TurnStats,
+    user_sent_text, Agent, AgentConfig, AgentEvent, InputQueue, QueuedInput, TurnEnding, TurnStats,
     EFFORT_LEVELS,
 };
 pub use config::{

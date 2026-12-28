@@ -49,7 +49,7 @@
 use anyhow::Result;
 use rift_core::{
     Agent, AgentEvent, AskRequest, EditReviewReply, EditReviewRequest, ProviderConfig,
-    SessionStore, TurnStats,
+    SessionStore, TurnEnding, TurnStats,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -407,9 +407,22 @@ pub async fn run_serve(
         while let Some(cmd) = prompt_rx.recv().await {
             match cmd {
                 ServeCmd::Prompt(prompt, cancel, mode) => {
+                    // Record the full session before a mid-turn compaction
+                    // rewrites it — re-armed each turn so a set_model switch
+                    // lands in the saved metadata.
+                    let hook_store = store.clone();
+                    let hook_model = agent.cfg.model.clone();
+                    let hook_cwd = cwd_save.clone();
+                    agent.set_pre_compact_hook(Some(std::sync::Arc::new(move |msgs, plan| {
+                        let _ = hook_store.save(&hook_model, &hook_cwd, msgs, plan);
+                    })));
                     if let Err(e) = agent.run_with_mode(&prompt, &turn_ev, &cancel, mode).await {
                         let _ = turn_ev.send(AgentEvent::Warning(format!("error: {e:#}")));
-                        let _ = turn_ev.send(AgentEvent::Done(TurnStats::default()));
+                        let failed = TurnStats {
+                            ending: TurnEnding::Error,
+                            ..Default::default()
+                        };
+                        let _ = turn_ev.send(AgentEvent::Done(failed));
                     }
                     let plan = agent.ctx().plan_snapshot();
                     if let Err(e) = store.save(&agent.cfg.model, &cwd_save, &agent.messages, &plan)

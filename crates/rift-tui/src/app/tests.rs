@@ -871,3 +871,131 @@ fn head_of_caps_long_files() {
     assert!(!head.contains("line 80\n"));
     assert!(head.contains("120 more lines"));
 }
+
+fn pitem(text: &str, done: bool) -> PlanItem {
+    PlanItem {
+        text: text.into(),
+        done,
+    }
+}
+
+#[test]
+fn auto_continue_fires_on_compaction_and_on_abnormal_unfinished_plan() {
+    let open = vec![pitem("step 1", true), pitem("step 2", false)];
+    // Trigger 1: mid-turn compaction — plan state is irrelevant.
+    assert!(auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[],
+        0,
+        false
+    ));
+    assert!(auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &open,
+        2,
+        false
+    ));
+    // Trigger 2: abnormal ending + unfinished items.
+    for ending in [
+        TurnEnding::Wrapped,
+        TurnEnding::Stuck,
+        TurnEnding::MaxIterations,
+        TurnEnding::Error,
+        TurnEnding::Empty,
+        TurnEnding::Overflow,
+    ] {
+        assert!(ending.abnormal());
+        assert!(auto_continue_due(false, true, ending, &open, 0, false));
+        // No plan (or a done plan) gives trigger 2 nothing to finish.
+        assert!(!auto_continue_due(false, true, ending, &[], 0, false));
+        assert!(!auto_continue_due(
+            false,
+            true,
+            ending,
+            &[pitem("step 1", true)],
+            0,
+            false
+        ));
+    }
+    // A clean answer never continues on its own, plan or no plan.
+    assert!(!auto_continue_due(
+        false,
+        true,
+        TurnEnding::Answered,
+        &open,
+        0,
+        false
+    ));
+    // Cancelled is the user's doing — never auto-continue after Esc.
+    assert!(!auto_continue_due(
+        false,
+        true,
+        TurnEnding::Cancelled,
+        &open,
+        0,
+        false
+    ));
+    // Compaction continues regardless of the checklist: an all-done list
+    // is often stale and must not strand a turn disturbed mid-work.
+    assert!(auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[pitem("step 1", true)],
+        0,
+        false
+    ));
+}
+
+#[test]
+fn auto_continue_respects_cap_typing_and_failed_turns() {
+    let open = vec![pitem("step 1", false)];
+    // Cap reached — 3 turns in a row is the limit.
+    assert!(auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[],
+        2,
+        false
+    ));
+    assert!(!auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[],
+        3,
+        false
+    ));
+    // The user is typing: their next instruction wins.
+    assert!(!auto_continue_due(
+        true,
+        true,
+        TurnEnding::Answered,
+        &[],
+        0,
+        true
+    ));
+    // The turn never ran (synthesized Done on provider error before any
+    // iteration) — nothing happened, nothing to continue.
+    assert!(!auto_continue_due(
+        true,
+        false,
+        TurnEnding::Error,
+        &[],
+        0,
+        false
+    ));
+    assert!(!auto_continue_due(
+        false,
+        false,
+        TurnEnding::Stuck,
+        &open,
+        0,
+        false
+    ));
+}

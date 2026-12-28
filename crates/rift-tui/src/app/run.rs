@@ -94,9 +94,22 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                     if !images.is_empty() {
                         agent.attach_images(images);
                     }
+                    // Re-installed every turn (cheap) so /save and /model
+                    // changes are picked up: a compaction must first write
+                    // the full pre-compaction history to the current file.
+                    let hook_store = cx.store.clone();
+                    let hook_model = agent.cfg.model.clone();
+                    let hook_cwd = cwd_str.clone();
+                    agent.set_pre_compact_hook(Some(std::sync::Arc::new(move |msgs, plan| {
+                        let _ = hook_store.save(&hook_model, &hook_cwd, msgs, plan);
+                    })));
                     if let Err(e) = agent.run_with_mode(&prompt, &ev_tx, &cancel, mode).await {
                         let _ = ev_tx.send(AgentEvent::Warning(format!("error: {e:#}")));
-                        let _ = ev_tx.send(AgentEvent::Done(TurnStats::default()));
+                        let failed = TurnStats {
+                            ending: TurnEnding::Error,
+                            ..Default::default()
+                        };
+                        let _ = ev_tx.send(AgentEvent::Done(failed));
                     }
                     let plan = agent.ctx().plan_snapshot();
                     if let Err(e) =
@@ -372,6 +385,8 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                         // Runs ahead of any pending /goal-check continuation, which
                         // must not be judged against this reply.
                         app.side_turn = true;
+                        // The user is driving again — re-arm auto-continue.
+                        app.auto_continue_runs = 0;
                         let cancel = app.begin_turn();
                         app.status = "sending queued message…".into();
                         app.last_prompt = Some(text.clone());
@@ -1010,6 +1025,8 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                 app.history.push(raw.clone());
                                 app.history_idx = None;
                                 app.transcript.push_block(Kind::User, raw.clone());
+                                // The user is driving again — re-arm auto-continue.
+                                app.auto_continue_runs = 0;
                                 let cancel = app.begin_turn();
                                 let raw = if let Some((enabled, task)) =
                                     persistent_command(&raw, app.persistent.enabled)

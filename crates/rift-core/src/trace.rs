@@ -48,6 +48,13 @@ pub struct FailureCounters {
     /// Iteration budget nearly exhausted; model told to wrap up with a
     /// final answer (the turn's trace outcome becomes "wrapped").
     pub wrap_ups: u32,
+    /// Transport drops (connect / mid-stream body read) replayed because
+    /// nothing had reached the user yet — environment flakiness, not a
+    /// model or context failure.
+    pub transport_retries: u32,
+    /// Empty replies (no text, no tool call — the output budget went into
+    /// thinking) re-asked once with reasoning off.
+    pub empty_retries: u32,
 }
 
 impl FailureCounters {
@@ -65,10 +72,13 @@ impl FailureCounters {
         self.compact_prunes += other.compact_prunes;
         self.compact_summaries += other.compact_summaries;
         self.wrap_ups += other.wrap_ups;
+        self.transport_retries += other.transport_retries;
+        self.empty_retries += other.empty_retries;
     }
 
     /// Model-misbehavior interventions (excludes the compaction counters,
-    /// which signal context pressure rather than a model failure).
+    /// which signal context pressure rather than a model failure, and the
+    /// transport retries, which are the network's fault).
     pub fn model_failures(&self) -> u32 {
         self.truncations
             + self.textual_recoveries
@@ -80,6 +90,7 @@ impl FailureCounters {
             + self.greedy_retries
             + self.template_strips
             + self.wrap_ups
+            + self.empty_retries
     }
 }
 

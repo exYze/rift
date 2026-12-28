@@ -31,7 +31,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rift_core::{Agent, AgentEvent, AskRequest, PlanItem, SessionStore, Skill, TurnStats};
+use rift_core::{
+    Agent, AgentEvent, AskRequest, PlanItem, SessionStore, Skill, TurnEnding, TurnStats,
+};
 use rift_ollama::{ChatOptions, ChatRequest, Message, Role, StreamDelta};
 use tokio::sync::oneshot;
 
@@ -160,6 +162,10 @@ struct App {
     /// Auto-submission queued by goal/loop logic; the main loop (which owns
     /// prompt_tx) picks it up when the agent is idle.
     pending_auto: Option<String>,
+    /// Consecutive auto-continue turns fired after a mid-turn compaction or
+    /// an abnormal ending with the plan unfinished; any user submission
+    /// re-arms it (see AUTO_CONTINUE_MAX in goal.rs).
+    auto_continue_runs: u32,
     /// Assistant text accumulated over the current turn (goal-met check).
     turn_reply: String,
     /// Selected row in the slash-command palette popup.
@@ -285,6 +291,7 @@ impl App {
             goal: None,
             loop_state: None,
             pending_auto: None,
+            auto_continue_runs: 0,
             turn_reply: String::new(),
             palette_idx: 0,
             palette_off: false,
@@ -830,19 +837,27 @@ impl App {
                     stats.output_tokens,
                     stats.tokens_per_sec
                 );
-                self.after_turn(cancelled, stats.iterations > 0);
+                self.after_turn(
+                    cancelled,
+                    stats.iterations > 0,
+                    stats.failures.compact_prunes > 0 || stats.failures.compact_summaries > 0,
+                    stats.ending,
+                );
             }
         }
     }
 
-    /// Post-turn /goal-check and /loop bookkeeping. `ran` is false when the turn
-    /// errored out before a single model step (don't auto-continue into a
-    /// tight error loop).
-    fn after_turn(&mut self, cancelled: bool, ran: bool) {
+    /// Post-turn /goal-check, /loop and auto-continue bookkeeping. `ran` is
+    /// false when the turn errored out before a single model step (don't
+    /// auto-continue into a tight error loop). `compacted` is true when any
+    /// compaction stage ran mid-turn (prune or summarize); `ending` comes
+    /// from the turn's stats; see [`auto_continue_due`] for the triggers.
+    fn after_turn(&mut self, cancelled: bool, ran: bool, compacted: bool, ending: TurnEnding) {
         let side_turn = std::mem::take(&mut self.side_turn);
         if cancelled {
             // Esc is the escape hatch from auto-continuation — always honor it.
             self.pending_auto = None;
+            self.auto_continue_runs = 0;
             // Don't fire a surprise notification turn right after a cancel;
             // the completions already showed in the transcript.
             self.task_notes.clear();
@@ -858,6 +873,12 @@ impl App {
                     .push_block(Kind::Info, "↻ loop stopped".into());
             }
             return;
+        }
+        if ending == TurnEnding::Empty {
+            self.transcript.push_block(
+                Kind::Warn,
+                "! the model's reply was empty — its output budget likely went into thinking; nothing to show".into(),
+            );
         }
         // A queued side message's reply says nothing about the goal; its
         // continuation is still in pending_auto and runs next.
@@ -900,6 +921,37 @@ impl App {
             self.loop_state = None;
             self.transcript
                 .push_block(Kind::Warn, "! loop stopped — the last run failed".into());
+        }
+        // Keep a turn alive across a mid-turn compaction, or when it ended
+        // abnormally with plan items still open. A goal/loop/notification
+        // continuation queued above wins; this only fills an empty slot.
+        if self.pending_auto.is_none()
+            && auto_continue_due(
+                compacted,
+                ran,
+                ending,
+                &self.plan,
+                self.auto_continue_runs,
+                !self.input.trim().is_empty(),
+            )
+        {
+            self.auto_continue_runs += 1;
+            let why = if compacted {
+                "context compacted mid-turn".to_string()
+            } else {
+                format!(
+                    "plan unfinished and the turn ended abnormally ({})",
+                    ending.as_str()
+                )
+            };
+            self.transcript.push_block(
+                Kind::Info,
+                format!(
+                    "◎ {why} — auto-continuing ({}/{AUTO_CONTINUE_MAX}) · Esc or a new instruction stops",
+                    self.auto_continue_runs
+                ),
+            );
+            self.pending_auto = Some(AUTO_CONTINUE_PROMPT.into());
         }
     }
 
