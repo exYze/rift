@@ -307,6 +307,11 @@ struct Cli {
     /// Resume a specific session file
     #[arg(long)]
     resume: Option<PathBuf>,
+    /// Store sessions under <project>/.rift/sessions/ instead of the user
+    /// data directory (also: RIFT_PROJECT_SESSIONS=1). Off by default: a
+    /// cloned repository must not be able to ship session history.
+    #[arg(long)]
+    project_sessions: bool,
     /// Ask before every write/edit/bash action (also: permissions.approve in config)
     #[arg(long)]
     approve: bool,
@@ -412,6 +417,10 @@ enum ConfigAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if cli.project_sessions {
+        std::env::set_var(rift_core::session::PROJECT_SESSIONS_ENV, "1");
+    }
 
     if cli.license {
         print!("{}", include_str!("../../../LICENSE"));
@@ -885,7 +894,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Session: resume an existing file or start a new one.
+    // Session: resume an existing file or start a new one. When project
+    // storage is opted in, make sure the transcripts stay out of `git status`
+    // even when resuming a session that was created elsewhere.
+    if rift_core::session::project_sessions_enabled() {
+        rift_core::session::ensure_sessions_excluded(&cwd);
+    }
     let resume_path = if let Some(p) = cli.resume {
         Some(p)
     } else if cli.cont {
@@ -1557,6 +1571,12 @@ mod tests {
         assert!(cli.persistent);
         assert_eq!(cli.max_iterations, Some(6));
         assert!(Cli::try_parse_from(["rift", "--persistent", "--effort", "high"]).is_err());
+    }
+
+    #[test]
+    fn project_sessions_is_an_explicit_cli_opt_in() {
+        assert!(!Cli::parse_from(["rift"]).project_sessions);
+        assert!(Cli::parse_from(["rift", "--project-sessions"]).project_sessions);
     }
 
     #[test]
