@@ -1178,3 +1178,25 @@ async fn undo_restores_non_utf8_files() {
     assert_eq!(std::fs::read(&binary).unwrap(), original);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn read_reports_images_as_attached_not_binary_errors() {
+    let dir = std::env::temp_dir().join(format!("rift-read-img-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A real (tiny) PNG header — no NUL bytes in the head, so the old
+    // looks_binary gate would have misread it as text.
+    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+    let ctx = ToolCtx::new(&dir);
+    let mut args = Map::new();
+    args.insert("path".into(), Value::String("shot.png".into()));
+    let out = ReadTool.execute(&args, &ctx).await.unwrap();
+    assert!(out.contains("Image file"), "got: {out}");
+    assert!(out.contains("attached below"), "got: {out}");
+
+    // A non-image binary keeps the old error.
+    std::fs::write(dir.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    args.insert("path".into(), Value::String("blob.bin".into()));
+    let err = ReadTool.execute(&args, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("binary"), "got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

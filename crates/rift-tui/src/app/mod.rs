@@ -976,6 +976,26 @@ impl App {
                 // One insert for the whole clipboard, exactly like bracketed
                 // paste: embedded newlines must not act as Enter presses.
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                // Clipboard text that is just an image path (copied in a file
+                // manager) stages as an attachment rather than a dead path.
+                let staged = staged_image_path(&text, &self.cwd).and_then(|path| {
+                    image_media_type(&path)
+                        .and_then(|mime| read_image_data_url(&path, mime).ok())
+                        .map(|(url, kb)| (path, url, kb))
+                });
+                if let Some((path, url, kb)) = staged {
+                    self.pending_paste.push(url);
+                    self.transcript.push_block(
+                        Kind::Info,
+                        format!(
+                            "📋 image attached from pasted path ({}, {kb} KB, {} staged) — it goes with your next message",
+                            path.display(),
+                            self.pending_paste.len()
+                        ),
+                    );
+                    self.status = "image staged — type your message".into();
+                    return;
+                }
                 let chars = text.chars().count();
                 self.input.insert_str(self.cursor, &text);
                 self.cursor += text.len();

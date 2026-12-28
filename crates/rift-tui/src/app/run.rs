@@ -88,6 +88,28 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                 UiMsg::Prompt(prompt, images, cancel, mode) => {
                     if !images.is_empty() {
                         agent.attach_images(images);
+                        // Native Ollama reports capabilities honestly, so a
+                        // missing "vision" here is worth a warning before the
+                        // user wonders why the model ignored the picture.
+                        // OpenAI-compatible endpoints don't expose it — the
+                        // server accepts or rejects the image parts itself.
+                        let native_ollama = !agent
+                            .client()
+                            .base_url()
+                            .trim_end_matches('/')
+                            .ends_with("/v1");
+                        if native_ollama {
+                            if let Ok(caps) = agent.client().show(&agent.cfg.model).await {
+                                if !caps.supports("vision") {
+                                    let _ = ev_tx.send(AgentEvent::Warning(format!(
+                                        "model '{}' does not report the vision capability — \
+                                         the image may be ignored; switch with /model to a \
+                                         vision model",
+                                        agent.cfg.model
+                                    )));
+                                }
+                            }
+                        }
                     }
                     if let Err(e) = agent.run_with_mode(&prompt, &ev_tx, &cancel, mode).await {
                         let _ = ev_tx.send(AgentEvent::Warning(format!("error: {e:#}")));
@@ -1568,10 +1590,31 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                     // so embedded newlines never act as Enter presses mid-paste.
                     // Terminals encode paste newlines as \r — normalize to \n.
                     let data = data.replace("\r\n", "\n").replace('\r', "\n");
-                    app.input.insert_str(app.cursor, &data);
-                    app.cursor += data.len();
-                    app.palette_off = false;
-                    app.palette_idx = 0;
+                    // A dragged-in file (or a file manager's "copy path")
+                    // arrives as text; attach it as an image instead of
+                    // stuffing an unreadable path into the prompt.
+                    let staged = staged_image_path(&data, &app.cwd).and_then(|path| {
+                        image_media_type(&path)
+                            .and_then(|mime| read_image_data_url(&path, mime).ok())
+                            .map(|(url, kb)| (path, url, kb))
+                    });
+                    if let Some((path, url, kb)) = staged {
+                        app.pending_paste.push(url);
+                        app.transcript.push_block(
+                            Kind::Info,
+                            format!(
+                                "📋 image attached from pasted path ({}, {kb} KB, {} staged) — it goes with your next message",
+                                path.display(),
+                                app.pending_paste.len()
+                            ),
+                        );
+                        app.status = "image staged — type your message".into();
+                    } else {
+                        app.input.insert_str(app.cursor, &data);
+                        app.cursor += data.len();
+                        app.palette_off = false;
+                        app.palette_idx = 0;
+                    }
                 }
                 Event::Mouse(mouse) => {
                     // Route the wheel to the pane under the cursor (the hidden

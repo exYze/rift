@@ -22,7 +22,7 @@ impl Tool for ReadTool {
         "read"
     }
     fn description(&self) -> &str {
-        "Read a text file. Returns line-numbered content. An unbounded read of a large source file returns its outline first — pass offset/limit to read exact line ranges."
+        "Read a text file. Returns line-numbered content. An unbounded read of a large source file returns its outline first — pass offset/limit to read exact line ranges. Image files (png/jpg/gif/webp/bmp) are attached so you can see them."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -45,6 +45,19 @@ impl Tool for ReadTool {
             }
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
         };
+        // Images are not an error, and the extension decides — looks_binary
+        // only spots NULs, which a text-ish image can lack. The agent loop
+        // attaches the bytes as a user-role image note right after this tool
+        // result, so a vision model gets to look at the file it asked for.
+        if let Some(mime) = crate::images::media_type(&path) {
+            return Ok(match crate::images::data_url(&path) {
+                Ok((_, kb)) => format!(
+                    "Image file {} ({mime}, {kb} KB) — attached below for you to view.",
+                    path.display()
+                ),
+                Err(e) => format!("Image file {} — {e:#}", path.display()),
+            });
+        }
         if looks_binary(&bytes) {
             bail!("{} appears to be a binary file", path.display());
         }
