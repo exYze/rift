@@ -1178,3 +1178,33 @@ async fn undo_restores_non_utf8_files() {
     assert_eq!(std::fs::read(&binary).unwrap(), original);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn a_detached_process_holding_the_pipes_cannot_hang_the_bash_tool() {
+    let dir = std::env::temp_dir().join(format!("rift-bash-detach-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctx = ToolCtx::new(&dir);
+    let start = std::time::Instant::now();
+    let mut args = Map::new();
+    args.insert(
+        "command".into(),
+        Value::String("(echo early; sleep 30) & sleep 0.1; echo hi".into()),
+    );
+    let out = BashTool.execute(&args, &ctx).await.unwrap();
+    assert!(
+        out.contains("early") && out.contains("hi"),
+        "unexpected: {out}"
+    );
+    assert!(out.contains("background process"), "no detach note: {out}");
+    assert!(
+        start.elapsed().as_secs() < 10,
+        "waited for the detached child: {out}"
+    );
+
+    // Pipes that close normally still report plain output, no note.
+    let mut args = Map::new();
+    args.insert("command".into(), Value::String("echo plain".into()));
+    let out = BashTool.execute(&args, &ctx).await.unwrap();
+    assert_eq!(out.trim(), "plain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
