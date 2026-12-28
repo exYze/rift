@@ -219,16 +219,21 @@ fn project_cwd() -> Result<PathBuf> {
     std::env::current_dir().context("cannot determine the working directory")
 }
 
+/// Resolve the project-local session opt-in: an explicit environment value
+/// wins over the user config, which falls back to off.
+pub fn resolve_project_sessions(env: Option<&str>, user_config: bool) -> bool {
+    match env {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => user_config,
+    }
+}
+
 /// Whether project-local session storage is opted in.
 pub fn project_sessions_enabled() -> bool {
-    std::env::var(PROJECT_SESSIONS_ENV)
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    resolve_project_sessions(std::env::var(PROJECT_SESSIONS_ENV).ok().as_deref(), false)
 }
 
 fn sessions_dir() -> Result<PathBuf> {
@@ -883,6 +888,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_sessions_resolution_prefers_env_over_config() {
+        assert!(!resolve_project_sessions(None, false));
+        assert!(resolve_project_sessions(None, true));
+        assert!(resolve_project_sessions(Some("1"), false));
+        assert!(resolve_project_sessions(Some("true"), false));
+        assert!(!resolve_project_sessions(Some("0"), true));
+        assert!(!resolve_project_sessions(Some("off"), true));
     }
 
     #[test]

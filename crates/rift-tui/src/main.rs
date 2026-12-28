@@ -308,8 +308,9 @@ struct Cli {
     #[arg(long)]
     resume: Option<PathBuf>,
     /// Store sessions under <project>/.rift/sessions/ instead of the user
-    /// data directory (also: RIFT_PROJECT_SESSIONS=1). Off by default: a
-    /// cloned repository must not be able to ship session history.
+    /// data directory (also: RIFT_PROJECT_SESSIONS=1 or "project_sessions": true
+    /// in user config). Off by default: a cloned repository must not be able
+    /// to ship session history.
     #[arg(long)]
     project_sessions: bool,
     /// Ask before every write/edit/bash action (also: permissions.approve in config)
@@ -417,10 +418,7 @@ enum ConfigAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-
-    if cli.project_sessions {
-        std::env::set_var(rift_core::session::PROJECT_SESSIONS_ENV, "1");
-    }
+    let project_sessions_env = std::env::var(rift_core::session::PROJECT_SESSIONS_ENV).ok();
 
     if cli.license {
         print!("{}", include_str!("../../../LICENSE"));
@@ -473,6 +471,16 @@ async fn main() -> Result<()> {
         eprintln!("warning: {w}");
     }
     let config = loaded.config;
+    // Session storage opt-in: CLI flag > env var > user config. The CLI can
+    // only enable, while an explicit env value also wins over user config.
+    let project_sessions = cli.project_sessions
+        || rift_core::session::resolve_project_sessions(
+            project_sessions_env.as_deref(),
+            config.project_sessions,
+        );
+    if project_sessions {
+        std::env::set_var(rift_core::session::PROJECT_SESSIONS_ENV, "1");
+    }
     // The file `/config edit` opens: highest-precedence existing one.
     let config_path = loaded.paths.last().cloned();
     let host = cli
