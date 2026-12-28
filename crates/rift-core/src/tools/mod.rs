@@ -8,6 +8,7 @@ mod control;
 mod diff;
 mod fs;
 mod net;
+mod recall;
 mod search;
 
 pub use bash::builtin_bash_deny;
@@ -25,6 +26,7 @@ use bash::{shell_command, wrap_sandbox, BashTool, BASH_DENY_BUILTIN};
 use control::{DecideTool, PlanTool, RememberTool, TaskTool};
 use fs::{EditTool, ReadTool, WriteTool};
 use net::{FetchTool, WebSearchTool};
+use recall::RecallTool;
 use search::{GlobTool, GrepTool, LsTool, OutlineTool, RepoMapTool};
 
 #[cfg(test)]
@@ -956,7 +958,7 @@ impl ToolCtx {
         Ok(restored)
     }
 
-    fn resolve(&self, path: &str) -> PathBuf {
+    pub(crate) fn resolve(&self, path: &str) -> PathBuf {
         let p = Path::new(path);
         if p.is_absolute() {
             p.to_path_buf()
@@ -994,6 +996,7 @@ impl ToolRegistry {
                 Box::new(PlanTool),
                 Box::new(TaskTool),
                 Box::new(RememberTool),
+                Box::new(RecallTool),
                 Box::new(FetchTool),
                 Box::new(WebSearchTool),
                 Box::new(DecideTool),
