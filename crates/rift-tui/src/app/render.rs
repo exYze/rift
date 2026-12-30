@@ -568,8 +568,21 @@ impl Pane {
         }
         let rel = row.saturating_sub(self.area.y) as usize;
         let idx = (self.view_start() + rel).min(self.wrapped.len() - 1);
-        let len = self.wrapped[idx].text.chars().count();
-        (idx, (col.saturating_sub(self.area.x) as usize).min(len))
+        // The mouse reports terminal CELLS, but content positions are char
+        // indices: a CJK glyph takes two cells, so walking chars is required
+        // or the selection lands off by up to 2x on Chinese text.
+        let x = col.saturating_sub(self.area.x) as usize;
+        let mut used = 0usize;
+        let mut chars = 0usize;
+        for ch in self.wrapped[idx].text.chars() {
+            let cw = char_cells(ch);
+            if used + cw > x {
+                break;
+            }
+            used += cw;
+            chars += 1;
+        }
+        (idx, chars)
     }
 
     /// Start a selection at a screen cell (a bare click selects nothing).
@@ -742,22 +755,27 @@ pub(super) fn cut_spans(
     width: usize,
     indent: &str,
 ) -> Vec<Vec<(Color, String)>> {
+    let width = width.max(1);
     let mut out: Vec<Vec<(Color, String)>> = vec![];
     let mut cur: Vec<(Color, String)> = vec![(Color::Reset, indent.to_string())];
-    let mut cur_len = 0usize;
+    let mut cur_w = 0usize;
     for (color, text) in spans {
         let mut buf = String::new();
         for ch in text.chars() {
-            if cur_len >= width {
+            let cw = char_cells(ch);
+            // Flush when this char would overrun the line. A wide char that
+            // alone exceeds the width still gets placed (it can't be split).
+            let has_content = !buf.is_empty() || cur.len() > 1;
+            if has_content && cur_w + cw > width {
                 if !buf.is_empty() {
                     cur.push((color, std::mem::take(&mut buf)));
                 }
                 out.push(std::mem::take(&mut cur));
                 cur.push((Color::Reset, indent.to_string()));
-                cur_len = 0;
+                cur_w = 0;
             }
             buf.push(ch);
-            cur_len += 1;
+            cur_w += cw;
         }
         if !buf.is_empty() {
             cur.push((color, buf));
@@ -844,7 +862,7 @@ pub(super) fn md_render_table(
     let mut widths: Vec<usize> = (0..cols)
         .map(|i| {
             rows.iter()
-                .map(|r| r.get(i).map_or(0, |c| c.chars().count()))
+                .map(|r| r.get(i).map_or(0, |c| str_cells(c)))
                 .max()
                 .unwrap_or(0)
                 .max(MIN_COL)
@@ -866,12 +884,23 @@ pub(super) fn md_render_table(
         let mut line = String::new();
         for (i, width) in widths.iter().enumerate() {
             let cell = cells.get(i).map(String::as_str).unwrap_or("");
-            let mut shown: String = cell.chars().take(*width).collect();
-            if shown.chars().count() < cell.chars().count() {
-                shown.pop();
-                shown.push('…');
+            let (mut shown, truncated) = trunc_cells(cell, *width);
+            if truncated {
+                // Leave a column for the ellipsis; never overrun the column.
+                let mut head = String::new();
+                let mut used = 0usize;
+                for ch in shown.chars() {
+                    let cw = char_cells(ch);
+                    if used + cw + 1 > *width {
+                        break;
+                    }
+                    head.push(ch);
+                    used += cw;
+                }
+                head.push('…');
+                shown = head;
             }
-            let pad = width.saturating_sub(shown.chars().count());
+            let pad = width.saturating_sub(str_cells(&shown));
             line.push_str(&shown);
             if i + 1 < cols {
                 line.push_str(&" ".repeat(pad + GAP));
@@ -974,6 +1003,7 @@ pub(super) fn md_inline_spans(line: &str, t: &theme::Theme) -> Vec<(Color, Strin
 /// Word-wrap colored spans to `w` columns (greedy fill; a single word longer
 /// than the width is hard-cut). Space runs collapse at wrap points only.
 pub(super) fn wrap_spans(spans: &[(Color, String)], w: usize) -> Vec<Vec<(Color, String)>> {
+    let w = w.max(1);
     // Tokenize into (color, word) + implicit single-space separators.
     let mut words: Vec<(Color, String)> = Vec::new();
     for (color, text) in spans {
@@ -988,22 +1018,23 @@ pub(super) fn wrap_spans(spans: &[(Color, String)], w: usize) -> Vec<Vec<(Color,
     let mut cur: Vec<(Color, String)> = Vec::new();
     let mut cur_w = 0usize;
     for (color, word) in words {
-        let wl = word.chars().count();
-        let sep = usize::from(!cur.is_empty());
-        if cur_w + sep + wl > w && !cur.is_empty() {
+        let wl = str_cells(&word);
+        if !cur.is_empty() && cur_w + 1 + wl > w {
             lines.push(std::mem::take(&mut cur));
             cur_w = 0;
         }
         if wl > w {
-            // Hard-cut an overlong word across lines.
+            // Hard-cut an overlong word across lines. This is the normal path
+            // for Chinese prose: CJK has no spaces, so a whole sentence is
+            // one "word".
             let mut restw = word.as_str();
-            while restw.chars().count() > w {
+            while str_cells(restw) > w {
                 let cut = floor_boundary(restw, w);
                 lines.push(vec![(color, restw[..cut].to_string())]);
                 restw = &restw[cut..];
             }
             cur.push((color, restw.to_string()));
-            cur_w = restw.chars().count();
+            cur_w = str_cells(restw);
             continue;
         }
         if !cur.is_empty() {
@@ -1038,7 +1069,7 @@ pub(super) fn wrap_spans(spans: &[(Color, String)], w: usize) -> Vec<Vec<(Color,
 pub(super) fn code_box_border(top: bool, label: &str, w: usize, border: Color) -> WrappedLine {
     let s = if top {
         let mut head = format!("╭─ {} ", if label.is_empty() { "code" } else { label });
-        let used = head.chars().count();
+        let used = str_cells(&head);
         if used < w {
             head.push_str(&"─".repeat(w - used));
         }
