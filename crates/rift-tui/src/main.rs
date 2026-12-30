@@ -885,10 +885,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Session: resume an existing file or start a new one. Keep the derived
-    // `.rift/task.md` brief out of `git status` even when resuming a session
-    // created elsewhere.
-    rift_core::session::ensure_task_excluded(&cwd);
+    // Session: resume an existing file or start a new one.
     let resume_path = if let Some(p) = cli.resume {
         Some(p)
     } else if cli.cont {

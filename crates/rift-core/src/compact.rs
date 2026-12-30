@@ -120,8 +120,7 @@ pub const SUMMARY_PREFIX: &str = "[Earlier conversation was compacted";
 pub const TASK_ANCHOR_PREFIX: &str = "[system] original task —";
 
 /// Appended to the anchor when the original request was too long to pin whole.
-const ANCHOR_NOTE: &str =
-    "\n\n[request truncated here — the full text is in this session's file under .rift/sessions/]";
+const ANCHOR_NOTE: &str = "\n\n[request truncated here; ask the user for missing details]";
 /// Cap for the pinned original request (chars). Anything longer is a pasted
 /// document; the full text stays on disk and the summary still covers it.
 const ANCHOR_MAX_CHARS: usize = 6000;
@@ -333,9 +332,7 @@ fn compaction_message(head: &[Message], summary: &str, plan: &[PlanItem]) -> Mes
         );
     }
     text.push_str(
-        "\nThe summary above is lossy: for exact requirements or wording, re-read the files or \
-         `.rift/task.md` (the task objective and plan, rewritten every turn); full transcripts \
-         live in `.rift/sessions/`.",
+        "\nThe summary is lossy. Refer to the original request and plan above for exact requirements.",
     );
     Message::user(text)
 }
@@ -774,7 +771,7 @@ mod tests {
         assert!(msg.contains("- read or outlined: src/main.rs"));
         assert!(msg.contains("- created or edited: src/lib.rs"));
         assert!(msg.contains("Older tool outputs were elided"));
-        assert!(msg.contains(".rift/task.md"));
+        assert!(!msg.contains(".rift/task.md"));
 
         // No plan → no plan section.
         head.retain(|m| !m.content.contains(ELIDE_NOTE));
@@ -784,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn anchor_clips_giant_objectives_and_notes_the_file() {
+    fn anchor_clips_giant_objectives_without_suggesting_local_files() {
         let huge = format!("{} end-of-paste", "x".repeat(ANCHOR_MAX_CHARS + 5000));
         let messages = vec![
             Message::system("sys"),
@@ -794,7 +791,7 @@ mod tests {
         let rebuilt = rebuild_after_summary(&messages, "S", &[]);
         let anchor = &rebuilt[1].content;
         assert!(anchor.contains("truncated"));
-        assert!(anchor.contains(".rift/sessions/"));
+        assert!(!anchor.contains(".rift/sessions/"));
         assert!(!anchor.contains("end-of-paste"));
         assert!(
             anchor.chars().count()
