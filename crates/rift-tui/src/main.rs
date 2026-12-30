@@ -307,6 +307,10 @@ struct Cli {
     /// Resume a specific session file
     #[arg(long)]
     resume: Option<PathBuf>,
+    /// Limit -c and /sessions to the current directory. History stays in the
+    /// user data directory. Also available via RIFT_PROJECT_SESSIONS or user config.
+    #[arg(long)]
+    project_sessions: bool,
     /// Ask before every write/edit/bash action (also: permissions.approve in config)
     #[arg(long)]
     approve: bool,
@@ -412,6 +416,7 @@ enum ConfigAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let project_sessions_env = std::env::var(rift_core::session::PROJECT_SESSIONS_ENV).ok();
 
     if cli.license {
         print!("{}", include_str!("../../../LICENSE"));
@@ -464,6 +469,16 @@ async fn main() -> Result<()> {
         eprintln!("warning: {w}");
     }
     let config = loaded.config;
+    // Session filtering opt-in: CLI flag > env var > user config. The CLI can
+    // only enable, while an explicit env value also wins over user config.
+    let project_sessions = cli.project_sessions
+        || rift_core::session::resolve_project_sessions(
+            project_sessions_env.as_deref(),
+            config.project_sessions,
+        );
+    if project_sessions {
+        rift_core::session::scope_sessions_to(&cwd)?;
+    }
     // The file `/config edit` opens: highest-precedence existing one.
     let config_path = loaded.paths.last().cloned();
     let host = cli
@@ -1571,6 +1586,12 @@ mod tests {
         assert!(cli.persistent);
         assert_eq!(cli.max_iterations, Some(6));
         assert!(Cli::try_parse_from(["rift", "--persistent", "--effort", "high"]).is_err());
+    }
+
+    #[test]
+    fn project_sessions_is_an_explicit_cli_opt_in() {
+        assert!(!Cli::parse_from(["rift"]).project_sessions);
+        assert!(Cli::parse_from(["rift", "--project-sessions"]).project_sessions);
     }
 
     #[test]

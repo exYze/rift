@@ -188,6 +188,28 @@ fn cap_history(messages: &[Message]) -> Vec<Message> {
         .collect()
 }
 
+pub const PROJECT_SESSIONS_ENV: &str = "RIFT_PROJECT_SESSIONS";
+
+/// A project scope only filters the private user store. The checkout
+/// is never a source or destination for automatic session discovery.
+static PROJECT_SCOPE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn scope_sessions_to(cwd: &Path) -> Result<()> {
+    PROJECT_SCOPE
+        .set(cwd.to_path_buf())
+        .map_err(|_| anyhow::anyhow!("project scope already set"))
+}
+
+pub fn resolve_project_sessions(env: Option<&str>, user_config: bool) -> bool {
+    match env {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => user_config,
+    }
+}
+
 fn sessions_dir() -> Result<PathBuf> {
     let dir = crate::paths::data_dir()
         .context("could not determine a home directory (set HOME or USERPROFILE)")?;
@@ -233,23 +255,43 @@ impl SessionStore {
         &self.path
     }
 
-    /// All saved sessions, newest first.
+    /// Discover saved sessions only under the private user store.
     pub fn list() -> Result<Vec<PathBuf>> {
-        let dir = sessions_dir()?;
+        Self::list_in(&sessions_dir()?, PROJECT_SCOPE.get().map(PathBuf::as_path))
+    }
+
+    fn list_in(dir: &Path, scope: Option<&Path>) -> Result<Vec<PathBuf>> {
+        #[derive(Deserialize)]
+        struct Scope {
+            cwd: String,
+        }
         if !dir.exists() {
             return Ok(vec![]);
         }
-        let mut entries: Vec<(SystemTime, PathBuf)> = vec![];
-        for entry in std::fs::read_dir(&dir)? {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            if path.extension().and_then(|e| e.to_str()) != Some("json")
+                || !entry.file_type()?.is_file()
+            {
                 continue;
             }
             let meta = entry.metadata()?;
-            // Zero bytes = a freshly reserved file that never saved a turn.
             if meta.len() == 0 {
                 continue;
+            }
+            if let Some(cwd) = scope {
+                // Skip malformed or unscoped sessions without deserializing message bodies.
+                let Some(saved) = std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Scope>(&b).ok())
+                else {
+                    continue;
+                };
+                if saved.cwd.is_empty() || Path::new(&saved.cwd) != cwd {
+                    continue;
+                }
             }
             entries.push((meta.modified()?, path));
         }
@@ -257,29 +299,8 @@ impl SessionStore {
         Ok(entries.into_iter().map(|(_, p)| p).collect())
     }
 
-    /// Most recently saved session file, if any.
     pub fn latest() -> Result<Option<PathBuf>> {
-        let dir = sessions_dir()?;
-        if !dir.exists() {
-            return Ok(None);
-        }
-        let mut newest: Option<(SystemTime, PathBuf)> = None;
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let meta = entry.metadata()?;
-            if meta.len() == 0 {
-                continue;
-            }
-            let modified = meta.modified()?;
-            if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
-                newest = Some((modified, path));
-            }
-        }
-        Ok(newest.map(|(_, p)| p))
+        Ok(Self::list()?.into_iter().next())
     }
 
     pub fn load(path: &std::path::Path) -> Result<SavedSession> {
@@ -366,6 +387,9 @@ impl SessionStore {
         let dir = sessions_dir()?;
         std::fs::create_dir_all(&dir)?;
         let new_path = dir.join(format!("{safe}.json"));
+        if PROJECT_SCOPE.get().is_some() && self.path != new_path && new_path.exists() {
+            bail!("session name already in use");
+        }
         let old = std::mem::replace(&mut self.path, new_path.clone());
         self.save(model, cwd, messages, plan)?;
         if old != new_path && old.exists() {
@@ -1028,5 +1052,42 @@ mod tests {
         assert_eq!(denied.scanned, 0);
         assert!(denied.hits.is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_sessions_resolution_prefers_env_over_config() {
+        assert!(!resolve_project_sessions(None, false));
+        assert!(resolve_project_sessions(None, true));
+        assert!(resolve_project_sessions(Some("1"), false));
+        assert!(resolve_project_sessions(Some("true"), false));
+        assert!(!resolve_project_sessions(Some("0"), true));
+        assert!(!resolve_project_sessions(Some("off"), true));
+    }
+
+    #[test]
+    fn project_scope_filters_private_sessions_and_ignores_checkout_history() {
+        let root = std::env::temp_dir().join(format!("rift-scope-{}", std::process::id()));
+        let user = root.join("user");
+        let cwd = root.join("checkout");
+        let planted = cwd.join(".rift/sessions");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        let save = |path, dir: &Path| {
+            SessionStore::at(path)
+                .save("m", dir.to_str().unwrap(), &[Message::user("private")], &[])
+                .unwrap()
+        };
+        save(planted.join("clone.json"), &cwd);
+        save(user.join("unknown.json"), Path::new(""));
+        save(user.join("elsewhere.json"), &root);
+        assert!(SessionStore::list_in(&user, Some(&cwd)).unwrap().is_empty());
+        save(user.join("mine.json"), &cwd);
+        assert_eq!(
+            SessionStore::list_in(&user, Some(&cwd)).unwrap(),
+            vec![user.join("mine.json")]
+        );
+        assert_eq!(SessionStore::list_in(&user, None).unwrap().len(), 3);
+        assert_eq!(std::fs::read_dir(&planted).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

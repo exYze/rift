@@ -83,6 +83,9 @@ pub struct Config {
     /// Default max agent-loop iterations per turn. Overridden by `--max-iterations`.
     #[serde(default)]
     pub max_iterations: Option<usize>,
+    /// Limit automatic session discovery to the current directory (user config only).
+    #[serde(default)]
+    pub project_sessions: bool,
     /// TUI color theme name ("dark", "light", "mono"); runtime `/theme` overrides.
     #[serde(default)]
     pub theme: Option<String>,
@@ -403,6 +406,12 @@ impl Config {
         }
         if p.max_iterations.is_some() {
             self.max_iterations = p.max_iterations;
+        }
+        if p.project_sessions {
+            warnings.push(
+                "project .rift.json 'project_sessions' ignored. Use user config, --project-sessions or RIFT_PROJECT_SESSIONS."
+                    .into(),
+            );
         }
         if p.theme.is_some() {
             self.theme = p.theme;
@@ -1160,5 +1169,31 @@ mod tests {
         assert!(user.permissions.deny.iter().any(|d| d == "Read(~/.ssh/**)"));
         assert!(user.permissions.ask.iter().any(|d| d == "Bash(git push *)"));
         assert!(user.permissions.allow.is_empty());
+    }
+
+    #[test]
+    fn project_sessions_config_is_user_only() {
+        let user: Config = serde_json::from_str(r#"{"project_sessions": true}"#).unwrap();
+        assert!(user.project_sessions);
+        assert!(!Config::default().project_sessions);
+
+        let mut user: Config = serde_json::from_str("{}").unwrap();
+        let project: Config = serde_json::from_str(r#"{"project_sessions": true}"#).unwrap();
+        let mut warnings = vec![];
+        user.merge_project(project, &mut warnings);
+        assert!(
+            !user.project_sessions,
+            "a cloned project must not change the user session scope"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("project_sessions")),
+            "{warnings:?}"
+        );
+
+        let mut user: Config = serde_json::from_str(r#"{"project_sessions": true}"#).unwrap();
+        let project: Config = serde_json::from_str(r#"{"project_sessions": false}"#).unwrap();
+        let mut warnings = vec![];
+        user.merge_project(project, &mut warnings);
+        assert!(user.project_sessions, "user opt-in survives project merge");
     }
 }
