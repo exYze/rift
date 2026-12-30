@@ -2,7 +2,7 @@
 //! `~/.local/share/rift/sessions/`, written after every completed turn
 //! so a crash never loses more than the in-flight turn.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -192,48 +192,6 @@ fn sessions_dir() -> Result<PathBuf> {
     let dir = crate::paths::data_dir()
         .context("could not determine a home directory (set HOME or USERPROFILE)")?;
     Ok(dir.join("rift/sessions"))
-}
-
-/// Keep the derived `.rift/task.md` brief out of `git status` without
-/// touching the repo's .gitignore — the same treatment swarm gives its
-/// worktrees and patches, written to the repo-local `info/exclude` so nothing
-/// committable changes. The pattern uses `**/` because rift can run from a
-/// subdirectory, where a root-anchored `.rift/task.md` would not match.
-/// Best-effort: a project outside git, or without write access, simply isn't
-/// excluded.
-pub fn ensure_task_excluded(cwd: &Path) {
-    let Ok(out) = std::process::Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
-        .current_dir(cwd)
-        .output()
-    else {
-        return;
-    };
-    if !out.status.success() {
-        return;
-    }
-    let git_dir = String::from_utf8_lossy(&out.stdout);
-    let git_dir = git_dir.trim();
-    let git_dir = if Path::new(git_dir).is_absolute() {
-        PathBuf::from(git_dir)
-    } else {
-        cwd.join(git_dir)
-    };
-    let exclude = git_dir.join("info/exclude");
-    let mut lines = std::fs::read_to_string(&exclude).unwrap_or_default();
-    const NEEDED: &str = "**/.rift/task.md";
-    if lines.lines().any(|l| l.trim() == NEEDED) {
-        return;
-    }
-    if !lines.is_empty() && !lines.ends_with('\n') {
-        lines.push('\n');
-    }
-    lines.push_str(NEEDED);
-    lines.push('\n');
-    if let Some(parent) = exclude.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&exclude, lines);
 }
 
 impl SessionStore {
@@ -435,14 +393,6 @@ impl SessionStore {
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
         std::fs::rename(&tmp, &self.path)?;
-        // The `.rift/task.md` brief is derived from the same snapshot and is
-        // best-effort: a read-only checkout must never fail an autosave. It
-        // follows the working directory, independent of where the session
-        // file itself is stored (user data dir by default, project opt-in).
-        let root = Path::new(cwd);
-        if root.is_dir() {
-            let _ = crate::task::write_task_file(root, messages, plan);
-        }
         Ok(())
     }
 }
@@ -779,11 +729,9 @@ mod tests {
     }
 
     #[test]
-    fn task_brief_rides_along_with_saves() {
+    fn autosave_and_clear_never_touch_the_checkout() {
         let root = std::env::temp_dir().join(format!("rift-briefsave-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        // Store the session outside the project (the default user-wide
-        // layout) — the task brief still follows the working directory.
         let store_dir = root.join("store/sessions");
         let project = root.join("project");
         std::fs::create_dir_all(&store_dir).unwrap();
@@ -802,16 +750,19 @@ mod tests {
             )
             .unwrap();
 
-        let brief = std::fs::read_to_string(project.join(".rift/task.md")).unwrap();
-        assert!(brief.contains("make it fast"));
-        assert!(brief.contains("- [ ] 1. ship it"));
-        assert!(!store_dir.join(".rift").exists());
+        let saved = SessionStore::load(store.path()).unwrap();
+        assert_eq!(saved.plan[0].text, "ship it");
+        assert!(!project.join(".rift").exists());
 
-        // A cleared session removes the brief — no stale task on disk.
-        store
-            .save("m", project.to_str().unwrap(), &[Message::system("s")], &[])
-            .unwrap();
-        assert!(!project.join(".rift/task.md").exists());
+        let file = project.join(".rift/task.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "user content").unwrap();
+        for msg in [Message::user("private"), Message::system("s")] {
+            store
+                .save("m", project.to_str().unwrap(), &[msg], &[])
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "user content");
+        }
 
         // A missing working directory is not created as a side effect.
         let missing = root.join("missing");
@@ -819,42 +770,6 @@ mod tests {
             .save("m", missing.to_str().unwrap(), &[Message::user("hi")], &[])
             .unwrap();
         assert!(!missing.exists());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn exclude_pattern_matches_dot_rift_task_from_a_subdirectory() {
-        let root = std::env::temp_dir().join(format!("rift-exclude-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let sub = root.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let init = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status();
-        if !matches!(init, Ok(s) if s.success()) {
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
-
-        ensure_task_excluded(&sub);
-        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-        assert!(exclude.lines().any(|l| l.trim() == "**/.rift/task.md"));
-
-        for path in [".rift/task.md", "sub/.rift/task.md"] {
-            let out = std::process::Command::new("git")
-                .args(["check-ignore", "-q", "--no-index", path])
-                .current_dir(&root)
-                .status()
-                .unwrap();
-            assert!(out.success(), "{path} should be ignored");
-        }
-
-        // Idempotent: a second call does not duplicate lines.
-        ensure_task_excluded(&sub);
-        let again = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-        assert_eq!(again, exclude);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -497,8 +497,6 @@ async fn cmd_model(
 
 fn cmd_clear(agent: &mut Agent, cx: &mut CmdCx, fx: &UnboundedSender<UiEffect>) -> Result<String> {
     agent.messages.truncate(1); // keep the system prompt
-                                // The plan belonged to the conversation being thrown away — clearing it
-                                // also removes `.rift/task.md` via the save below.
     agent.ctx().clear_plan();
     let _ = fx.send(UiEffect::Plan(vec![]));
     let cwd = cx.cwd.display().to_string();

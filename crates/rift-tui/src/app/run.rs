@@ -385,8 +385,6 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                         // Runs ahead of any pending /goal-check continuation, which
                         // must not be judged against this reply.
                         app.side_turn = true;
-                        // The user is driving again — re-arm auto-continue.
-                        app.auto_continue_runs = 0;
                         let cancel = app.begin_turn();
                         app.status = "sending queued message…".into();
                         app.last_prompt = Some(text.clone());
@@ -1025,8 +1023,6 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                 app.history.push(raw.clone());
                                 app.history_idx = None;
                                 app.transcript.push_block(Kind::User, raw.clone());
-                                // The user is driving again — re-arm auto-continue.
-                                app.auto_continue_runs = 0;
                                 let cancel = app.begin_turn();
                                 let raw = if let Some((enabled, task)) =
                                     persistent_command(&raw, app.persistent.enabled)
