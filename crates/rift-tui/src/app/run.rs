@@ -1737,13 +1737,11 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                         // (the press cleared any old selection), so this can't
                         // fire on a stale highlight. The highlight stays so a
                         // right-click can copy again; Esc drops it.
-                        MouseEventKind::Up(MouseButton::Left) => {
-                            if app.drag.take().is_some() {
-                                if let Some(text) = app.selection_text() {
-                                    copy_selection(&fx_ui, text);
-                                }
-                                needs_redraw = true;
+                        MouseEventKind::Up(MouseButton::Left) if app.drag.take().is_some() => {
+                            if let Some(text) = app.selection_text() {
+                                copy_selection(&fx_ui, text);
                             }
+                            needs_redraw = true;
                         }
                         _ => {}
                     }

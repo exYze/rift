@@ -30,7 +30,9 @@ use recall::RecallTool;
 use search::{GlobTool, GrepTool, LsTool, OutlineTool, RepoMapTool};
 
 #[cfg(test)]
-use bash::{looks_like_server_command, SERVER_PROBE_SECS};
+use bash::looks_like_server_command;
+#[cfg(all(test, unix))]
+use bash::SERVER_PROBE_SECS;
 #[cfg(test)]
 use net::html_to_text;
 
