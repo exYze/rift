@@ -1,12 +1,6 @@
-//! Session persistence: one JSON file per session under the user data
-//! directory (`~/.local/share/rift/sessions/` by default), written after
-//! every completed turn, so a crash never loses more than the in-flight turn.
-//!
-//! Project-local storage (`<cwd>/.rift/sessions/`) is opt-in via
-//! `RIFT_PROJECT_SESSIONS=1` or `--project-sessions`: a cloned repository can
-//! otherwise ship session files that `rift -c` would load as the user's own
-//! history. When project storage is enabled, the user-wide sessions for that
-//! project are imported once — see [`import_legacy_once`].
+//! Session persistence: one JSON file per session under
+//! `~/.local/share/rift/sessions/`, written after every completed turn
+//! so a crash never loses more than the in-flight turn.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -212,15 +206,18 @@ fn cap_history(messages: &[Message]) -> Vec<Message> {
         .collect()
 }
 
-/// Environment variable that opts into project-local session storage.
 pub const PROJECT_SESSIONS_ENV: &str = "RIFT_PROJECT_SESSIONS";
 
-fn project_cwd() -> Result<PathBuf> {
-    std::env::current_dir().context("cannot determine the working directory")
+/// A project scope only filters the private user store. The checkout
+/// is never a source or destination for automatic session discovery.
+static PROJECT_SCOPE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn scope_sessions_to(cwd: &Path) -> Result<()> {
+    PROJECT_SCOPE
+        .set(cwd.to_path_buf())
+        .map_err(|_| anyhow::anyhow!("project scope already set"))
 }
 
-/// Resolve the project-local session opt-in: an explicit environment value
-/// wins over the user config, which falls back to off.
 pub fn resolve_project_sessions(env: Option<&str>, user_config: bool) -> bool {
     match env {
         Some(v) => matches!(
@@ -231,166 +228,16 @@ pub fn resolve_project_sessions(env: Option<&str>, user_config: bool) -> bool {
     }
 }
 
-/// Whether project-local session storage is opted in.
-pub fn project_sessions_enabled() -> bool {
-    resolve_project_sessions(std::env::var(PROJECT_SESSIONS_ENV).ok().as_deref(), false)
-}
-
 fn sessions_dir() -> Result<PathBuf> {
-    if project_sessions_enabled() {
-        let cwd = project_cwd()?;
-        sessions_dir_for(&cwd, true)
-    } else {
-        user_sessions_dir()
-    }
-}
-
-/// The session directory for `cwd`: the user-wide store by default (matching
-/// upstream), or `<cwd>/.rift/sessions/` when the user opted in — importing
-/// the user-wide sessions for this project on the way.
-fn sessions_dir_for(cwd: &Path, project: bool) -> Result<PathBuf> {
-    if !project {
-        return user_sessions_dir();
-    }
-    let dir = cwd.join(".rift/sessions");
-    if let Some(legacy) = user_sessions_dir().ok() {
-        if legacy != dir {
-            import_legacy_once(&dir, &legacy, cwd);
-        }
-    }
-    Ok(dir)
-}
-
-/// The user-wide session store.
-fn user_sessions_dir() -> Result<PathBuf> {
     let dir = crate::paths::data_dir()
         .context("could not determine a home directory (set HOME or USERPROFILE)")?;
     Ok(dir.join("rift/sessions"))
 }
 
-/// A reserved-but-never-written session (zero bytes, created at startup before
-/// the first turn) is neither a session to list nor one worth importing.
-fn is_session_file(entry: &std::fs::DirEntry) -> bool {
-    entry.path().extension().and_then(|e| e.to_str()) == Some("json")
-        && entry.metadata().map(|m| m.len() > 0).unwrap_or(false)
-}
-
-/// Sessions saved before project storage was opted into carry the `cwd` they
-/// were created in, so the user-wide store still holds this project's history.
-/// Import it the first time a project is opened. Copies, never moves: a
-/// rollback still finds its originals.
-fn import_legacy_once(project_dir: &Path, legacy_dir: &Path, project_cwd: &Path) {
-    // A missing project dir is the brand-new-project case, not a reason to
-    // skip: only a session already sitting there means the import has run.
-    let has_session = std::fs::read_dir(project_dir)
-        .map(|entries| entries.flatten().any(|e| is_session_file(&e)))
-        .unwrap_or(false);
-    if has_session {
-        return;
-    }
-    import_legacy_sessions(project_dir, legacy_dir, project_cwd);
-}
-
-/// Copy the legacy store's sessions for this project into `project_dir`.
-/// Returns how many files were copied.
-fn import_legacy_sessions(project_dir: &Path, legacy_dir: &Path, project_cwd: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(legacy_dir) else {
-        return 0;
-    };
-    let mut copied = 0;
-    for entry in entries.flatten() {
-        if !is_session_file(&entry) {
-            continue;
-        }
-        let src = entry.path();
-        let Some(name) = src.file_name() else {
-            continue;
-        };
-        let dest = project_dir.join(name);
-        if dest.exists() {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&src) else {
-            continue;
-        };
-        // Probe instead of parse: `messages` can be megabytes and says nothing
-        // about which project the session belongs to.
-        let Ok(probe) = serde_json::from_str::<SessionProbe>(&text) else {
-            continue;
-        };
-        if Path::new(&probe.cwd) != project_cwd {
-            continue;
-        }
-        if std::fs::create_dir_all(project_dir).is_err() {
-            break;
-        }
-        if std::fs::copy(&src, &dest).is_ok() {
-            copied += 1;
-        }
-    }
-    copied
-}
-
-/// Keep session transcripts out of `git status` without touching the repo's
-/// .gitignore — the same treatment (and the same reason: local machine state,
-/// not project content) swarm gives its worktrees and patches, written to the
-/// repo-local `info/exclude` so nothing committable changes. The pattern uses
-/// `**/` because rift can run from a subdirectory, where a root-anchored
-/// `.rift/sessions/` pattern would not match. Best-effort: a project outside
-/// git, or without write access, simply isn't excluded.
-pub fn ensure_sessions_excluded(cwd: &Path) {
-    let Ok(out) = std::process::Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
-        .current_dir(cwd)
-        .output()
-    else {
-        return;
-    };
-    if !out.status.success() {
-        return;
-    }
-    let git_dir = String::from_utf8_lossy(&out.stdout);
-    let git_dir = git_dir.trim();
-    let git_dir = if Path::new(git_dir).is_absolute() {
-        PathBuf::from(git_dir)
-    } else {
-        cwd.join(git_dir)
-    };
-    let exclude = git_dir.join("info/exclude");
-    let mut lines = std::fs::read_to_string(&exclude).unwrap_or_default();
-    const NEEDED: &str = "**/.rift/sessions/";
-    if lines.lines().any(|l| l.trim() == NEEDED) {
-        return;
-    }
-    if !lines.is_empty() && !lines.ends_with('\n') {
-        lines.push('\n');
-    }
-    lines.push_str(NEEDED);
-    lines.push('\n');
-    if let Some(parent) = exclude.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&exclude, lines);
-}
-
-/// The one field the legacy import matches on; serde skips the rest of the
-/// file, including the `messages` array.
-#[derive(Deserialize)]
-struct SessionProbe {
-    #[serde(default)]
-    cwd: String,
-}
-
 impl SessionStore {
     /// Create a store for a brand-new session file.
     pub fn create() -> Result<Self> {
-        let cwd = project_cwd()?;
-        let dir = if project_sessions_enabled() {
-            ensure_sessions_excluded(&cwd);
-            sessions_dir_for(&cwd, true)?
-        } else {
-            sessions_dir()?
-        };
+        let dir = sessions_dir()?;
         std::fs::create_dir_all(&dir)?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         // Reserve the name atomically (create_new) — a bare `exists()` check
@@ -426,23 +273,43 @@ impl SessionStore {
         &self.path
     }
 
-    /// All saved sessions, newest first.
+    /// Discover saved sessions only under the private user store.
     pub fn list() -> Result<Vec<PathBuf>> {
-        let dir = sessions_dir()?;
+        Self::list_in(&sessions_dir()?, PROJECT_SCOPE.get().map(PathBuf::as_path))
+    }
+
+    fn list_in(dir: &Path, scope: Option<&Path>) -> Result<Vec<PathBuf>> {
+        #[derive(Deserialize)]
+        struct Scope {
+            cwd: String,
+        }
         if !dir.exists() {
             return Ok(vec![]);
         }
-        let mut entries: Vec<(SystemTime, PathBuf)> = vec![];
-        for entry in std::fs::read_dir(&dir)? {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            if path.extension().and_then(|e| e.to_str()) != Some("json")
+                || !entry.file_type()?.is_file()
+            {
                 continue;
             }
             let meta = entry.metadata()?;
-            // Zero bytes = a freshly reserved file that never saved a turn.
             if meta.len() == 0 {
                 continue;
+            }
+            if let Some(cwd) = scope {
+                // Skip malformed or unscoped sessions without deserializing message bodies.
+                let Some(saved) = std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Scope>(&b).ok())
+                else {
+                    continue;
+                };
+                if saved.cwd.is_empty() || Path::new(&saved.cwd) != cwd {
+                    continue;
+                }
             }
             entries.push((meta.modified()?, path));
         }
@@ -450,29 +317,8 @@ impl SessionStore {
         Ok(entries.into_iter().map(|(_, p)| p).collect())
     }
 
-    /// Most recently saved session file, if any.
     pub fn latest() -> Result<Option<PathBuf>> {
-        let dir = sessions_dir()?;
-        if !dir.exists() {
-            return Ok(None);
-        }
-        let mut newest: Option<(SystemTime, PathBuf)> = None;
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let meta = entry.metadata()?;
-            if meta.len() == 0 {
-                continue;
-            }
-            let modified = meta.modified()?;
-            if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
-                newest = Some((modified, path));
-            }
-        }
-        Ok(newest.map(|(_, p)| p))
+        Ok(Self::list()?.into_iter().next())
     }
 
     pub fn load(path: &std::path::Path) -> Result<SavedSession> {
@@ -556,6 +402,9 @@ impl SessionStore {
         let dir = sessions_dir()?;
         std::fs::create_dir_all(&dir)?;
         let new_path = dir.join(format!("{safe}.json"));
+        if PROJECT_SCOPE.get().is_some() && self.path != new_path && new_path.exists() {
+            bail!("session name already in use");
+        }
         let old = std::mem::replace(&mut self.path, new_path.clone());
         self.save(model, cwd, messages)?;
         if old != new_path && old.exists() {
@@ -803,154 +652,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A saved session with an arbitrary `cwd` — the legacy import matches on
-    /// that field alone, so tests need to plant sessions from other projects.
-    fn write_session(dir: &Path, name: &str, cwd: &str, body: &str) {
-        std::fs::create_dir_all(dir).unwrap();
-        let saved = SavedSession {
-            model: "m".into(),
-            saved_at: 0,
-            cwd: cwd.into(),
-            messages: vec![Message::user(body)],
-        };
-        std::fs::write(dir.join(name), serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
-    }
-
-    fn import_dir(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!("rift-import-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        base
-    }
-
-    #[test]
-    fn legacy_import_copies_only_this_projects_sessions() {
-        let base = import_dir("match");
-        let legacy = base.join("legacy");
-        let project = base.join("proj/.rift/sessions");
-        let cwd = base.join("proj");
-        let cwd = cwd.to_str().unwrap();
-
-        write_session(&legacy, "100.json", cwd, "mine");
-        write_session(&legacy, "200.json", "/somewhere/else", "not mine");
-        std::fs::write(legacy.join("300.json"), "").unwrap(); // reserved, never written
-        std::fs::write(legacy.join("400.json.corrupt"), "{not json").unwrap();
-        std::fs::write(legacy.join("notes.txt"), "ignore me").unwrap();
-
-        assert_eq!(import_legacy_sessions(&project, &legacy, Path::new(cwd)), 1);
-        // Copy, not move: the original stays put.
-        assert!(legacy.join("100.json").exists());
-        assert_eq!(
-            std::fs::read_to_string(project.join("100.json")).unwrap(),
-            std::fs::read_to_string(legacy.join("100.json")).unwrap()
-        );
-        assert!(!project.join("200.json").exists());
-        // Idempotent — nothing left to import.
-        assert_eq!(import_legacy_sessions(&project, &legacy, Path::new(cwd)), 0);
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn legacy_import_skips_projects_that_already_have_sessions() {
-        let base = import_dir("guard");
-        let legacy = base.join("legacy");
-        let project = base.join("proj/.rift/sessions");
-        let cwd = base.join("proj");
-        let cwd = cwd.to_str().unwrap();
-
-        write_session(&legacy, "100.json", cwd, "old");
-        write_session(&project, "999.json", cwd, "current");
-        import_legacy_once(&project, &legacy, Path::new(cwd));
-        assert!(
-            !project.join("100.json").exists(),
-            "a live project never re-imports"
-        );
-
-        // A dir holding only the startup's zero-byte reservation is NOT a live
-        // project yet — that is the first-run shape the import must still serve.
-        let fresh = base.join("fresh/.rift/sessions");
-        let fresh_cwd = base.join("fresh");
-        let fresh_cwd = fresh_cwd.to_str().unwrap();
-        std::fs::create_dir_all(&fresh).unwrap();
-        std::fs::write(fresh.join("111.json"), "").unwrap();
-        write_session(&legacy, "101.json", fresh_cwd, "mine");
-        import_legacy_once(&fresh, &legacy, Path::new(fresh_cwd));
-        assert!(fresh.join("101.json").exists());
-
-        let blank = base.join("blank/.rift/sessions");
-        let blank_cwd = base.join("blank");
-        let blank_cwd = blank_cwd.to_str().unwrap();
-        write_session(&legacy, "102.json", blank_cwd, "mine");
-        import_legacy_once(&blank, &legacy, Path::new(blank_cwd));
-        assert!(
-            blank.join("102.json").exists(),
-            "no dir yet is still a first run"
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn project_sessions_resolution_prefers_env_over_config() {
-        assert!(!resolve_project_sessions(None, false));
-        assert!(resolve_project_sessions(None, true));
-        assert!(resolve_project_sessions(Some("1"), false));
-        assert!(resolve_project_sessions(Some("true"), false));
-        assert!(!resolve_project_sessions(Some("0"), true));
-        assert!(!resolve_project_sessions(Some("off"), true));
-    }
-
-    #[test]
-    fn session_store_defaults_to_user_data_dir_and_project_is_opt_in() {
-        let root = std::env::temp_dir().join(format!("rift-store-opt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-
-        let user = sessions_dir_for(&root, false).unwrap();
-        assert_eq!(user, user_sessions_dir().unwrap());
-        assert!(!user.starts_with(&root));
-        let project = sessions_dir_for(&root, true).unwrap();
-        assert_eq!(project, root.join(".rift/sessions"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn exclude_pattern_matches_dot_rift_from_a_subdirectory() {
-        let root = std::env::temp_dir().join(format!("rift-exclude-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let sub = root.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let init = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status();
-        if !matches!(init, Ok(s) if s.success()) {
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
-
-        ensure_sessions_excluded(&sub);
-        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-        assert!(exclude.lines().any(|l| l.trim() == "**/.rift/sessions/"));
-
-        for path in [".rift/sessions/1.json", "sub/.rift/sessions/1.json"] {
-            let out = std::process::Command::new("git")
-                .args(["check-ignore", "-q", "--no-index", path])
-                .current_dir(&root)
-                .status()
-                .unwrap();
-            assert!(out.success(), "{path} should be ignored");
-        }
-
-        // Idempotent: a second call does not duplicate lines.
-        ensure_sessions_excluded(&sub);
-        let again = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-        assert_eq!(again, exclude);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     #[test]
     fn normalize_keeps_existing_ids_untouched() {
         let mut assistant = Message::user("");
@@ -971,5 +672,42 @@ mod tests {
             messages[2].tool_call_id.as_deref(),
             Some(synthesized.as_str())
         );
+    }
+
+    #[test]
+    fn project_sessions_resolution_prefers_env_over_config() {
+        assert!(!resolve_project_sessions(None, false));
+        assert!(resolve_project_sessions(None, true));
+        assert!(resolve_project_sessions(Some("1"), false));
+        assert!(resolve_project_sessions(Some("true"), false));
+        assert!(!resolve_project_sessions(Some("0"), true));
+        assert!(!resolve_project_sessions(Some("off"), true));
+    }
+
+    #[test]
+    fn project_scope_filters_private_sessions_and_ignores_checkout_history() {
+        let root = std::env::temp_dir().join(format!("rift-scope-{}", std::process::id()));
+        let user = root.join("user");
+        let cwd = root.join("checkout");
+        let planted = cwd.join(".rift/sessions");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        let save = |path, dir: &Path| {
+            SessionStore::at(path)
+                .save("m", dir.to_str().unwrap(), &[Message::user("private")])
+                .unwrap()
+        };
+        save(planted.join("clone.json"), &cwd);
+        save(user.join("unknown.json"), Path::new(""));
+        save(user.join("elsewhere.json"), &root);
+        assert!(SessionStore::list_in(&user, Some(&cwd)).unwrap().is_empty());
+        save(user.join("mine.json"), &cwd);
+        assert_eq!(
+            SessionStore::list_in(&user, Some(&cwd)).unwrap(),
+            vec![user.join("mine.json")]
+        );
+        assert_eq!(SessionStore::list_in(&user, None).unwrap().len(), 3);
+        assert_eq!(std::fs::read_dir(&planted).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

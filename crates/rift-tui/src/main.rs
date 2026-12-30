@@ -307,10 +307,8 @@ struct Cli {
     /// Resume a specific session file
     #[arg(long)]
     resume: Option<PathBuf>,
-    /// Store sessions under <project>/.rift/sessions/ instead of the user
-    /// data directory (also: RIFT_PROJECT_SESSIONS=1 or "project_sessions": true
-    /// in user config). Off by default: a cloned repository must not be able
-    /// to ship session history.
+    /// Limit -c and /sessions to the current directory. History stays in the
+    /// user data directory. Also available via RIFT_PROJECT_SESSIONS or user config.
     #[arg(long)]
     project_sessions: bool,
     /// Ask before every write/edit/bash action (also: permissions.approve in config)
@@ -471,7 +469,7 @@ async fn main() -> Result<()> {
         eprintln!("warning: {w}");
     }
     let config = loaded.config;
-    // Session storage opt-in: CLI flag > env var > user config. The CLI can
+    // Session filtering opt-in: CLI flag > env var > user config. The CLI can
     // only enable, while an explicit env value also wins over user config.
     let project_sessions = cli.project_sessions
         || rift_core::session::resolve_project_sessions(
@@ -479,7 +477,7 @@ async fn main() -> Result<()> {
             config.project_sessions,
         );
     if project_sessions {
-        std::env::set_var(rift_core::session::PROJECT_SESSIONS_ENV, "1");
+        rift_core::session::scope_sessions_to(&cwd)?;
     }
     // The file `/config edit` opens: highest-precedence existing one.
     let config_path = loaded.paths.last().cloned();
@@ -902,12 +900,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Session: resume an existing file or start a new one. When project
-    // storage is opted in, make sure the transcripts stay out of `git status`
-    // even when resuming a session that was created elsewhere.
-    if rift_core::session::project_sessions_enabled() {
-        rift_core::session::ensure_sessions_excluded(&cwd);
-    }
+    // Session: resume an existing file or start a new one.
     let resume_path = if let Some(p) = cli.resume {
         Some(p)
     } else if cli.cont {

@@ -83,9 +83,7 @@ pub struct Config {
     /// Default max agent-loop iterations per turn. Overridden by `--max-iterations`.
     #[serde(default)]
     pub max_iterations: Option<usize>,
-    /// Store sessions under `<cwd>/.rift/sessions/` instead of the user data
-    /// directory. User config only (see `merge_project`); overridden by
-    /// `--project-sessions` / `RIFT_PROJECT_SESSIONS`.
+    /// Limit automatic session discovery to the current directory (user config only).
     #[serde(default)]
     pub project_sessions: bool,
     /// TUI color theme name ("dark", "light", "mono"); runtime `/theme` overrides.
@@ -411,9 +409,7 @@ impl Config {
         }
         if p.project_sessions {
             warnings.push(
-                "project .rift.json 'project_sessions' ignored — project-local sessions can only \
-                 be enabled in the user config, --project-sessions or RIFT_PROJECT_SESSIONS (a \
-                 cloned repo must not opt in to loading in-repo session files)"
+                "project .rift.json 'project_sessions' ignored. Use user config, --project-sessions or RIFT_PROJECT_SESSIONS."
                     .into(),
             );
         }
@@ -1187,7 +1183,7 @@ mod tests {
         user.merge_project(project, &mut warnings);
         assert!(
             !user.project_sessions,
-            "a cloned project must not enable in-repo session storage"
+            "a cloned project must not change the user session scope"
         );
         assert!(
             warnings.iter().any(|w| w.contains("project_sessions")),
