@@ -1011,8 +1011,15 @@ impl Agent {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => (false, "ERROR: cancelled by user".to_string()),
-                            r = tool.execute(&call.function.arguments, &self.ctx) => match r {
-                                Ok(out) => (true, out),
+                            r = tool.execute_with_image(&call.function.arguments, &self.ctx) => match r {
+                                Ok((out, image)) => {
+                                    if let Some(url) = image {
+                                        let mut note = Message::user("[system] User-approved image from the read tool.");
+                                        note.images = vec![url];
+                                        image_notes.push(note);
+                                    }
+                                    (true, out)
+                                },
                                 Err(e) => {
                                     stats.failures.tool_errors += 1;
                                     (false, format!("ERROR: {e:#}"))
@@ -1076,25 +1083,6 @@ impl Agent {
                 let mut result_msg = Message::tool_result(requested_name, result);
                 result_msg.tool_call_id = call.id.clone();
                 self.messages.push(result_msg);
-
-                // `read` on an image succeeded — queue the bytes for a
-                // user-role note after this round so vision models can look.
-                if ok && canonical == "read" {
-                    if let Some(rel) = call.function.arguments.get("path").and_then(|v| v.as_str())
-                    {
-                        let path = self.ctx.resolve(rel);
-                        if let Some(mime) = crate::images::media_type(&path) {
-                            if let Ok((url, kb)) = crate::images::data_url(&path) {
-                                let mut note = Message::user(format!(
-                                    "[system] the read tool opened image {} ({mime}, {kb} KB); it is attached here for you to view.",
-                                    path.display()
-                                ));
-                                note.images = vec![url];
-                                image_notes.push(note);
-                            }
-                        }
-                    }
-                }
             }
             self.messages.extend(image_notes);
 

@@ -1180,18 +1180,32 @@ async fn undo_restores_non_utf8_files() {
 }
 
 #[tokio::test]
-async fn read_reports_images_as_attached_not_binary_errors() {
+async fn image_read_requires_consent_even_with_auto_approval() {
     let dir = std::env::temp_dir().join(format!("rift-read-img-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // A real (tiny) PNG header — no NUL bytes in the head, so the old
-    // looks_binary gate would have misread it as text.
-    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
-    let ctx = ToolCtx::new(&dir);
+    std::fs::write(dir.join("shot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let ctx = ToolCtx::new(&dir).with_approval(false);
     let mut args = Map::new();
     args.insert("path".into(), Value::String("shot.png".into()));
-    let out = ReadTool.execute(&args, &ctx).await.unwrap();
-    assert!(out.contains("Image file"), "got: {out}");
-    assert!(out.contains("attached below"), "got: {out}");
+    assert!(ReadTool.execute_with_image(&args, &ctx).await.is_err());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = ctx.with_interaction(tx);
+    for answer in ["deny", "share once"] {
+        let (result, ()) = tokio::join!(ReadTool.execute_with_image(&args, &ctx), async {
+            let request = rx.recv().await.unwrap();
+            assert_eq!(request.choices[0], "deny");
+            request.reply.send(answer.into()).unwrap();
+        });
+        if answer == "deny" {
+            assert!(result.is_err());
+        } else {
+            assert!(result
+                .unwrap()
+                .1
+                .unwrap()
+                .starts_with("data:image/png;base64,"));
+        }
+    }
 
     // A non-image binary keeps the old error.
     std::fs::write(dir.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();

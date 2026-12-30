@@ -948,7 +948,22 @@ impl ToolCtx {
         Ok(restored)
     }
 
-    pub(crate) fn resolve(&self, path: &str) -> PathBuf {
+    /// Check both the requested path and its resolved target before attaching.
+    pub fn attachment_path(&self, path: &Path) -> Result<PathBuf> {
+        if crate::images::is_network_path(path) {
+            bail!("network attachments are disabled");
+        }
+        let path = self.cwd.join(path);
+        self.check_read_allowed("read", &path)?;
+        let target = path.canonicalize()?;
+        self.check_read_allowed("read", &target)?;
+        if !target.is_file() {
+            bail!("attachment must be a regular file");
+        }
+        Ok(target)
+    }
+
+    fn resolve(&self, path: &str) -> PathBuf {
         let p = Path::new(path);
         if p.is_absolute() {
             p.to_path_buf()
@@ -964,6 +979,15 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     fn parameters(&self) -> Value;
     async fn execute(&self, args: &Map<String, Value>, ctx: &ToolCtx) -> Result<String>;
+
+    /// Return any approved image alongside the text, without reopening the file.
+    async fn execute_with_image(
+        &self,
+        args: &Map<String, Value>,
+        ctx: &ToolCtx,
+    ) -> Result<(String, Option<String>)> {
+        Ok((self.execute(args, ctx).await?, None))
+    }
 }
 
 pub struct ToolRegistry {

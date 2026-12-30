@@ -816,7 +816,10 @@ fn expand_mentions_attaches_outline_and_reports_missing() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("lib.rs"), "pub fn hello() -> u32 { 41 + 1 }\n").unwrap();
 
-    let (expanded, notes, images) = expand_mentions("check @lib.rs and @nope.rs please", &dir);
+    let (expanded, notes, images) = expand_mentions(
+        "check @lib.rs and @nope.rs please",
+        &rift_core::ToolCtx::new(&dir),
+    );
     assert!(expanded.starts_with("check @lib.rs and @nope.rs please"));
     assert!(
         expanded.contains("pub fn hello() -> u32"),
@@ -829,7 +832,7 @@ fn expand_mentions_attaches_outline_and_reports_missing() {
     assert!(notes.iter().any(|n| n.contains("nope.rs not found")));
     assert!(images.is_empty());
     // No mentions → prompt passes through untouched.
-    let (same, notes2, _) = expand_mentions("no mentions here", &dir);
+    let (same, notes2, _) = expand_mentions("no mentions here", &rift_core::ToolCtx::new(&dir));
     assert_eq!(same, "no mentions here");
     assert!(notes2.is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
@@ -842,7 +845,10 @@ fn image_mentions_attach_as_data_urls() {
     // A tiny valid PNG header + junk is fine — attachment doesn't decode.
     std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G', 1, 2, 3, 4]).unwrap();
 
-    let (expanded, notes, images) = expand_mentions("what's wrong in @shot.png here", &dir);
+    let (expanded, notes, images) = expand_mentions(
+        "what's wrong in @shot.png here",
+        &rift_core::ToolCtx::new(&dir),
+    );
     assert_eq!(images.len(), 1);
     assert!(
         images[0].starts_with("data:image/png;base64,"),
@@ -872,113 +878,26 @@ fn head_of_caps_long_files() {
 }
 
 #[test]
-fn bare_and_quoted_image_paths_attach() {
-    let dir = std::env::temp_dir().join(format!("rift-img-bare-{}", std::process::id()));
+fn only_explicit_permitted_local_mentions_attach() {
+    let dir = std::env::temp_dir().join(format!("rift-attachments-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
-    std::fs::write(dir.join("with space.png"), [0x89, b'P', b'N', b'G']).unwrap();
-
-    // A bare absolute path (a dragged screenshot pasted into the prompt)
-    // attaches without the @ prefix.
-    let shot = dir.join("shot.png");
-    let (_, notes, images) = expand_mentions(&format!("看下 {} 里的报错", shot.display()), &dir);
-    assert_eq!(images.len(), 1);
-    assert!(notes.iter().any(|n| n.contains("attached image")));
-
-    // Quoted path with a space; bare paths leave the prompt text alone.
-    let input = format!(
-        "what is wrong in '{}'",
-        dir.join("with space.png").display()
-    );
-    let (expanded, _, images) = expand_mentions(&input, &dir);
-    assert_eq!(images.len(), 1);
-    assert_eq!(expanded, input);
-
-    // The file:// form terminals produce on drag-and-drop.
-    let (_, _, images) = expand_mentions(&format!("file://{}", shot.display()), &dir);
-    assert_eq!(images.len(), 1);
-
-    // A bare TEXT file stays text — outlines still require the @.
-    std::fs::write(dir.join("a.rs"), "fn main() {}").unwrap();
-    assert!(expand_mentions("look at a.rs", &dir).2.is_empty());
-
-    // @ and bare spellings of the same file attach once.
-    let p = shot.display().to_string();
-    assert_eq!(expand_mentions(&format!("@{p} and {p}"), &dir).2.len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn prose_apostrophes_do_not_swallow_mentions() {
-    let dir = std::env::temp_dir().join(format!("rift-img-apos-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
-    let (_, _, images) = expand_mentions("what's wrong in @shot.png?", &dir);
-    assert_eq!(images.len(), 1, "apostrophe broke tokenization");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn pasted_image_path_is_staged_not_typed() {
-    let dir = std::env::temp_dir().join(format!("rift-img-paste-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
-    std::fs::write(dir.join("a b.png"), [0x89, b'P', b'N', b'G']).unwrap();
-    let shot = dir.join("shot.png");
-    // Trailing newline from a copied path still matches.
-    assert_eq!(
-        staged_image_path(&format!("{}\n", shot.display()), &dir),
-        Some(shot.clone())
-    );
-    // Quoted path with spaces, and the file:// URI form.
-    assert_eq!(
-        staged_image_path(&format!("'{}'", dir.join("a b.png").display()), &dir),
-        Some(dir.join("a b.png"))
-    );
-    assert_eq!(
-        staged_image_path(&format!("file://{}", shot.display()), &dir),
-        Some(shot)
-    );
-    // Everything else stays plain text: prose, multi-token, non-image.
-    assert!(staged_image_path("hello", &dir).is_none());
-    assert!(staged_image_path("two words", &dir).is_none());
-    std::fs::write(dir.join("a.rs"), "fn main() {}").unwrap();
-    assert!(staged_image_path("a.rs", &dir).is_none());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn bare_network_image_paths_are_not_probed_but_explicit_mentions_work() {
-    assert!(is_network_path("//host/share/x.png"));
-    assert!(is_network_path(r"\\host\share\x.png"));
-    assert!(is_network_path(r"\\\\?\\UNC\host\share\x.png"));
-    assert!(!is_network_path("dir/x.png"));
-    assert!(!is_network_path("/tmp/x.png"));
-
-    let dir = std::env::temp_dir().join(format!("rift-img-unc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
-    let shot = dir.join("shot.png");
-
-    // A pasted clipboard payload naming a network-looking image path is not
-    // treated as an image.
-    assert!(staged_image_path("//127.0.0.1/share/x.png", &dir).is_none());
-
-    // On Unix `//tmp/...` resolves to the same local file, so this proves
-    // the bare path was skipped before any filesystem probe.
-    #[cfg(unix)]
-    {
-        let network_like = format!("/{}", shot.display());
-        let (_, notes, images) = expand_mentions(&format!("see {network_like} here"), &dir);
-        assert!(images.is_empty(), "bare network path must not attach");
-        assert!(notes.is_empty(), "bare path must stay silent");
-        assert!(staged_image_path(&network_like, &dir).is_none());
-
-        // An explicit @ is the user's request to read that location.
-        let (_, _, images) = expand_mentions(&format!("see @{network_like} here"), &dir);
-        assert_eq!(images.len(), 1, "explicit @ network path still works");
+    std::fs::write(dir.join("private shot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let ctx = rift_core::ToolCtx::new(&dir);
+    for text in [
+        r#""private shot.png""#,
+        "file://photo.png",
+        "shot.png",
+        "@//host/share/x.png",
+        r"@\\host\share\x.png",
+    ] {
+        assert!(expand_mentions(text, &ctx).2.is_empty());
     }
-
+    let explicit = r#"@"private shot.png""#;
+    assert_eq!(expand_mentions(explicit, &ctx).2.len(), 1);
+    ctx.set_permissions(&rift_core::config::Permissions {
+        deny: vec!["Read(**/*.png)".into()],
+        ..Default::default()
+    });
+    assert!(expand_mentions(explicit, &ctx).2.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

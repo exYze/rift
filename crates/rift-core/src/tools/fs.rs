@@ -22,7 +22,7 @@ impl Tool for ReadTool {
         "read"
     }
     fn description(&self) -> &str {
-        "Read a text file. Returns line-numbered content. An unbounded read of a large source file returns its outline first — pass offset/limit to read exact line ranges. Image files (png/jpg/gif/webp/bmp) are attached so you can see them."
+        "Read a text file. Returns line-numbered content. An unbounded read of a large source file returns its outline first — pass offset/limit to read exact line ranges. Sharing images requires user consent."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -35,9 +35,46 @@ impl Tool for ReadTool {
             }
         })
     }
+    async fn execute_with_image(
+        &self,
+        args: &Map<String, Value>,
+        ctx: &ToolCtx,
+    ) -> Result<(String, Option<String>)> {
+        let path = Path::new(req_str(args, "path")?);
+        let Some(mime) = crate::images::media_type(path) else {
+            return Ok((self.execute(args, ctx).await?, None));
+        };
+        let ask = ctx
+            .ask
+            .as_ref()
+            .ok_or_else(|| anyhow!("image sharing requires interactive approval"))?;
+        let target = ctx.attachment_path(path)?;
+        if crate::images::media_type(&target) != Some(mime) {
+            bail!("image target type does not match");
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        ask.send(AskRequest {
+            question: format!("Share image {target:?} with the configured model?"),
+            detail: vec![],
+            choices: vec!["deny".into(), "share once".into()],
+            reply,
+        })
+        .map_err(|_| anyhow!("image approval unavailable"))?;
+        if !matches!(answer.await.as_deref(), Ok("share once"))
+            || ctx.attachment_path(path)? != target
+        {
+            bail!("image sharing denied or target changed");
+        }
+        let (url, kb) = crate::images::data_url(&target)?;
+        Ok((format!("Attached {mime} image ({kb} KB)"), Some(url)))
+    }
+
     async fn execute(&self, args: &Map<String, Value>, ctx: &ToolCtx) -> Result<String> {
         let path = ctx.resolve(req_str(args, "path")?);
         ctx.check_read_allowed("read", &path)?;
+        if crate::images::media_type(&path).is_some() {
+            bail!("image sharing requires approval");
+        }
         let bytes = match tokio::fs::read(&path).await {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -45,19 +82,6 @@ impl Tool for ReadTool {
             }
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
         };
-        // Images are not an error, and the extension decides — looks_binary
-        // only spots NULs, which a text-ish image can lack. The agent loop
-        // attaches the bytes as a user-role image note right after this tool
-        // result, so a vision model gets to look at the file it asked for.
-        if let Some(mime) = crate::images::media_type(&path) {
-            return Ok(match crate::images::data_url(&path) {
-                Ok((_, kb)) => format!(
-                    "Image file {} ({mime}, {kb} KB) — attached below for you to view.",
-                    path.display()
-                ),
-                Err(e) => format!("Image file {} — {e:#}", path.display()),
-            });
-        }
         if looks_binary(&bytes) {
             bail!("{} appears to be a binary file", path.display());
         }

@@ -24,6 +24,12 @@ pub fn media_type(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Reject network and device prefixes before any filesystem operation.
+pub fn is_network_path(path: &Path) -> bool {
+    let text = path.as_os_str().as_encoded_bytes();
+    matches!(text, [b'/' | b'\\', b'/' | b'\\', ..])
+}
+
 /// Read an image file into a data URL, capped at [`MAX_BYTES`].
 /// Returns (data URL, size in KB).
 pub fn data_url(path: &Path) -> anyhow::Result<(String, u64)> {
@@ -38,7 +44,14 @@ pub fn data_url(path: &Path) -> anyhow::Result<(String, u64)> {
             MAX_BYTES / (1024 * 1024)
         );
     }
-    let bytes = std::fs::read(path)?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        anyhow::bail!("image exceeds attachment limit");
+    }
     let kb = (bytes.len() as u64) / 1024;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok((format!("data:{mime};base64,{encoded}"), kb))

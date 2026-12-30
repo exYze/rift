@@ -20,7 +20,7 @@ pub(super) fn path_tokens(input: &str) -> Vec<String> {
                 } else if c == '\\' {
                     let mut peek = chars.clone();
                     match peek.next() {
-                        Some(n) if n == q || n == '\\' => {
+                        Some(n) if n == q => {
                             chars = peek;
                             cur.push(n);
                         }
@@ -42,7 +42,7 @@ pub(super) fn path_tokens(input: &str) -> Vec<String> {
                 } else if c == '\\' {
                     let mut peek = chars.clone();
                     match peek.next() {
-                        Some(n) if n.is_whitespace() || n == '\\' || n == '\'' || n == '"' => {
+                        Some(n) if n.is_whitespace() || n == '\'' || n == '"' => {
                             chars = peek;
                             cur.push(n);
                         }
@@ -82,117 +82,41 @@ pub(super) fn clean_token(tok: &str) -> String {
     t
 }
 
-/// `//host/share/...` or `\\host\share\...`: an absolute network path on
-/// Windows (a UNC path). Probing it with `is_file` opens an SMB connection and
-/// offers the user's NTLM credentials, so never touch the filesystem for one
-/// unless the user explicitly wrote `@`.
-pub(super) fn is_network_path(rel: &str) -> bool {
-    rel.starts_with("//") || rel.starts_with("\\\\")
-}
-
-/// The filesystem path a token names (relative tokens resolve against `cwd`).
-fn resolve_token(rel: &str, cwd: &std::path::Path) -> PathBuf {
-    let p = std::path::Path::new(rel);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        cwd.join(p)
-    }
-}
-
-/// Resolve one token to an existing image file, if that is what it names.
-/// The extension check runs FIRST (it is a pure string check, no filesystem
-/// probe), so ordinary prose tokens and network-looking strings cost nothing
-/// and cannot trigger an SMB lookup.
-fn image_path_token(tok: &str, cwd: &std::path::Path) -> Option<PathBuf> {
-    let explicit = tok.starts_with('@');
-    let rel = clean_token(tok);
-    if rel.is_empty() || (!explicit && is_network_path(&rel)) {
-        return None;
-    }
-    if image_media_type(std::path::Path::new(&rel)).is_none() {
-        return None;
-    }
-    let path = resolve_token(&rel, cwd);
-    path.is_file().then_some(path)
-}
-
-/// A clipboard/drag payload that is exactly one existing image path — a file
-/// manager's "copy path", a dragged screenshot, a `file://` URI — attaches
-/// as an image instead of being typed out as unreadable text.
-pub(super) fn staged_image_path(data: &str, cwd: &std::path::Path) -> Option<PathBuf> {
-    let text = data.trim();
-    if text.is_empty() || text.contains('\n') {
-        return None;
-    }
-    let tokens = path_tokens(text);
-    if tokens.len() != 1 {
-        return None;
-    }
-    image_path_token(&tokens[0], cwd)
-}
-
-/// Expand path tokens: image files — `@shot.png`, a bare `/path/shot.png`, a
-/// quoted dragged path — attach as base64 for vision models. Text files keep
-/// the `@`-only, token-stingy outline treatment: the model can still `read`
-/// for exact lines. Returns the expanded prompt and activity-log notes about
-/// what was attached.
+/// Only explicit @ mentions can attach files. Pasted paths remain text.
 pub(super) fn expand_mentions(
     input: &str,
-    cwd: &std::path::Path,
+    ctx: &rift_core::ToolCtx,
 ) -> (String, Vec<String>, Vec<String>) {
     let mut expanded = input.to_string();
     let mut notes = Vec::new();
     let mut images = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for token in path_tokens(input) {
-        let mention = token.starts_with('@');
+        if !token.starts_with('@') {
+            continue;
+        }
         let rel = clean_token(&token);
         if rel.is_empty() || !seen.insert(rel.clone()) {
             continue;
         }
-        // Bare tokens only matter when they look like an image by extension
-        // — check that before any filesystem call. Without this, every word
-        // in the prompt would stat the disk.
-        let image_ext = image_media_type(std::path::Path::new(&rel)).is_some();
-        if !mention && !image_ext {
-            continue;
-        }
-        // Network paths are only probed on an explicit @ mention.
-        if !mention && is_network_path(&rel) {
-            continue;
-        }
-        let path = resolve_token(&rel, cwd);
-        if !path.is_file() {
-            if mention {
-                notes.push(format!("@{rel} not found — sent as plain text"));
-            }
-            continue;
-        }
-        // Images attach as base64 for vision models; text keeps the
-        // token-stingy outline treatment.
-        if image_ext {
-            let Some(mime) = image_media_type(&path) else {
+        let path = match ctx.attachment_path(std::path::Path::new(&rel)) {
+            Ok(path) => path,
+            Err(_) => {
+                notes.push(format!("@{rel} not found or blocked by permissions"));
                 continue;
-            };
-            match read_image_data_url(&path, mime) {
+            }
+        };
+        if image_media_type(&path).is_some() {
+            match rift_core::images::data_url(&path) {
                 Ok((url, kb)) => {
                     images.push(url);
-                    if mention {
-                        expanded
-                            .push_str(&format!("\n\n[attached image {rel} — mentioned as @{rel}]"));
-                    }
+                    expanded.push_str(&format!("\n\n[attached image {rel} mentioned as @{rel}]"));
                     notes.push(format!(
-                        "attached image {rel} ({kb} KB — needs a vision-capable model)"
+                        "attached image {rel} ({kb} KB, needs a vision-capable model)"
                     ));
                 }
-                Err(e) => {
-                    notes.push(format!("@{rel}: {e} — sent as plain text"));
-                }
+                Err(e) => notes.push(format!("@{rel} could not attach: {e}")),
             }
-            continue;
-        }
-        if !mention {
             continue;
         }
         let Ok(content) = std::fs::read_to_string(&path) else {

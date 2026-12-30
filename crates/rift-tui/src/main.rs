@@ -974,7 +974,9 @@ async fn main() -> Result<()> {
             // --attach: images ride as base64 to vision-capable models;
             // text files append their (capped) content to the prompt.
             let mut images = Vec::new();
-            for path in &cli.attach {
+            for requested in &cli.attach {
+                let resolved = agent.ctx().attachment_path(requested)?;
+                let path = &resolved;
                 let name = path.display();
                 if let Some(mime) = app::image_media_type(path) {
                     let (url, kb) = app::read_image_data_url(path, mime)
