@@ -194,48 +194,6 @@ fn sessions_dir() -> Result<PathBuf> {
     Ok(dir.join("rift/sessions"))
 }
 
-/// Keep the derived `.rift/task.md` brief out of `git status` without
-/// touching the repo's .gitignore — the same treatment swarm gives its
-/// worktrees and patches, written to the repo-local `info/exclude` so nothing
-/// committable changes. The pattern uses `**/` because rift can run from a
-/// subdirectory, where a root-anchored `.rift/task.md` would not match.
-/// Best-effort: a project outside git, or without write access, simply isn't
-/// excluded.
-pub fn ensure_task_excluded(cwd: &Path) {
-    let Ok(out) = std::process::Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
-        .current_dir(cwd)
-        .output()
-    else {
-        return;
-    };
-    if !out.status.success() {
-        return;
-    }
-    let git_dir = String::from_utf8_lossy(&out.stdout);
-    let git_dir = git_dir.trim();
-    let git_dir = if Path::new(git_dir).is_absolute() {
-        PathBuf::from(git_dir)
-    } else {
-        cwd.join(git_dir)
-    };
-    let exclude = git_dir.join("info/exclude");
-    let mut lines = std::fs::read_to_string(&exclude).unwrap_or_default();
-    const NEEDED: &str = "**/.rift/task.md";
-    if lines.lines().any(|l| l.trim() == NEEDED) {
-        return;
-    }
-    if !lines.is_empty() && !lines.ends_with('\n') {
-        lines.push('\n');
-    }
-    lines.push_str(NEEDED);
-    lines.push('\n');
-    if let Some(parent) = exclude.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&exclude, lines);
-}
-
 impl SessionStore {
     /// Create a store for a brand-new session file.
     pub fn create() -> Result<Self> {
@@ -435,14 +393,6 @@ impl SessionStore {
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
         std::fs::rename(&tmp, &self.path)?;
-        // The `.rift/task.md` brief is derived from the same snapshot and is
-        // best-effort: a read-only checkout must never fail an autosave. It
-        // follows the working directory, independent of where the session
-        // file itself is stored (user data dir by default, project opt-in).
-        let root = Path::new(cwd);
-        if root.is_dir() {
-            let _ = crate::task::write_task_file(root, messages, plan);
-        }
         Ok(())
     }
 }
@@ -459,7 +409,7 @@ pub struct RecallHit {
     pub session: String,
     /// Save time (unix seconds).
     pub saved_at: u64,
-    /// Who said it — user / assistant / tool call: read / tool result.
+    /// Speaker of the matching conversation text.
     pub role: String,
     pub snippet: String,
 }
@@ -474,17 +424,22 @@ pub struct Recall {
     pub hits: Vec<RecallHit>,
 }
 
-/// Keyword search across this project's saved session transcripts, newest
-/// sessions first. Compaction summaries are lossy and a resumed session
-/// starts from a brief — this is the way back to the exact wording, paths and
-/// commands those dropped. With the user-wide store, sessions belonging to
-/// other working directories are skipped.
-pub fn recall(cwd: &Path, query: &str, limit: usize) -> Result<Recall> {
+/// The interactive recall tool checks consent before reaching the store.
+pub(crate) fn recall(ctx: &crate::tools::ToolCtx, query: &str, limit: usize) -> Result<Recall> {
     let dir = sessions_dir()?;
-    recall_in_dir(&dir, cwd, query, limit)
+    ctx.check_list_allowed("read", &dir)?;
+    recall_in_dir(&dir, &ctx.cwd, query, limit, |p| {
+        ctx.check_read_allowed("read", p).is_ok()
+    })
 }
 
-fn recall_in_dir(dir: &Path, cwd: &Path, query: &str, limit: usize) -> Result<Recall> {
+fn recall_in_dir(
+    dir: &Path,
+    cwd: &Path,
+    query: &str,
+    limit: usize,
+    allowed: impl Fn(&Path) -> bool,
+) -> Result<Recall> {
     let q = query.trim();
     if q.is_empty() {
         bail!("recall needs a non-empty query");
@@ -493,7 +448,10 @@ fn recall_in_dir(dir: &Path, cwd: &Path, query: &str, limit: usize) -> Result<Re
     let mut files: Vec<(SystemTime, PathBuf)> = vec![];
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            if !is_session_file(&entry) {
+            if !allowed(&entry.path())
+                || !entry.file_type().is_ok_and(|t| t.is_file())
+                || !is_session_file(&entry)
+            {
                 continue;
             }
             let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
@@ -512,7 +470,7 @@ fn recall_in_dir(dir: &Path, cwd: &Path, query: &str, limit: usize) -> Result<Re
         let Ok(saved) = serde_json::from_str::<SavedSession>(&text) else {
             continue;
         };
-        if !saved.cwd.is_empty() && Path::new(&saved.cwd) != cwd {
+        if saved.cwd.is_empty() || Path::new(&saved.cwd) != cwd {
             continue;
         }
         let name = path
@@ -535,8 +493,7 @@ fn recall_in_dir(dir: &Path, cwd: &Path, query: &str, limit: usize) -> Result<Re
             let label = match m.role {
                 Role::User => "user",
                 Role::Assistant => "assistant",
-                Role::Tool => "tool result",
-                Role::System => continue,
+                Role::Tool | Role::System => continue,
             };
             if let Some(snippet) = around(&m.content, &re) {
                 hits.push(RecallHit {
@@ -547,24 +504,6 @@ fn recall_in_dir(dir: &Path, cwd: &Path, query: &str, limit: usize) -> Result<Re
                 });
                 if hits.len() >= limit {
                     break 'sessions;
-                }
-            }
-            // File paths and commands mostly live in tool-call arguments.
-            if m.role == Role::Assistant {
-                for call in &m.tool_calls {
-                    let args = serde_json::to_string(&call.function.arguments).unwrap_or_default();
-                    let text = format!("{} {args}", call.function.name);
-                    if let Some(snippet) = around(&text, &re) {
-                        hits.push(RecallHit {
-                            session: name.clone(),
-                            saved_at,
-                            role: format!("tool call: {}", call.function.name),
-                            snippet,
-                        });
-                        if hits.len() >= limit {
-                            break 'sessions;
-                        }
-                    }
                 }
             }
         }
@@ -938,11 +877,9 @@ mod tests {
     }
 
     #[test]
-    fn task_brief_rides_along_with_saves() {
+    fn autosave_and_clear_never_touch_the_checkout() {
         let root = std::env::temp_dir().join(format!("rift-briefsave-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        // Store the session outside the project (the default user-wide
-        // layout) — the task brief still follows the working directory.
         let store_dir = root.join("store/sessions");
         let project = root.join("project");
         std::fs::create_dir_all(&store_dir).unwrap();
@@ -961,16 +898,19 @@ mod tests {
             )
             .unwrap();
 
-        let brief = std::fs::read_to_string(project.join(".rift/task.md")).unwrap();
-        assert!(brief.contains("make it fast"));
-        assert!(brief.contains("- [ ] 1. ship it"));
-        assert!(!store_dir.join(".rift").exists());
+        let saved = SessionStore::load(store.path()).unwrap();
+        assert_eq!(saved.plan[0].text, "ship it");
+        assert!(!project.join(".rift").exists());
 
-        // A cleared session removes the brief — no stale task on disk.
-        store
-            .save("m", project.to_str().unwrap(), &[Message::system("s")], &[])
-            .unwrap();
-        assert!(!project.join(".rift/task.md").exists());
+        let file = project.join(".rift/task.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "user content").unwrap();
+        for msg in [Message::user("private"), Message::system("s")] {
+            store
+                .save("m", project.to_str().unwrap(), &[msg], &[])
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "user content");
+        }
 
         // A missing working directory is not created as a side effect.
         let missing = root.join("missing");
@@ -981,44 +921,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
-
-    #[test]
-    fn exclude_pattern_matches_dot_rift_task_from_a_subdirectory() {
-        let root = std::env::temp_dir().join(format!("rift-exclude-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let sub = root.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let init = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status();
-        if !matches!(init, Ok(s) if s.success()) {
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
-
-        ensure_task_excluded(&sub);
-        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-        assert!(exclude.lines().any(|l| l.trim() == "**/.rift/task.md"));
-
-        for path in [".rift/task.md", "sub/.rift/task.md"] {
-            let out = std::process::Command::new("git")
-                .args(["check-ignore", "-q", "--no-index", path])
-                .current_dir(&root)
-                .status()
-                .unwrap();
-            assert!(out.success(), "{path} should be ignored");
-        }
-
-        // Idempotent: a second call does not duplicate lines.
-        ensure_task_excluded(&sub);
-        let again = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-        assert_eq!(again, exclude);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-    /// Write a session file at an explicit `saved_at` into a project root's
-    /// `.rift/sessions/` — the layout `recall` searches.
     fn save_session(root: &Path, name: &str, saved_at: u64, messages: Vec<Message>) {
         let dir = root.join(".rift/sessions");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1058,36 +960,35 @@ mod tests {
         ];
         save_session(&root, "200.json", 2000, new);
 
-        // Case-insensitive, and it reaches INSIDE tool results and tool-call
-        // arguments (where paths and commands live).
+        // Never return tool outputs or call arguments from historical sessions.
         let dir = root.join(".rift/sessions");
-        let r = recall_in_dir(&dir, &root, "ROTATE", 5).unwrap();
+        let r = recall_in_dir(&dir, &root, "ROTATE", 5, |_| true).unwrap();
         assert_eq!((r.scanned, r.available), (2, 2));
-        assert_eq!(r.hits.len(), 2);
-        assert!(r.hits.iter().all(|h| h.session == "100.json"));
-        assert_eq!(r.hits[0].role, "tool result");
-        assert!(r.hits[0].snippet.contains("RIFT_ALLOW_ROTATE=1"));
-        assert_eq!(r.hits[1].role, "tool call: edit");
-        assert!(r.hits[1].snippet.contains("src/deploy/rotate.rs"));
+        assert!(r.hits.is_empty());
 
         // Newest session first.
-        let r = recall_in_dir(&dir, &root, "deploy", 5).unwrap();
+        let r = recall_in_dir(&dir, &root, "deploy", 5, |_| true).unwrap();
         assert_eq!(r.hits[0].session, "200.json");
         assert!(r.hits.iter().any(|h| h.session == "100.json"));
 
         // Hidden context notes are skipped: the phrase only exists inside the
         // compaction summary, so it must not match.
-        assert!(recall_in_dir(&dir, &root, "rotated the keys already", 5)
-            .unwrap()
-            .hits
-            .is_empty());
+        assert!(
+            recall_in_dir(&dir, &root, "rotated the keys already", 5, |_| true)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
 
         // The limit caps the hit list; an empty query is an error.
         assert_eq!(
-            recall_in_dir(&dir, &root, "deploy", 1).unwrap().hits.len(),
+            recall_in_dir(&dir, &root, "deploy", 1, |_| true)
+                .unwrap()
+                .hits
+                .len(),
             1
         );
-        assert!(recall_in_dir(&dir, &root, "   ", 5).is_err());
+        assert!(recall_in_dir(&dir, &root, "   ", 5, |_| true).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1108,6 +1009,7 @@ mod tests {
         for (name, cwd, body) in [
             ("1.json", mine.to_str().unwrap(), "deploy the service"),
             ("2.json", other.to_str().unwrap(), "deploy another thing"),
+            ("3.json", "", "deploy unknown"),
         ] {
             let saved = SavedSession {
                 model: "m".into(),
@@ -1119,9 +1021,12 @@ mod tests {
             std::fs::write(store.join(name), serde_json::to_vec(&saved).unwrap()).unwrap();
         }
         let _ = msgs;
-        let r = recall_in_dir(&store, &mine, "deploy", 5).unwrap();
+        let r = recall_in_dir(&store, &mine, "deploy", 5, |_| true).unwrap();
         assert_eq!(r.hits.len(), 1);
         assert_eq!(r.hits[0].session, "1.json");
+        let denied = recall_in_dir(&store, &mine, "deploy", 5, |_| false).unwrap();
+        assert_eq!(denied.scanned, 0);
+        assert!(denied.hits.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

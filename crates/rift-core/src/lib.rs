@@ -15,7 +15,6 @@ pub mod session;
 pub mod skills;
 pub mod subagent;
 pub mod swarm;
-pub mod task;
 pub mod tasks;
 pub mod tools;
 pub mod trace;

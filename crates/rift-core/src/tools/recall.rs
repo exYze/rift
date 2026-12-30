@@ -16,11 +16,7 @@ impl Tool for RecallTool {
         "recall"
     }
     fn description(&self) -> &str {
-        "Search the raw transcripts of this project's PAST sessions (and earlier parts of \
-         this one that compaction summarized away) for a keyword or phrase. Use it when you \
-         need exact details the current context no longer carries: a command that was run, \
-         an exact error, a file path, a decision and its reason, an earlier answer. \
-         Case-insensitive substring match."
+        "Ask permission to search this project's previous user and assistant messages for a phrase. Tool results and arguments are excluded."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -35,7 +31,28 @@ impl Tool for RecallTool {
     async fn execute(&self, args: &Map<String, Value>, ctx: &ToolCtx) -> Result<String> {
         let query = req_str(args, "query")?;
         let limit = opt_u64(args, "limit").unwrap_or(5).clamp(1, 10) as usize;
-        let r = crate::session::recall(&ctx.cwd, query, limit)?;
+        if query.trim().is_empty()
+            || query.chars().count() > 160
+            || query.chars().any(char::is_control)
+        {
+            bail!("provide a single search phrase of up to 160 characters");
+        }
+        // Disclosure requires a positive response for this query, even in auto-approve mode.
+        let ask = ctx
+            .ask
+            .as_ref()
+            .ok_or_else(|| anyhow!("recall requires interactive approval"))?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        ask.send(AskRequest {
+            question: format!("Search this project's past chats for {query:?} and share up to {limit} excerpts with the model?"),
+            detail: vec![],
+            choices: vec!["deny".into(), "share once".into()],
+            reply,
+        }).map_err(|_| anyhow!("recall approval unavailable"))?;
+        if !matches!(answer.await.as_deref(), Ok("share once")) {
+            bail!("recall denied");
+        }
+        let r = crate::session::recall(ctx, query, limit)?;
         if r.hits.is_empty() {
             return Ok(format!(
                 "no matches for \"{query}\" in {} scanned session(s)",
@@ -74,5 +91,26 @@ impl Tool for RecallTool {
             ));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recall_denies_without_explicit_consent() {
+        let ctx = ToolCtx::new(std::env::temp_dir()).with_approval(false);
+        let args = json!({"query":"work"});
+        let args = args.as_object().unwrap();
+        assert!(RecallTool.execute(args, &ctx).await.is_err());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ctx.with_interaction(tx);
+        let (result, ()) = tokio::join!(RecallTool.execute(args, &ctx), async {
+            let request = rx.recv().await.unwrap();
+            assert_eq!(request.choices[0], "deny");
+            request.reply.send("deny".into()).unwrap();
+        });
+        assert!(result.unwrap_err().to_string().contains("denied"));
     }
 }
