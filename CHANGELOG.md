@@ -3,7 +3,7 @@
 All notable changes to rift. Versions follow the roadmap phases in
 [docs/ROADMAP.md](docs/ROADMAP.md); dates are release dates.
 
-## v3.0.0 — 2026-12-25
+## v3.0.0 — 2026-12-29
 
 - **Persistent mode** keeps a task in one turn while Rift works, waits
   and checks its result. Use `/persistent`, `rift --persistent` or the ∞
@@ -14,6 +14,18 @@ All notable changes to rift. Versions follow the roadmap phases in
 - **Editor integrations.** Protocol v1 adds the optional `persistent`
   prompt flag and the `steer` command. Extended turns can use more tokens.
   The default limits are 24 hours and 1,000 model steps.
+- **Long tasks.** Compaction preserves the objective, plan and file list.
+  Rift retries interrupted replies and keeps recent memory entries whole.
+  Use `/recap` to summarize the current conversation.
+- **Private history.** `--project-sessions` filters saved chats by working
+  directory while keeping them in the user data directory. Searching
+  past chats with `recall` requires approval for each search.
+- **Image attachments.** Use `@"screenshot name.png"` to attach an image.
+  Bare paths stay as text. Model requests to read images need approval.
+- **Terminal.** Wide characters wrap by display width. Drag to select
+  and copy text in the input and log panes.
+- **Shell commands.** A detached background process that keeps output
+  pipes open no longer stalls a completed shell command.
 
 ## v2.9.3 — 2026-12-09
 
