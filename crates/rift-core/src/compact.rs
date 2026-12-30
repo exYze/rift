@@ -536,7 +536,6 @@ const SUMMARIZER_SYSTEM: &str =
 /// Stage 2: LLM summarization. Collapses everything between the system prompt
 /// and the current turn into one summary message; the rebuild pins the task
 /// anchor and adds the plan/file digests (see [`rebuild_after_summary`]).
-
 pub async fn summarize_history(
     client: &dyn Provider,
     model: &str,
@@ -990,11 +989,5 @@ mod tests {
         let fresh = summarizer_transcript(&[Message::user("only ask")], usize::MAX);
         assert!(!fresh.contains("PRIOR SUMMARY"));
         assert!(fresh.contains("only ask"));
-    }
-
-    struct StubSummaryProvider {
-        content: String,
-        done_reason: Option<String>,
-        truncation_suspected: bool,
     }
 }
