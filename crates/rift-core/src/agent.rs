@@ -1285,6 +1285,11 @@ impl Agent {
             used_tools = true;
 
             let mut plan_called_this_round = false;
+            // Images the model asked for (a `read` of a picture). Handed over
+            // after the whole round's tool results: OpenAI-compatible servers
+            // accept images only on user messages, never tool messages, and
+            // they must not split an assistant message's tool-result group.
+            let mut image_notes: Vec<Message> = Vec::new();
             for call in tool_calls {
                 let requested_name = call.function.name.clone();
                 let canonical = self.registry.resolve_alias(&requested_name).to_string();
@@ -1361,8 +1366,15 @@ impl Agent {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => (false, "ERROR: cancelled by user".to_string()),
-                            r = tool.execute(&call.function.arguments, &self.ctx) => match r {
-                                Ok(out) => (true, out),
+                            r = tool.execute_with_image(&call.function.arguments, &self.ctx) => match r {
+                                Ok((out, image)) => {
+                                    if let Some(url) = image {
+                                        let mut note = Message::user("[system] User-approved image from the read tool.");
+                                        note.images = vec![url];
+                                        image_notes.push(note);
+                                    }
+                                    (true, out)
+                                },
                                 Err(e) => {
                                     stats.failures.tool_errors += 1;
                                     (false, format!("ERROR: {e:#}"))
@@ -1428,6 +1440,7 @@ impl Agent {
                 result_msg.tool_call_id = call.id.clone();
                 self.messages.push(result_msg);
             }
+            self.messages.extend(image_notes);
 
             // Stuck-turn guard, evaluated once per iteration after its tool
             // calls. A hard cap ends the turn in a handful of steps instead

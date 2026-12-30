@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod compact;
 pub mod config;
+pub mod images;
 pub mod lsp;
 pub mod mcp;
 pub mod memory;

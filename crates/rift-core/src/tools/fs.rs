@@ -22,7 +22,7 @@ impl Tool for ReadTool {
         "read"
     }
     fn description(&self) -> &str {
-        "Read a text file. Returns line-numbered content. An unbounded read of a large source file returns its outline first — pass offset/limit to read exact line ranges."
+        "Read a text file. Returns line-numbered content. An unbounded read of a large source file returns its outline first — pass offset/limit to read exact line ranges. Sharing images requires user consent."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -35,9 +35,46 @@ impl Tool for ReadTool {
             }
         })
     }
+    async fn execute_with_image(
+        &self,
+        args: &Map<String, Value>,
+        ctx: &ToolCtx,
+    ) -> Result<(String, Option<String>)> {
+        let path = Path::new(req_str(args, "path")?);
+        let Some(mime) = crate::images::media_type(path) else {
+            return Ok((self.execute(args, ctx).await?, None));
+        };
+        let ask = ctx
+            .ask
+            .as_ref()
+            .ok_or_else(|| anyhow!("image sharing requires interactive approval"))?;
+        let target = ctx.attachment_path(path)?;
+        if crate::images::media_type(&target) != Some(mime) {
+            bail!("image target type does not match");
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        ask.send(AskRequest {
+            question: format!("Share image {target:?} with the configured model?"),
+            detail: vec![],
+            choices: vec!["deny".into(), "share once".into()],
+            reply,
+        })
+        .map_err(|_| anyhow!("image approval unavailable"))?;
+        if !matches!(answer.await.as_deref(), Ok("share once"))
+            || ctx.attachment_path(path)? != target
+        {
+            bail!("image sharing denied or target changed");
+        }
+        let (url, kb) = crate::images::data_url(&target)?;
+        Ok((format!("Attached {mime} image ({kb} KB)"), Some(url)))
+    }
+
     async fn execute(&self, args: &Map<String, Value>, ctx: &ToolCtx) -> Result<String> {
         let path = ctx.resolve(req_str(args, "path")?);
         ctx.check_read_allowed("read", &path)?;
+        if crate::images::media_type(&path).is_some() {
+            bail!("image sharing requires approval");
+        }
         let bytes = match tokio::fs::read(&path).await {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

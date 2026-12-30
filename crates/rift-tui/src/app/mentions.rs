@@ -2,47 +2,120 @@
 
 use super::*;
 
-/// Expand `@path` tokens: for each existing file, append an outline (or a
-/// capped head for unsupported types) to the prompt. Token-stingy on purpose
-/// — the model can still `read` for exact lines. Returns the expanded prompt
-/// and activity-log notes about what was attached.
+/// Split free text into path-like tokens. Whitespace separates, except inside
+/// '…'/"…" quotes — a file dragged into the terminal arrives quoted when its
+/// path contains spaces — and a backslash-escaped space stays inside a token.
+/// Backslashes are NOT generally escapes: Windows paths would lose their
+/// separators otherwise.
+pub(super) fn path_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' {
+                    let mut peek = chars.clone();
+                    match peek.next() {
+                        Some(n) if n == q => {
+                            chars = peek;
+                            cur.push(n);
+                        }
+                        _ => cur.push(c),
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                // A quote only groups when it OPENS a token: prose like
+                // "what's wrong" must not swallow the rest of the line.
+                if (c == '"' || c == '\'') && (cur.is_empty() || cur == "@") {
+                    quote = Some(c);
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                } else if c == '\\' {
+                    let mut peek = chars.clone();
+                    match peek.next() {
+                        Some(n) if n.is_whitespace() || n == '\'' || n == '"' => {
+                            chars = peek;
+                            cur.push(n);
+                        }
+                        _ => cur.push(c),
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Normalize one token into a path: drop a leading `@`, `file://` (and its
+/// `localhost` host), and the punctuation people end sentences with.
+pub(super) fn clean_token(tok: &str) -> String {
+    const TRAIL: [char; 17] = [
+        ',', '.', ';', ':', '!', '?', ')', ']', '}', '，', '。', '；', '：', '！', '？', '）', '】',
+    ];
+    let mut t = tok.strip_prefix('@').unwrap_or(tok).to_string();
+    t = t.trim_end_matches(|c: char| TRAIL.contains(&c)).to_string();
+    if let Some(rest) = t.strip_prefix("file://") {
+        t = rest.strip_prefix("localhost").unwrap_or(rest).to_string();
+    }
+    // file:///C:/... leaves a leading slash before the drive letter.
+    if cfg!(windows) {
+        if let Some(rest) = t.strip_prefix('/') {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                t = rest.to_string();
+            }
+        }
+    }
+    t
+}
+
+/// Only explicit @ mentions can attach files. Pasted paths remain text.
 pub(super) fn expand_mentions(
     input: &str,
-    cwd: &std::path::Path,
+    ctx: &rift_core::ToolCtx,
 ) -> (String, Vec<String>, Vec<String>) {
     let mut expanded = input.to_string();
     let mut notes = Vec::new();
     let mut images = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for token in input.split_whitespace() {
-        let Some(rel) = token.strip_prefix('@') else {
-            continue;
-        };
-        let rel = rel.trim_end_matches([',', '.', ';', ':', '!', '?', ')']);
-        if rel.is_empty() || !seen.insert(rel.to_string()) {
+    for token in path_tokens(input) {
+        if !token.starts_with('@') {
             continue;
         }
-        let path = if std::path::Path::new(rel).is_absolute() {
-            PathBuf::from(rel)
-        } else {
-            cwd.join(rel)
-        };
-        if !path.is_file() {
-            notes.push(format!("@{rel} not found — sent as plain text"));
+        let rel = clean_token(&token);
+        if rel.is_empty() || !seen.insert(rel.clone()) {
             continue;
         }
-        // Images attach as base64 for vision models; text keeps the
-        // token-stingy outline treatment.
-        if let Some(mime) = image_media_type(&path) {
-            match read_image_data_url(&path, mime) {
+        let path = match ctx.attachment_path(std::path::Path::new(&rel)) {
+            Ok(path) => path,
+            Err(_) => {
+                notes.push(format!("@{rel} not found or blocked by permissions"));
+                continue;
+            }
+        };
+        if image_media_type(&path).is_some() {
+            match rift_core::images::data_url(&path) {
                 Ok((url, kb)) => {
                     images.push(url);
-                    expanded.push_str(&format!("\n\n[attached image {rel} — mentioned as @{rel}]"));
+                    expanded.push_str(&format!("\n\n[attached image {rel} mentioned as @{rel}]"));
                     notes.push(format!(
-                        "attached image {rel} ({kb} KB — needs a vision-capable model)"
+                        "attached image {rel} ({kb} KB, needs a vision-capable model)"
                     ));
                 }
-                Err(e) => notes.push(format!("@{rel}: {e} — sent as plain text")),
+                Err(e) => notes.push(format!("@{rel} could not attach: {e}")),
             }
             continue;
         }

@@ -943,8 +943,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                     // @-mentions expand as for a prompt: the child
                                     // sees none of this conversation, so the file
                                     // outlines are all it gets. It runs text-only.
-                                    let (expanded, notes, images) =
-                                        expand_mentions(&task, &app.cwd);
+                                    let (expanded, notes, images) = expand_mentions(&task, &ui_ctx);
                                     for n in notes {
                                         app.log.push_block(Kind::Info, format!("· {n}"));
                                     }
@@ -994,7 +993,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                 app.cursor = 0;
                                 app.history.push(raw.clone());
                                 app.history_idx = None;
-                                let (expanded, notes, images) = expand_mentions(&raw, &app.cwd);
+                                let (expanded, notes, images) = expand_mentions(&raw, &ui_ctx);
                                 for n in notes {
                                     app.log.push_block(Kind::Info, format!("· {n}"));
                                 }
@@ -1472,7 +1471,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
                                     // tokens); images attach as base64 for
                                     // vision-capable models.
                                     let (expanded, notes, mut images) =
-                                        expand_mentions(&raw, &app.cwd);
+                                        expand_mentions(&raw, &ui_ctx);
                                     for n in notes {
                                         app.log.push_block(Kind::Info, format!("· {n}"));
                                     }

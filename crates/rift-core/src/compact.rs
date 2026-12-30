@@ -502,6 +502,10 @@ pub fn post_compact_attachments(
         // Historical tool arguments are untrusted. Only re-open ordinary
         // files below the workspace, never external paths or linked targets.
         let relative = Path::new(path);
+        // An image was approved only for the original request.
+        if crate::images::media_type(relative).is_some() {
+            continue;
+        }
         if relative.components().any(|c| {
             !matches!(
                 c,

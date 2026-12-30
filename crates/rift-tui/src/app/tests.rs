@@ -817,7 +817,10 @@ fn expand_mentions_attaches_outline_and_reports_missing() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("lib.rs"), "pub fn hello() -> u32 { 41 + 1 }\n").unwrap();
 
-    let (expanded, notes, images) = expand_mentions("check @lib.rs and @nope.rs please", &dir);
+    let (expanded, notes, images) = expand_mentions(
+        "check @lib.rs and @nope.rs please",
+        &rift_core::ToolCtx::new(&dir),
+    );
     assert!(expanded.starts_with("check @lib.rs and @nope.rs please"));
     assert!(
         expanded.contains("pub fn hello() -> u32"),
@@ -830,7 +833,7 @@ fn expand_mentions_attaches_outline_and_reports_missing() {
     assert!(notes.iter().any(|n| n.contains("nope.rs not found")));
     assert!(images.is_empty());
     // No mentions → prompt passes through untouched.
-    let (same, notes2, _) = expand_mentions("no mentions here", &dir);
+    let (same, notes2, _) = expand_mentions("no mentions here", &rift_core::ToolCtx::new(&dir));
     assert_eq!(same, "no mentions here");
     assert!(notes2.is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
@@ -843,7 +846,10 @@ fn image_mentions_attach_as_data_urls() {
     // A tiny valid PNG header + junk is fine — attachment doesn't decode.
     std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G', 1, 2, 3, 4]).unwrap();
 
-    let (expanded, notes, images) = expand_mentions("what's wrong in @shot.png here", &dir);
+    let (expanded, notes, images) = expand_mentions(
+        "what's wrong in @shot.png here",
+        &rift_core::ToolCtx::new(&dir),
+    );
     assert_eq!(images.len(), 1);
     assert!(
         images[0].starts_with("data:image/png;base64,"),
@@ -904,4 +910,29 @@ fn compaction_and_unfinished_plans_do_not_authorize_another_turn() {
             );
         }
     }
+}
+
+#[test]
+fn only_explicit_permitted_local_mentions_attach() {
+    let dir = std::env::temp_dir().join(format!("rift-attachments-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("private shot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let ctx = rift_core::ToolCtx::new(&dir);
+    for text in [
+        r#""private shot.png""#,
+        "file://photo.png",
+        "shot.png",
+        "@//host/share/x.png",
+        r"@\\host\share\x.png",
+    ] {
+        assert!(expand_mentions(text, &ctx).2.is_empty());
+    }
+    let explicit = r#"@"private shot.png""#;
+    assert_eq!(expand_mentions(explicit, &ctx).2.len(), 1);
+    ctx.set_permissions(&rift_core::config::Permissions {
+        deny: vec!["Read(**/*.png)".into()],
+        ..Default::default()
+    });
+    assert!(expand_mentions(explicit, &ctx).2.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
