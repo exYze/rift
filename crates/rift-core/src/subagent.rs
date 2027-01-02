@@ -43,9 +43,13 @@ impl SubAgentHandle {
     /// setup; a different model gets a fresh client via the factory, with
     /// think/effort reset to server defaults — the parent's capability
     /// check doesn't transfer across models.
-    fn child_target(&self, requested: Option<&str>) -> Result<(Arc<dyn Provider>, AgentConfig)> {
+    pub(crate) fn child_target(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<(Arc<dyn Provider>, AgentConfig)> {
         let mut cfg = self.cfg.clone();
         cfg.always_task = false;
+        cfg.modulator.delegated = true;
         let Some(requested) = requested.filter(|m| !m.trim().is_empty()) else {
             return Ok((self.client.clone(), cfg));
         };
@@ -342,7 +346,7 @@ fn build_child(
 }
 
 /// The last plain-text assistant message — the child's final report.
-fn final_text(agent: &Agent) -> Option<String> {
+pub(crate) fn final_text(agent: &Agent) -> Option<String> {
     agent
         .messages
         .iter()
@@ -351,6 +355,29 @@ fn final_text(agent: &Agent) -> Option<String> {
             m.role == Role::Assistant && m.tool_calls.is_empty() && !m.content.trim().is_empty()
         })
         .map(|m| m.content.trim().to_string())
+}
+
+/// A child's event as its parent's frontend shows it; `None` = not shown.
+pub(crate) fn as_activity(ev: AgentEvent, tag: &str) -> Option<AgentEvent> {
+    let tag = tag.to_string();
+    let (text, warn) = match ev {
+        AgentEvent::ToolStart { name, args } => {
+            let args: String = args.chars().take(80).collect();
+            (format!("→ {name} {args}"), false)
+        }
+        AgentEvent::ToolResult { name, ok, .. } => {
+            (format!("{} {name}", if ok { '✓' } else { '✗' }), false)
+        }
+        AgentEvent::Warning(w) => (format!("! {w}"), true),
+        AgentEvent::Done(s) => {
+            return Some(AgentEvent::SubAgentFinished {
+                tag,
+                steps: s.iterations,
+            })
+        }
+        _ => return None,
+    };
+    Some(AgentEvent::SubAgentActivity { tag, text, warn })
 }
 
 /// Mirror a child's tool activity into the frontend as tagged sub-agent
@@ -363,32 +390,9 @@ fn spawn_forwarder(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            let fwd = match ev {
-                AgentEvent::ToolStart { name, args } => {
-                    let args: String = args.chars().take(80).collect();
-                    AgentEvent::SubAgentActivity {
-                        tag: tag.clone(),
-                        text: format!("→ {name} {args}"),
-                        warn: false,
-                    }
-                }
-                AgentEvent::ToolResult { name, ok, .. } => AgentEvent::SubAgentActivity {
-                    tag: tag.clone(),
-                    text: format!("{} {name}", if ok { '✓' } else { '✗' }),
-                    warn: false,
-                },
-                AgentEvent::Warning(w) => AgentEvent::SubAgentActivity {
-                    tag: tag.clone(),
-                    text: format!("! {w}"),
-                    warn: true,
-                },
-                AgentEvent::Done(s) => AgentEvent::SubAgentFinished {
-                    tag: tag.clone(),
-                    steps: s.iterations,
-                },
-                _ => continue,
-            };
-            reg.emit(fwd);
+            if let Some(fwd) = as_activity(ev, &tag) {
+                reg.emit(fwd);
+            }
         }
     })
 }

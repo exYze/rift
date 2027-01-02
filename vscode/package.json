@@ -2,7 +2,7 @@
   "name": "rift-vscode",
   "displayName": "Rift",
   "description": "Rift — a fast terminal coding agent for local Ollama models, integrated into VS Code",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "publisher": "exYze",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -194,6 +194,17 @@
           "type": "boolean",
           "default": true,
           "description": "Review the agent's file edits as native diffs with per-hunk accept/reject before they are written. Off = classic in-chat approval prompts with the diff as text."
+        },
+        "rift.modulator": {
+          "type": "string",
+          "enum": [
+            "",
+            "on",
+            "no-review",
+            "off"
+          ],
+          "default": "",
+          "description": "Completion checks and independent review, passed as --modulator (empty = rift's own config, on by default). Needs a rift version that has /modulator. Applies to new sessions."
         },
         "rift.autoApprove": {
           "type": "boolean",

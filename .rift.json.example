@@ -16,6 +16,7 @@
     "gpt-5": { "input": 1.25, "output": 10.0 }
   },
   "mcp": {},
+  "modulator": { "enabled": true, "review": true },
   "permissions": {
     "ask": ["Bash(git push *)"],
     "deny": ["Read(~/.ssh/**)", "Edit(prod/**)"]

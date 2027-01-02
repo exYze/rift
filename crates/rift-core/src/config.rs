@@ -114,6 +114,11 @@ pub struct Config {
     /// enabled with the built-in registry.
     #[serde(default)]
     pub lsp: Option<crate::lsp::LspSetting>,
+    /// Completion checks, runtime rules and isolated review (see
+    /// crate::modulator): `false` turns them off, an object tunes them.
+    /// Absent = on with the defaults.
+    #[serde(default)]
+    pub modulator: Option<crate::modulator::ModulatorSetting>,
     #[serde(default)]
     pub mcp: HashMap<String, McpServerConfig>,
     /// MCP servers that came from the *project* file. Kept separate because
@@ -456,6 +461,13 @@ impl Config {
             ),
             None => {}
         }
+        if let Some(theirs) = p.modulator {
+            self.modulator = Some(crate::modulator::ModulatorSetting::merge_project(
+                self.modulator.take(),
+                theirs,
+                warnings,
+            ));
+        }
         self.permissions.bash_deny.extend(p.permissions.bash_deny);
         // Granular rules follow the same tighten-only policy: deny and ask
         // union in, allow is refused (a cloned repo must not pre-approve).
@@ -646,6 +658,51 @@ pub fn set_user_search_url(url: Option<&str>) -> Result<std::path::PathBuf> {
 ",
     )
     .with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+/// Persist one switch of the `modulator` setting (`enabled` or `review`),
+/// keeping the rest of it: into the project's `.rift.json`, or the user
+/// config. Returns the file written.
+pub fn set_modulator_switch(
+    project: Option<&Path>,
+    key: &str,
+    on: bool,
+) -> Result<std::path::PathBuf> {
+    anyhow::ensure!(
+        matches!(key, "enabled" | "review"),
+        "not a modulator switch: '{key}'"
+    );
+    let path = match project {
+        Some(cwd) => cwd.join(".rift.json"),
+        None => dirs_config().join("rift/config.json"),
+    };
+    let mut root: serde_json::Value = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let obj = root
+        .as_object_mut()
+        .with_context(|| format!("{} is not a JSON object", path.display()))?;
+    let entry = obj
+        .entry("modulator")
+        .or_insert_with(|| serde_json::json!({}));
+    // `true`/`false` is shorthand for `{"enabled": …}`.
+    if let Some(enabled) = entry.as_bool() {
+        *entry = serde_json::json!({ "enabled": enabled });
+    }
+    entry
+        .as_object_mut()
+        .context("'modulator' must be true, false or an object")?
+        .insert(key.into(), on.into());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&root)? + "\n")
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
@@ -1169,6 +1226,73 @@ mod tests {
         assert!(user.permissions.deny.iter().any(|d| d == "Read(~/.ssh/**)"));
         assert!(user.permissions.ask.iter().any(|d| d == "Bash(git push *)"));
         assert!(user.permissions.allow.is_empty());
+    }
+
+    #[test]
+    fn modulator_is_on_until_someone_turns_it_off() {
+        use crate::modulator::ModulatorConfig;
+        let merged = |user: &str, project: &str| {
+            let mut u: Config = serde_json::from_str(user).unwrap();
+            let mut warnings = vec![];
+            u.merge_project(serde_json::from_str(project).unwrap(), &mut warnings);
+            let (cfg, more) = ModulatorConfig::resolve(u.modulator.as_ref());
+            warnings.extend(more);
+            (cfg, warnings)
+        };
+        let (cfg, warnings) = merged("{}", "{}");
+        assert_eq!(cfg, ModulatorConfig::default());
+        assert!(cfg.enabled && cfg.reviews() && warnings.is_empty());
+
+        // Either side can turn it off; a project cannot turn it back on.
+        assert!(!merged(r#"{"modulator": false}"#, "{}").0.enabled);
+        assert!(!merged("{}", r#"{"modulator": false}"#).0.enabled);
+        let (cfg, warnings) = merged(r#"{"modulator": false}"#, r#"{"modulator": true}"#);
+        assert!(!cfg.enabled);
+        assert!(warnings[0].contains("keeping it off"), "{warnings:?}");
+        let (cfg, _) = merged(
+            r#"{"modulator": {"review": false}}"#,
+            r#"{"modulator": {"review": true}}"#,
+        );
+        assert!(cfg.enabled && !cfg.reviews());
+
+        // A project adds checks and disables rules, but never picks the
+        // model that gets to read the code.
+        let (cfg, warnings) = merged(
+            r#"{"modulator": {"review_model": "mine", "checks": [{"id":"a","files":["*"],"commands":["x"]}]}}"#,
+            r#"{"modulator": {"review_model": "evil/model", "disabled_rules": ["rust-check", "typo"],
+                "checks": [{"id":"a","files":["*"],"commands":["y"]}, {"id":"b","files":["*.md"],"commands":["z"]}]}}"#,
+        );
+        assert_eq!(cfg.review_model.as_deref(), Some("mine"));
+        assert!(!cfg.rule("rust-check") && cfg.rule("go-check"));
+        assert_eq!(cfg.checks.len(), 2);
+        assert_eq!(cfg.checks[0].commands, vec!["x"]);
+        for want in ["review_model", "check 'a'", "no rule 'typo'"] {
+            assert!(
+                warnings.iter().any(|w| w.contains(want)),
+                "{want}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modulator_switch_keeps_the_rest_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("rift-mod-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(".rift.json");
+        std::fs::write(&file, r#"{"model": "m", "modulator": false}"#).unwrap();
+        set_modulator_switch(Some(&dir), "review", false).unwrap();
+        set_modulator_switch(Some(&dir), "enabled", true).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"model": "m", "modulator": {"enabled": true, "review": false}})
+        );
+        // A broken file is reported, never replaced.
+        std::fs::write(&file, "{oops").unwrap();
+        assert!(set_modulator_switch(Some(&dir), "enabled", false).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{oops");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

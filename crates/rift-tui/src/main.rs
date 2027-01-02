@@ -321,6 +321,13 @@ struct Cli {
     /// [default: the model's own, or `effort` in config]
     #[arg(long)]
     effort: Option<String>,
+    /// Completion checks, runtime rules and the independent review:
+    /// on | off | no-review [default: on, or `modulator` in config]
+    #[arg(long, env = "RIFT_MODULATOR", value_name = "MODE")]
+    modulator: Option<String>,
+    /// Shorthand for --modulator off
+    #[arg(long)]
+    no_modulator: bool,
     /// Append one JSON line per turn (model, tokens, tool calls, failure
     /// counters, outcome) to this file. Local file only; off by default
     #[arg(long, env = "RIFT_TRACE")]
@@ -399,6 +406,37 @@ enum GithubAction {
     Install,
 }
 
+impl Cli {
+    /// `--no-modulator` wins over `--modulator` / `RIFT_MODULATOR`.
+    fn modulator_mode(&self) -> Result<Option<rift_core::ModulatorMode>> {
+        if self.no_modulator {
+            return Ok(Some(rift_core::ModulatorMode::Off));
+        }
+        match self.modulator.as_deref().map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(m) => m
+                .parse()
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("--modulator / RIFT_MODULATOR: {e}")),
+        }
+    }
+}
+
+/// The modulator mode chosen for this session (launch flag, environment or
+/// `/modulator`), which outranks the config on a reload and a /restart.
+static MODULATOR_OVERRIDE: std::sync::Mutex<Option<rift_core::ModulatorMode>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn set_modulator_override(mode: rift_core::ModulatorMode) {
+    if let Ok(mut m) = MODULATOR_OVERRIDE.lock() {
+        *m = Some(mode);
+    }
+}
+
+pub(crate) fn modulator_override() -> Option<rift_core::ModulatorMode> {
+    MODULATOR_OVERRIDE.lock().ok().and_then(|m| *m)
+}
+
 #[derive(Subcommand, Debug)]
 enum ConfigAction {
     /// Rewrite the config to schema v2 — deprecated bash_allow/bash_deny
@@ -420,6 +458,7 @@ async fn main() -> Result<()> {
 
     if cli.license {
         print!("{}", include_str!("../../../LICENSE"));
+        print!("\n\n{}", include_str!("../../../THIRD_PARTY_NOTICES.md"));
         return Ok(());
     }
 
@@ -503,6 +542,15 @@ async fn main() -> Result<()> {
             );
         }
     }
+    let (mut modulator, modulator_warnings) =
+        rift_core::ModulatorConfig::resolve(config.modulator.as_ref());
+    for w in &modulator_warnings {
+        eprintln!("warning: {w}");
+    }
+    if let Some(mode) = cli.modulator_mode()? {
+        modulator.apply(mode);
+        set_modulator_override(mode);
+    }
     let explicit_limit = cli.max_iterations.or(config.max_iterations);
     let max_iterations = explicit_limit.unwrap_or(40);
     let persistent = PersistentMode {
@@ -541,6 +589,7 @@ async fn main() -> Result<()> {
                 think: None,
                 effort: effort.clone(),
                 always_task: true,
+                modulator,
             };
             let factory = provider_factory(&host, &config.providers);
             return run_swarm_cli(
@@ -652,6 +701,7 @@ async fn main() -> Result<()> {
         think,
         effort,
         always_task: cli.prompt.is_some(),
+        modulator,
     };
 
     // MCP servers + permission policy come from the config loaded up top.
@@ -1077,6 +1127,10 @@ fn restart_args(spec: &app::RestartSpec) -> Vec<std::ffi::OsString> {
     if let Some(model) = &spec.model {
         args.push("--model".into());
         args.push(model.into());
+    }
+    if let Some(mode) = spec.modulator {
+        args.push("--modulator".into());
+        args.push(mode.as_str().into());
     }
     args.push("--resume".into());
     args.push(spec.session.clone().into());
@@ -1551,6 +1605,8 @@ async fn run_headless(
                 "duration_ms": stats.duration_ms,
                 "tokens_per_sec": stats.tokens_per_sec,
                 "recoveries": stats.failures.model_failures(),
+                "finish_holds": stats.failures.finish_holds,
+                "reviews": stats.failures.reviews,
             },
             "estimated_cost_usd": cost,
             "session": store.path().display().to_string(),
@@ -1595,12 +1651,33 @@ mod tests {
     }
 
     #[test]
+    fn modulator_flags_choose_a_mode() {
+        use rift_core::ModulatorMode::{NoReview, Off, On};
+        let mode = |args: &[&str]| {
+            let mut cli = Cli::parse_from(std::iter::once(&"rift").chain(args));
+            if !args.contains(&"--modulator") {
+                // Whatever RIFT_MODULATOR holds where the tests run.
+                cli.modulator = None;
+            }
+            cli.modulator_mode()
+        };
+        assert_eq!(mode(&[]).unwrap(), None);
+        assert_eq!(mode(&["--no-modulator"]).unwrap(), Some(Off));
+        assert_eq!(mode(&["--modulator", "on"]).unwrap(), Some(On));
+        assert_eq!(mode(&["--modulator", "no-review"]).unwrap(), Some(NoReview));
+        // An empty variable is an unset one.
+        assert_eq!(mode(&["--modulator", ""]).unwrap(), None);
+        assert!(mode(&["--modulator", "maybe"]).is_err());
+    }
+
+    #[test]
     fn restart_pins_host_and_model_only_when_set() {
         // Nothing pinned: the relaunch re-reads config (the "edit config,
         // then /restart" flow) — only --resume is passed.
         let spec = app::RestartSpec {
             model: None,
             host: None,
+            modulator: None,
             session: "s.json".into(),
         };
         let args = restart_args(&spec);
@@ -1614,6 +1691,7 @@ mod tests {
         let spec = app::RestartSpec {
             model: Some("vllm/deepseek".into()),
             host: Some("http://x:11434".into()),
+            modulator: Some(rift_core::ModulatorMode::Off),
             session: "s.json".into(),
         };
         let args = restart_args(&spec);
@@ -1621,7 +1699,9 @@ mod tests {
         assert_eq!(args[1], std::ffi::OsString::from("http://x:11434"));
         assert_eq!(args[2], std::ffi::OsString::from("--model"));
         assert_eq!(args[3], std::ffi::OsString::from("vllm/deepseek"));
-        assert_eq!(args[4], std::ffi::OsString::from("--resume"));
+        assert_eq!(args[4], std::ffi::OsString::from("--modulator"));
+        assert_eq!(args[5], std::ffi::OsString::from("off"));
+        assert_eq!(args[6], std::ffi::OsString::from("--resume"));
     }
 
     #[test]

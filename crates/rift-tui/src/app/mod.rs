@@ -1270,5 +1270,7 @@ pub struct TuiOptions {
 pub struct RestartSpec {
     pub model: Option<String>,
     pub host: Option<String>,
+    /// A `--modulator`, `RIFT_MODULATOR` or `/modulator` choice.
+    pub modulator: Option<rift_core::ModulatorMode>,
     pub session: std::path::PathBuf,
 }

@@ -115,6 +115,45 @@ pub fn supports(path: &Path) -> bool {
     spec_for(path).is_some()
 }
 
+/// Does this source stop mid-way: a syntax error together with brackets that
+/// are opened and never closed? Brackets inside strings and comments are not
+/// tokens to the parser, so they do not count. False for unknown languages.
+pub(crate) fn looks_cut_off(path: &Path, source: &str) -> bool {
+    let Some(spec) = spec_for(path) else {
+        return false;
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&spec.language).is_err() {
+        return false;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return false;
+    };
+    if !tree.root_node().has_error() {
+        return false;
+    }
+    let mut open = 0i64;
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        if !node.is_missing() {
+            match node.kind() {
+                "{" | "(" | "[" | "${" => open += 1,
+                "}" | ")" | "]" => open -= 1,
+                _ => {}
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return open > 0;
+            }
+        }
+    }
+}
+
 /// Cheap textual extraction of imported module names (lowercased stems) —
 /// feeds repo_map's centrality ranking. Deliberately heuristic: only names
 /// that later match a sibling file's stem count, so false positives are
@@ -308,6 +347,17 @@ export class Repo {
         assert!(out.contains("function getUser(id: number): User"));
         assert!(out.contains("class Repo"));
         assert!(!out.contains("internal"));
+    }
+
+    #[test]
+    fn detects_source_that_stops_midway() {
+        let cut = |p: &str, s: &str| looks_cut_off(Path::new(p), s);
+        assert!(cut("a.rs", "fn a() {\n    let x = vec![1, 2"));
+        assert!(cut("a.ts", "export function f(a: string) {\n  return `${a"));
+        assert!(!cut("a.rs", "fn a() { let s = \"{{{\"; } // {"));
+        // Wrong, but complete: a compiler's job, not ours.
+        assert!(!cut("a.rs", "fn a() { let = ; }"));
+        assert!(!cut("a.txt", "{{{"));
     }
 
     #[test]

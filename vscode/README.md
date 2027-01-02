@@ -102,6 +102,7 @@ The same values are exposed as VS Code settings:
 | `rift.numCtx` | *(empty)* | Context window per call, passed as `--num-ctx` |
 | `rift.temperature` | *(empty)* | Sampling temperature, passed as `--temp` |
 | `rift.maxIterations` | *(empty)* | Max agent-loop iterations per turn, passed as `--max-iterations` |
+| `rift.modulator` | *(empty)* | [Completion checks and independent review](https://github.com/exYze/rift/blob/master/docs/MODULATOR.md): `on`, `no-review` or `off`, passed as `--modulator` (empty = rift's own config, on by default) |
 | `rift.inlineDiffReview` | `true` | Review agent edits as native diffs with per-hunk accept/reject; off = classic in-chat prompts |
 | `rift.autoApprove` | `false` | Auto-accept edits and shell commands instead of approving each one (the TUI's `/yolo`) |
 

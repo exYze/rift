@@ -329,6 +329,8 @@ pub async fn run_swarm(
             cfg.model = bare_model;
             cfg.temperature = cand.temperature;
             cfg.always_task = true;
+            // The race has its own judge; the completion checks still apply.
+            cfg.modulator.review = false;
             // Per-model capability check: never send think to a non-thinking
             // model, clamp num_ctx to the model's max.
             match client.show(&cfg.model).await {

@@ -163,6 +163,7 @@
     numCtx: '',
     temperature: '',
     maxIterations: '',
+    modulator: '',
     theme: 'dark',
     recentProjects: [],
   };
@@ -193,6 +194,8 @@
       args.push('--temp', String(settings.temperature));
     }
     if (settings.maxIterations) args.push('--max-iterations', String(settings.maxIterations));
+    // Only when set: a rift without the flag would refuse to start.
+    if (settings.modulator) args.push('--modulator', settings.modulator);
     return args;
   }
 
@@ -1315,6 +1318,7 @@
     temperature: document.getElementById('set-temp'),
     maxIterations: document.getElementById('set-iters'),
     effort: document.getElementById('set-effort'),
+    modulator: document.getElementById('set-modulator'),
   };
   document.getElementById('btn-settings').addEventListener('click', () => {
     for (const [k, el] of Object.entries(fields)) el.value = settings[k] ?? '';

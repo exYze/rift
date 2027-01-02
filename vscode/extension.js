@@ -89,6 +89,9 @@ function riftArgs() {
   if (typeof temp === 'number') args.push('--temp', String(temp));
   const iters = cfg.get('maxIterations');
   if (typeof iters === 'number') args.push('--max-iterations', String(iters));
+  // Only when set: a rift without the flag would refuse to start.
+  const modulator = cfg.get('modulator');
+  if (modulator) args.push('--modulator', modulator);
   return args;
 }
 

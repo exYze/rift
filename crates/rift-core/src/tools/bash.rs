@@ -246,20 +246,21 @@ impl Tool for BashTool {
         if text.is_empty() {
             text = "(no output)".into();
         }
-        let mut text = truncate_middle(&text, BASH_MAX_OUTPUT);
+        let output = text;
+        let mut trailer = String::new();
         match status {
             Some(s) if !s.success() => {
-                text.push_str(&format!("\n[exit code: {}]", s.code().unwrap_or(-1)));
+                trailer.push_str(&format!("\n[exit code: {}]", s.code().unwrap_or(-1)));
             }
             None if server_like => {
-                text.push_str(&format!(
+                trailer.push_str(&format!(
                     "\n[process killed after {timeout}s — this looks like a dev server/watcher that never exits. \
                      If the output above shows it started (e.g. 'ready', 'listening', a local URL), treat that as \
                      SUCCESS and do NOT run it again. Verify code changes with a build or test command instead.]"
                 ));
             }
             None => {
-                text.push_str(&format!(
+                trailer.push_str(&format!(
                     "\n[process killed after {timeout}s timeout — the output above is everything it printed. \
                      If this is a server/watcher that runs forever, don't re-run it; verify with a build or test \
                      command. If it's genuinely slow, retry with a larger timeout_secs (max {BASH_MAX_TIMEOUT_SECS}).]"
@@ -268,13 +269,22 @@ impl Tool for BashTool {
             Some(_) => {}
         }
         if !drained {
-            text.push_str(
+            trailer.push_str(
                 "\n[the shell exited, but a background process still holds this command's output \
                  open — the text above is all that was captured before it detached; that process \
                  keeps running. Use run_in_background=true for commands meant to outlive the call.]",
             );
         }
-        Ok(text)
+        let shown = format!("{}{trailer}", truncate_middle(&output, BASH_MAX_OUTPUT));
+        ctx.record_run(CommandRun {
+            command: command.to_string(),
+            exit: status.and_then(|s| s.code()),
+            timed_out: status.is_none(),
+            output,
+            trailer,
+            task: None,
+        });
+        Ok(shown)
     }
 }
 
@@ -298,6 +308,11 @@ fn bash_background(command: &str, ctx: &ToolCtx) -> Result<String> {
     let (id, cancel) = ctx
         .bg()
         .register(crate::tasks::TaskKind::Shell, command, pid)?;
+    ctx.record_run(CommandRun {
+        command: command.to_string(),
+        task: Some(id),
+        ..Default::default()
+    });
 
     let reg = ctx.bg().clone();
     // Interactive input: lines sent via the task tool (or /tasks send) are
