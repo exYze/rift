@@ -119,6 +119,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/loop", "[30s|5m|2h] <prompt>|stop", "re-run a prompt or /command on an interval (or back-to-back)"),
     ("/persistent", "[on|off|task]", "toggle extended work and verification · Tab steers · Esc cancels"),
     ("/lsp", "", "LSP diagnostics servers: detected languages and status"),
+    ("/modulator", "[on|off|review on|review off] [--save|--project]", "completion checks, runtime rules and independent review: show, or switch for this session (--save: always, --project: in this project)"),
     ("/mcp", "[add [--global] <name> <cmd> [args…]|new [--global] <desc>|trust <name>]", "list MCP servers, connect an existing one, generate one, manage trust"),
     ("/merge", "<name> [--cleanup]", "apply a swarm candidate's patch"),
     ("/model", "[name]", "list models on the server, or switch model (saved as the default)"),
@@ -209,6 +210,7 @@ pub async fn run_command(
         "/sessions" => cmd_sessions(rest, agent, cx, fx),
         "/tools" => cmd_tools(agent, fx),
         "/lsp" => cmd_lsp(agent, fx).await,
+        "/modulator" => cmd_modulator(rest, agent, cx, fx),
         "/mcp" => cmd_mcp(rest, agent, cx, fx).await,
         "/permissions" => cmd_permissions(rest, agent, cx, fx),
         "/plan" => cmd_plan(rest, agent, fx),
@@ -1065,6 +1067,66 @@ async fn cmd_lsp(agent: &Agent, fx: &UnboundedSender<UiEffect>) -> Result<String
     Ok(format!("{running} server(s) running"))
 }
 
+/// /modulator — show what is on, or switch it. The plain form lasts for this
+/// session; --save and --project also write it to a config file.
+fn cmd_modulator(
+    arg: &str,
+    agent: &mut Agent,
+    cx: &CmdCx,
+    fx: &UnboundedSender<UiEffect>,
+) -> Result<String> {
+    const USAGE: &str = "usage: /modulator [on|off|review on|review off] [--save|--project]";
+    let (flags, words): (Vec<&str>, Vec<&str>) =
+        arg.split_whitespace().partition(|w| w.starts_with("--"));
+    let target = match flags.as_slice() {
+        [] => None,
+        ["--save"] => Some(None),
+        ["--project"] => Some(Some(cx.cwd.as_path())),
+        _ => bail!("{USAGE}"),
+    };
+    let (key, on) = match words.as_slice() {
+        [] if target.is_none() => {
+            let text = rift_core::modulator::describe(&agent.cfg.modulator, &agent.cfg.model);
+            let status = text.lines().next().unwrap_or_default().to_string();
+            let _ = fx.send(UiEffect::Out(Kind::Info, text));
+            return Ok(status);
+        }
+        ["on"] => ("enabled", true),
+        ["off"] => ("enabled", false),
+        ["review", "on"] => ("review", true),
+        ["review", "off"] => ("review", false),
+        _ => bail!("{USAGE}"),
+    };
+    let saved = match target {
+        Some(project) => Some(rift_core::config::set_modulator_switch(project, key, on)?),
+        None => None,
+    };
+    let m = &mut agent.cfg.modulator;
+    match key {
+        "enabled" => m.enabled = on,
+        _ => m.review = on,
+    }
+    crate::set_modulator_override(match (m.enabled, m.review) {
+        (false, _) => rift_core::ModulatorMode::Off,
+        (true, true) => rift_core::ModulatorMode::On,
+        (true, false) => rift_core::ModulatorMode::NoReview,
+    });
+    let state = match (m.enabled, m.review) {
+        (false, _) => "off",
+        (true, true) => "on",
+        (true, false) => "on, without the independent review",
+    };
+    let scope = match saved {
+        Some(p) => format!(" (saved to {})", p.display()),
+        None => " for this session (--save keeps it, --project keeps it for this project)".into(),
+    };
+    let _ = fx.send(UiEffect::Out(
+        Kind::Info,
+        format!("modulator: {state}{scope}"),
+    ));
+    Ok(format!("modulator: {state}"))
+}
+
 async fn cmd_mcp(
     arg: &str,
     agent: &mut Agent,
@@ -1828,7 +1890,7 @@ const CONFIG_TEMPLATE: &str = "{\n  \"host\": \"http://localhost:11434\",\n  \"m
 
 fn cmd_config(
     arg: &str,
-    agent: &Agent,
+    agent: &mut Agent,
     cx: &mut CmdCx,
     fx: &UnboundedSender<UiEffect>,
 ) -> Result<String> {
@@ -1911,6 +1973,15 @@ fn cmd_config(
                 .ctx()
                 .set_bash_wrapper(config.permissions.bash_wrapper.clone());
             agent.ctx().set_search_url(config.search_url.clone());
+            let (mut modulator, warnings) =
+                rift_core::ModulatorConfig::resolve(config.modulator.as_ref());
+            for w in warnings {
+                let _ = fx.send(UiEffect::Out(Kind::Warn, format!("! {w}")));
+            }
+            if let Some(mode) = crate::modulator_override() {
+                modulator.apply(mode);
+            }
+            agent.cfg.modulator = modulator;
             crate::app::set_config_editor(config.editor.clone());
             agent
                 .ctx()
@@ -2415,6 +2486,47 @@ white-space:pre-wrap;overflow-wrap:anywhere}\n\
 mod share_tests {
     use super::*;
     use rift_ollama::{ToolCall, ToolCallFunction};
+
+    #[tokio::test]
+    async fn modulator_command_switches_and_saves() {
+        let dir = std::env::temp_dir().join(format!("rift-cmd-modulator-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut agent = Agent::new(
+            Arc::new(OllamaClient::new("http://unused:11434")),
+            rift_core::AgentConfig::default(),
+            rift_core::ToolRegistry::standard(),
+            rift_core::ToolCtx::new(&dir),
+            "system".into(),
+        );
+        let cx = CmdCx {
+            store: SessionStore::at(dir.join("unused.json")),
+            cwd: dir.clone(),
+            mcp: vec![],
+            config_path: None,
+            host: "http://unused:11434".into(),
+            providers: Default::default(),
+            model_addr: "m".into(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let run = |arg: &str, agent: &mut Agent| cmd_modulator(arg, agent, &cx, &tx);
+        assert_eq!(run("", &mut agent).unwrap(), "modulator: on");
+        assert_eq!(run("off", &mut agent).unwrap(), "modulator: off");
+        assert!(!agent.cfg.modulator.enabled);
+        assert!(!dir.join(".rift.json").exists());
+        run("on", &mut agent).unwrap();
+        run("review off --project", &mut agent).unwrap();
+        assert!(agent.cfg.modulator.enabled && !agent.cfg.modulator.reviews());
+        let saved = std::fs::read_to_string(dir.join(".rift.json")).unwrap();
+        assert!(saved.contains("\"review\": false"), "{saved}");
+        for bad in ["maybe", "review", "--save", "off --everywhere"] {
+            assert!(run(bad, &mut agent).is_err(), "{bad}");
+        }
+        match rx.try_recv().unwrap() {
+            UiEffect::Out(_, text) => assert!(text.contains("rust-check"), "{text}"),
+            _ => panic!("expected the rule list"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn kimi_picker_preserves_provider_prefix() {

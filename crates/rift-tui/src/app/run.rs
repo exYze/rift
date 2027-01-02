@@ -1764,6 +1764,7 @@ pub async fn run_tui(agent: Agent, opts: TuiOptions) -> Result<Option<RestartSpe
         app.restart.then(|| RestartSpec {
             model: (model_pinned || app.model != startup_model).then(|| app.model.clone()),
             host: (host_pinned || restart_host != startup_host).then_some(restart_host),
+            modulator: crate::modulator_override(),
             session: restart_session,
         })
     })

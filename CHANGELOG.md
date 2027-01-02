@@ -3,6 +3,25 @@
 All notable changes to rift. Versions follow the roadmap phases in
 [docs/ROADMAP.md](docs/ROADMAP.md); dates are release dates.
 
+## v3.1.0 — 2027-01-02
+
+- **Completion checks, on by default.** When the model says it is done, rift
+  checks that the files it changed have passed a check since they last
+  changed: cargo, tsc, go, pytest, mypy, mix, or commands you define. If not,
+  the turn goes on. Failed edits, cut-off files and very long command output
+  are handled better too. See [docs/MODULATOR.md](docs/MODULATOR.md).
+- **Independent review, on by default.** After 20 or more changed lines of
+  code, a fresh read-only agent reviews the change, up to twice in a turn.
+  This is an extra model session: it takes longer, and costs tokens on a
+  metered provider. Frontier models skip it unless you set a `review_model`.
+- **Turn it off** with `/modulator off`, `--no-modulator`,
+  `RIFT_MODULATOR=off` or `"modulator": false`. `no-review` and
+  `/modulator review off` turn off the review alone.
+- Running the same command again after an edit no longer counts as a loop.
+- `--output-format json` adds `finish_holds` and `reviews` to `stats`.
+- This is a Rust port of the ideas in PathGuided's Modulator (Apache-2.0);
+  see THIRD_PARTY_NOTICES.md, which `rift --license` now prints as well.
+
 ## v3.0.0 — 2026-12-29
 
 - **Persistent mode** keeps a task in one turn while Rift works, waits

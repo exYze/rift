@@ -55,6 +55,11 @@ pub struct FailureCounters {
     /// Empty replies (no text, no tool call — the output budget went into
     /// thinking) re-asked once with reasoning off.
     pub empty_retries: u32,
+    /// Turns the modulator kept going because a check was missing, stale or
+    /// failing, or the change had leftovers.
+    pub finish_holds: u32,
+    /// Isolated reviews the modulator ran.
+    pub reviews: u32,
 }
 
 impl FailureCounters {
@@ -74,11 +79,14 @@ impl FailureCounters {
         self.wrap_ups += other.wrap_ups;
         self.transport_retries += other.transport_retries;
         self.empty_retries += other.empty_retries;
+        self.finish_holds += other.finish_holds;
+        self.reviews += other.reviews;
     }
 
     /// Model-misbehavior interventions (excludes the compaction counters,
-    /// which signal context pressure rather than a model failure, and the
-    /// transport retries, which are the network's fault).
+    /// which signal context pressure rather than a model failure, the
+    /// transport retries, which are the network's fault, and the modulator's
+    /// holds and reviews, which are quality control).
     pub fn model_failures(&self) -> u32 {
         self.truncations
             + self.textual_recoveries

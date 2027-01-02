@@ -136,6 +136,23 @@ pub struct ToolCtx {
     /// agent loop takes it right after the call and surfaces it as an
     /// EditDiff event, so frontends can show what actually changed.
     last_diff: LastDiffSlot,
+    /// Commands bash and the post_edit hooks ran, until the agent loop
+    /// takes them: the modulator's evidence of what was checked.
+    runs: std::sync::Arc<std::sync::Mutex<Vec<CommandRun>>>,
+}
+
+/// A shell command as it really ended, before its output was trimmed for
+/// the model.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CommandRun {
+    pub command: String,
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+    pub output: String,
+    /// What the tool adds below the output (exit code, timeout note).
+    pub trailer: String,
+    /// The background task it became, if it did.
+    pub task: Option<u64>,
 }
 
 /// (edited file, capped ± preview lines) of the most recent write/edit.
@@ -189,7 +206,22 @@ impl ToolCtx {
             typesafe: std::sync::Arc::new(std::sync::Mutex::new(None)),
             lsp: std::sync::Arc::new(std::sync::Mutex::new(None)),
             last_diff: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            runs: Default::default(),
         }
+    }
+
+    pub(crate) fn record_run(&self, run: CommandRun) {
+        if let Ok(mut r) = self.runs.lock() {
+            r.push(run);
+        }
+    }
+
+    /// Take the commands run since the last call.
+    pub(crate) fn take_runs(&self) -> Vec<CommandRun> {
+        self.runs
+            .lock()
+            .map(|mut r| std::mem::take(&mut *r))
+            .unwrap_or_default()
     }
 
     /// Record the ± preview of a just-applied write/edit (see `last_diff`).
@@ -340,6 +372,16 @@ impl ToolCtx {
             lsp: self.lsp.clone(),
             // Own slot: a child's edits surface through its own loop.
             last_diff: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            runs: Default::default(),
+        }
+    }
+
+    /// The ctx a read-only reviewer works in: the same permission rules,
+    /// and nobody to ask, so it can never prompt the user.
+    pub(crate) fn reviewer_ctx(&self) -> ToolCtx {
+        ToolCtx {
+            ask: None,
+            ..self.subagent_ctx()
         }
     }
 
@@ -370,6 +412,12 @@ impl ToolCtx {
                 tokio::time::timeout(Duration::from_secs(HOOK_TIMEOUT_SECS), outcome).await;
             match result {
                 Ok(Ok(out)) if out.status.success() => {
+                    // A hook that checks the project is a check that ran.
+                    self.record_run(CommandRun {
+                        command: hook.clone(),
+                        exit: Some(0),
+                        ..Default::default()
+                    });
                     self.bg
                         .emit(crate::agent::AgentEvent::Info(format!("hook ✓ {hook}")));
                 }
@@ -1191,7 +1239,7 @@ pub fn strip_ansi(s: &str) -> String {
 }
 
 /// Largest index <= max that lands on a char boundary.
-fn floor_boundary(s: &str, max: usize) -> usize {
+pub(crate) fn floor_boundary(s: &str, max: usize) -> usize {
     if max >= s.len() {
         return s.len();
     }
@@ -1211,7 +1259,7 @@ fn ceil_boundary(s: &str, min: usize) -> usize {
     i
 }
 
-fn truncate_middle(s: &str, max: usize) -> String {
+pub(crate) fn truncate_middle(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -1310,7 +1358,7 @@ fn bigram_similarity(a: &str, b: &str) -> f64 {
 }
 
 /// Best-matching line in `text` for the first substantial line of `target`.
-fn closest_line(text: &str, target: &str) -> Option<(usize, String)> {
+pub(crate) fn closest_line(text: &str, target: &str) -> Option<(usize, String)> {
     let probe = target.lines().map(str::trim).find(|l| l.len() >= 8)?;
     let mut best: Option<(f64, usize, &str)> = None;
     for (i, line) in text.lines().enumerate() {

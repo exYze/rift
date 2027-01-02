@@ -5,6 +5,7 @@ pub mod images;
 pub mod lsp;
 pub mod mcp;
 pub mod memory;
+pub mod modulator;
 pub mod outline;
 pub mod outline_cache;
 pub mod paths;
@@ -30,6 +31,7 @@ pub use config::{
 };
 pub use lsp::{LspManager, LspSetting};
 pub use mcp::{McpClient, McpTool};
+pub use modulator::{ModulatorConfig, ModulatorMode, ModulatorSetting};
 pub use permissions::{Decision, RuleSet};
 pub use persistent::PersistentTurn;
 pub use plugins::{

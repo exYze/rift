@@ -170,6 +170,31 @@ bonus, never an error. `/lsp` shows detected languages and server status.
 Server commands load from the user config only — a project `.rift.json` may
 only set `"lsp": false`.
 
+## Completion checks and review
+
+When the model says it is done, rift checks that the files it changed have
+passed a check since they last changed: `cargo`, `tsc`, `go`, `pytest`, `mypy`,
+`mix`, or commands you define. If not, the turn goes on. After a larger change,
+a fresh read-only agent also reviews it against your request.
+
+This is **on by default** and quiet when all is well. The review is an extra
+model session, so it takes longer and costs tokens on a metered provider;
+frontier models skip it. To turn things off:
+
+```sh
+/modulator off          # this session; add --save or --project to keep it
+/modulator review off   # only the review
+rift --no-modulator     # this run; RIFT_MODULATOR=off does the same
+```
+
+```json
+{"modulator": false}
+{"modulator": {"review": false, "disabled_rules": ["pytest-check"]}}
+```
+
+[docs/MODULATOR.md](docs/MODULATOR.md) lists every rule and setting. It is a
+port of the ideas in [PathGuided's Modulator](https://github.com/PathGuided/modulator).
+
 ## Usage
 
 ```sh
@@ -192,7 +217,7 @@ rift swarm "Fix the failing test" --models gemma4:26b,qwen3.6:35b --judge jev
 rift merge 0-gemma4-26b --cleanup
 ```
 
-Env vars: `RIFT_HOST`, `RIFT_MODEL`. Flags: `--num-ctx` (default 32768), `--max-iterations`, `-c/--continue` (resume last session), `--trace <file>` (append one JSON line per turn — tokens, tool calls, failure counters — for offline analysis; also `RIFT_TRACE`).
+Env vars: `RIFT_HOST`, `RIFT_MODEL`, `RIFT_MODULATOR`. Flags: `--num-ctx` (default 32768), `--max-iterations`, `-c/--continue` (resume last session), `--trace <file>` (append one JSON line per turn — tokens, tool calls, failure counters — for offline analysis; also `RIFT_TRACE`).
 
 ### Persistent mode
 
@@ -216,6 +241,7 @@ Rift runs this workflow locally with the selected tool-capable model. It asks th
 | `/model [name]` | interactive model picker (↑↓/Enter), or switch directly by name — lists the current server's live model list, plus configured roles (only when their model is actually served by a reachable server) |
 | `/clear` | wipe the conversation |
 | `/config [edit]` | show or edit `.rift.json` in `$EDITOR` (permissions hot-reload) |
+| `/modulator [on\|off\|review on\|review off]` | completion checks and independent review: show, or switch for this session (`--save` / `--project` keep it) |
 | `/approve [on\|off]` | toggle approval mode without touching the config |
 | `/yolo [off]` | YOLO mode: stop asking before write/edit/bash (the deny list still applies); `/yolo off` restores prompts. When prompts are on, choosing "always allow '<pattern>'" saves the pattern to your user config so that command family never asks again |
 | `/copy [all\|log]` | copy the last reply, whole transcript, or activity log to the clipboard. For part of a pane, **drag the mouse across it** — either pane, transcript or activity/diff — and the selection is copied on release (code-block gutters are stripped, so pasted code stays pasteable); Esc clears the highlight. The panes sit side by side, so the terminal's own selection would splice both columns of every row together — `Ctrl+T` hands selection back to it anyway when you want that |

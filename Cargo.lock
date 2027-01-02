@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "rift-anthropic"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1356,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "rift-ollama"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "rift-openai"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "rift-provider"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "rift-tui"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "rift-typesafe"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "reqwest",

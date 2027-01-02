@@ -26,6 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::compact;
+use crate::modulator::{self, review, Finish, Modulator, ModulatorConfig};
 use crate::persistent::{PersistentTurn, SLEEP};
 use crate::tools::{PlanItem, ToolCtx, ToolRegistry};
 use crate::trace::{FailureCounters, ToolTraceRecord, TraceWriter, TurnTrace};
@@ -57,6 +58,8 @@ pub struct AgentConfig {
     /// candidates): a turn that ends without any tool use always gets the
     /// apply-your-changes nudge, regardless of phrasing.
     pub always_task: bool,
+    /// Runtime rules, completion checks and isolated review; on by default.
+    pub modulator: ModulatorConfig,
 }
 
 impl Default for AgentConfig {
@@ -76,6 +79,7 @@ impl Default for AgentConfig {
             think: None,
             effort: None,
             always_task: false,
+            modulator: ModulatorConfig::default(),
         }
     }
 }
@@ -350,6 +354,7 @@ pub struct Agent {
     compact_failures: u32,
     /// Mid-turn user input (see InputQueue); shared with the frontend.
     queue: InputQueue,
+    pub(crate) modulator: Modulator,
 }
 
 impl Agent {
@@ -374,6 +379,7 @@ impl Agent {
             pre_compact: None,
             compact_failures: 0,
             queue: InputQueue::default(),
+            modulator: Modulator::default(),
         }
     }
 
@@ -741,6 +747,87 @@ impl Agent {
         stats
     }
 
+    /// Have a fresh agent check the finished change, when one is due.
+    /// Returns the message that sends the model back to work, if the
+    /// reviewer found something.
+    async fn independent_review(
+        &mut self,
+        tx: &UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+        stats: &mut TurnStats,
+    ) -> Option<String> {
+        let (change, checks) = self
+            .modulator
+            .review_due(
+                &self.cfg.modulator,
+                &self.ctx,
+                &self.cfg.model,
+                self.cfg.num_ctx,
+            )
+            .await?;
+        let (client, cfg) = match modulator::reviewer(&self.ctx, &self.client, &self.cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(AgentEvent::Warning(format!("review skipped: {e:#}")));
+                return None;
+            }
+        };
+        // "Now fix the second one" means nothing without what came before.
+        let request = self.modulator.request();
+        let earlier: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User && !compact::is_context_note(m))
+            .map(|m| user_sent_text(&m.content))
+            .filter(|t| !request.contains(t))
+            .map(|t| preview(t, 600))
+            .collect();
+        let request = match earlier.len() {
+            0 => request,
+            n => format!(
+                "{request}\n\n(Earlier in the conversation the user said: {})",
+                earlier[n.saturating_sub(3)..].join(" / ")
+            ),
+        };
+        let report = self
+            .messages
+            .last()
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        stats.failures.reviews += 1;
+        let brief = review::Brief {
+            request: &request,
+            report: &report,
+            checks: &checks,
+            change: &change,
+        };
+        let outcome = review::run(
+            client,
+            cfg,
+            self.ctx.clone(),
+            brief,
+            tx.clone(),
+            cancel.clone(),
+        )
+        .await;
+        stats.billed_prompt_tokens += outcome.stats.billed_prompt_tokens;
+        stats.output_tokens += outcome.stats.output_tokens;
+        let (note, message) = match outcome.verdict {
+            review::Verdict::Pass => ("found nothing to fix", None),
+            review::Verdict::NeedsFix => (
+                "found problems; handing them back",
+                Some(self.modulator.findings(&outcome.text)),
+            ),
+            review::Verdict::Inconclusive => ("gave no verdict; accepting the change", None),
+        };
+        if !cancel.is_cancelled() {
+            let _ = tx.send(AgentEvent::Info(format!(
+                "modulator: the independent review {note}"
+            )));
+        }
+        message
+    }
+
     /// Run one user turn. `cancel` aborts cleanly mid-stream or mid-tool:
     /// the in-flight LLM call is dropped (history stays at the last consistent
     /// point) and any pending tool calls get "cancelled" results so the
@@ -806,6 +893,8 @@ impl Agent {
         user_msg.images = std::mem::take(&mut self.pending_images);
         self.messages.push(user_msg);
         self.ctx.begin_turn();
+        self.modulator
+            .begin_turn(user_sent_text(user_input), &self.ctx);
         self.turn_marks.push((self.ctx.current_turn(), mark_index));
         const REWIND_KEEP: usize = 20;
         if self.turn_marks.len() > REWIND_KEEP {
@@ -831,6 +920,8 @@ impl Agent {
                 "∞ Persistent · up to 24h or {limit} steps · may use more tokens"
             )));
         }
+        let can_run = known.iter().any(|t| t == "bash");
+        let can_mutate = can_run || known.iter().any(|t| t == "write" || t == "edit");
         let mut draft: Option<Message> = None;
         let start = Instant::now();
         let mut stats = TurnStats::default();
@@ -880,6 +971,7 @@ impl Agent {
         // answer or a handoff summary instead of nothing. Tiny budgets skip
         // the machinery — with 1-4 rounds total, every round is precious.
         let budget_wrap = limit >= 5;
+        let last_tool_round = if budget_wrap { limit - 1 } else { limit };
         let mut wrap_up_nudged = false;
 
         // Mid-turn checklist re-injection: fire after this many tool rounds
@@ -891,7 +983,11 @@ impl Agent {
             if let Some(turn) = &mut mode {
                 if turn.has_input() {
                     draft = None;
+                    let from = self.messages.len();
                     turn.apply_input(&mut self.messages);
+                    for m in &self.messages[from..] {
+                        self.modulator.user_said(&m.content);
+                    }
                 }
             }
             stats.iterations = iteration;
@@ -1213,6 +1309,7 @@ impl Agent {
                 // tools and then "fixed" the task in its reply. Nudge once to
                 // apply for real.
                 if mode.is_none()
+                    && can_mutate
                     && !final_iteration
                     && !used_mutating
                     && !nudged_apply
@@ -1265,6 +1362,56 @@ impl Agent {
                             .into(),
                     ));
                     continue;
+                }
+                // The model considers itself done. Is the change checked, and
+                // does it hold up to a fresh pair of eyes?
+                if !empty_answer && self.cfg.modulator.enabled {
+                    let may_hold = iteration < last_tool_round && !wrap_up_nudged;
+                    let finish = self
+                        .modulator
+                        .at_finish(&self.cfg.modulator, &self.ctx, can_run, may_hold)
+                        .await;
+                    match finish {
+                        Finish::Hold { note, message } => {
+                            stats.failures.finish_holds += 1;
+                            // Running the same check again is the point.
+                            repeat_counts.retain(|sig, _| !is_bash(sig));
+                            let _ = tx.send(AgentEvent::Info(note));
+                            self.messages.push(Message::user(message));
+                            continue;
+                        }
+                        Finish::Accept { warning } => {
+                            // Leave rounds to act on what the review finds.
+                            if may_hold && iteration + 3 <= last_tool_round {
+                                let reviewed = tokio::select! {
+                                    biased;
+                                    // New instructions outrank the review.
+                                    Some(()) = async {
+                                        mode.as_mut()?.receive().await;
+                                        Some(())
+                                    } => continue,
+                                    r = self.independent_review(tx, cancel, &mut stats) => r,
+                                };
+                                if cancel.is_cancelled() {
+                                    return Ok(self.finish_cancelled(
+                                        stats,
+                                        start,
+                                        user_input,
+                                        &tool_records,
+                                        tx,
+                                    ));
+                                }
+                                if let Some(message) = reviewed {
+                                    repeat_counts.retain(|sig, _| !is_bash(sig));
+                                    self.messages.push(Message::user(message));
+                                    continue;
+                                }
+                            }
+                            if let Some(w) = warning {
+                                let _ = tx.send(AgentEvent::Warning(w));
+                            }
+                        }
+                    }
                 }
                 stats.duration_ms = start.elapsed().as_millis();
                 // "wrapped" = answered under budget pressure (the wrap-up
@@ -1336,7 +1483,19 @@ impl Agent {
                     args: args_json,
                 });
 
-                let (ok, result) = match (self.registry.get(&canonical), mode.as_mut()) {
+                let refusal = if cancel.is_cancelled() {
+                    None
+                } else {
+                    self.modulator
+                        .before_tool(
+                            &self.cfg.modulator,
+                            &self.ctx,
+                            &canonical,
+                            &call.function.arguments,
+                        )
+                        .await
+                };
+                let (ok, mut result) = match (self.registry.get(&canonical), mode.as_mut()) {
                     // Once cancelled, every remaining call gets a "cancelled"
                     // result so the assistant message's tool_calls all stay
                     // answered and the history remains valid.
@@ -1362,6 +1521,7 @@ impl Agent {
                         }
                         result
                     }
+                    (Some(_), _) if refusal.is_some() => (false, refusal.unwrap_or_default()),
                     (Some(tool), _) => {
                         tokio::select! {
                             biased;
@@ -1414,11 +1574,29 @@ impl Agent {
                     consecutive_fail += 1;
                 }
 
+                if ok && matches!(canonical.as_str(), "write" | "edit") {
+                    // The files changed, so running a check again is not a
+                    // loop.
+                    repeat_counts.retain(|sig, _| !is_bash(sig));
+                }
+
                 let _ = tx.send(AgentEvent::ToolResult {
                     name: canonical.clone(),
                     ok,
                     preview: tool_preview(&canonical, ok, &result),
                 });
+                if !cancel.is_cancelled() {
+                    self.modulator
+                        .after_tool(
+                            &self.cfg.modulator,
+                            &self.ctx,
+                            &canonical,
+                            &call.function.arguments,
+                            ok,
+                            &mut result,
+                        )
+                        .await;
+                }
                 if canonical == "plan" && ok {
                     plan_called_this_round = true;
                     let _ = tx.send(AgentEvent::Plan(self.ctx.plan_snapshot()));
@@ -1499,7 +1677,6 @@ impl Agent {
             // Hand over what the user typed meanwhile — unless no round with
             // tools is left to act on it (the budget-wrap final round has
             // none); it then goes out as the next turn instead.
-            let last_tool_round = if budget_wrap { limit - 1 } else { limit };
             if iteration < last_tool_round {
                 let queued = self.queue.take_all();
                 if !queued.is_empty() {
@@ -1507,6 +1684,7 @@ impl Agent {
                     // land: a redirect to real work re-arms the apply nudge,
                     // "just answer in chat" disarms it.
                     for q in &queued {
+                        self.modulator.user_said(&q.text);
                         if prompt_wants_chat_output(&q.text) {
                             chat_output = true;
                             actionable_prompt = false;
@@ -1535,6 +1713,11 @@ impl Agent {
         let _ = tx.send(AgentEvent::Done(stats.clone()));
         Ok(stats)
     }
+}
+
+/// Is this repeat-guard signature a shell command's?
+fn is_bash(signature: &str) -> bool {
+    signature.starts_with("bash\0")
 }
 
 /// Cap for the mid-turn plan reminder (chars) — it rides in every few tool
